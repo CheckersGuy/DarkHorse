@@ -34,9 +34,26 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
   }
 #endif
 
+  // new game: clear the TT (entries carried over from the previous game misled
+  // the first move of a game in a CheckerBoard match). The reset flag and the
+  // new-position check below usually both fire; clear once and take the time it
+  // took out of this move's search time (128 MB ~ 11 ms)
+  bool cleared = false;
+  double clear_ms = 0.0;
+  auto clear_tt = [&]() {
+    if (cleared)
+      return;
+    const auto c0 = std::chrono::steady_clock::now();
+    TT.clear();
+    TT.age_counter = 0;
+    clear_ms = std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - c0)
+                   .count();
+    cleared = true;
+  };
   if ((info & CB_RESET_MOVES)) {
     game_board = Board(Position::get_start_position());
-    TT.age_all(); // no TT.clear(): it would run inside the timed first move
+    clear_tt();
     num_draw_scores = 0;
   }
 
@@ -97,8 +114,7 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
   auto m = Position::get_move(game_board.get_position(), temp);
 
   if (temp.piece_count() > game_board.get_position().piece_count()) {
-    // new game: age the TT instead of clearing it (as Cake does)
-    TT.age_all();
+    clear_tt(); // new game
     game_board = Board(temp);
     num_draw_scores = 0;
     last_eval = -INFINITE; // external variable here
@@ -107,12 +123,13 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
     game_board.play_move(m.value());
   } else {
     game_board = Board(temp);
-    TT.age_all();
+    TT.age_counter = 0;
     num_draw_scores = 0;
     last_eval = -INFINITE;
   }
 
-  uint32_t time_to_use = static_cast<int>(std::round(maxtime * 1000.0 * 0.985));
+  uint32_t time_to_use = static_cast<int>(
+      std::max(1.0, std::round(maxtime * 1000.0 * 0.985 - clear_ms)));
 
   Move best;
   // measuring the time it took to find the move
