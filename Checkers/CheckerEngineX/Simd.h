@@ -92,7 +92,19 @@ inline void accum_activation8(int16_t *acc, uint8_t *out) {
     _mm_store_si128(output + i, packed);
   }
 #endif
-#ifdef AVX256
+#if defined(__AVX512BW__)
+  // 32 neurons per step (MainEngine-avx512); values are 0..127, so the truncating
+  // narrowing gives the same bytes as the saturating pack of the AVX2 path
+  const __m512i max_val = _mm512_set1_epi16(127);
+  const __m512i min_val = _mm512_setzero_si512();
+  for (int i = 0; i < input_size / 2; i += 32) {
+    const __m512i a = _mm512_min_epi16(_mm512_max_epi16(_mm512_load_si512(acc + i), min_val), max_val);
+    const __m512i b = _mm512_min_epi16(
+        _mm512_max_epi16(_mm512_load_si512(acc + input_size / 2 + i), min_val), max_val);
+    const __m512i p = _mm512_srai_epi16(_mm512_mullo_epi16(a, b), 7);
+    _mm256_store_si256(reinterpret_cast<__m256i *>(out + i), _mm512_cvtepi16_epi8(p));
+  }
+#elif defined(AVX256)
   constexpr int num_chunks = input_size / 16;
   constexpr int control = 0b11011000;
 

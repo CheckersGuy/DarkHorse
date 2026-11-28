@@ -48,8 +48,12 @@ void find_nnz_version3(int32_t *input, uint16_t *output, uint32_t &count_out) {
   auto base = _mm_setzero_si128();
   const auto increment = _mm_set1_epi16(8);
   for (auto i = 0; i < num_chnks; ++i) {
+#if defined(__AVX512VL__)
+    const int nnz = _mm256_cmpgt_epi32_mask(_mm256_load_si256(in + i), _mm256_setzero_si256());
+#else
     auto nnz = _mm256_movemask_ps(_mm256_castsi256_ps(
         _mm256_cmpgt_epi32(_mm256_load_si256(in + i), _mm256_setzero_si256())));
+#endif
 
     const auto offsets =
         _mm_load_si128(reinterpret_cast<const __m128i *>(&lookup_indices[nnz]));

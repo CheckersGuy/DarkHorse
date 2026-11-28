@@ -25,6 +25,14 @@ INCBIN(policy_perm, "policy_500M_40ep.perm"); // neuron permutation (sparsity)
 extern "C" int getmove(int board[8][8], int color, double maxtime,
                        char str[1024], int *playnow, int info, int moreinfo,
                        struct CBmove *move) {
+#if defined(__AVX512BW__)
+  // AVX-512 build on a CPU without AVX-512: report instead of crashing
+  if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl")) {
+    snprintf(str, 1024, "DarkHorse-avx512 needs a CPU with AVX-512; use the vnni "
+                        "or avx2 engine");
+    return 0;
+  }
+#endif
 #if defined(__AVXVNNI__)
   // VNNI build on a CPU without AVX-VNNI: report instead of crashing
   if (!__builtin_cpu_supports("avxvnni")) {

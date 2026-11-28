@@ -336,6 +336,30 @@ void AccumulatorState<OutDim>::apply(const Accumulator<OutDim> &w, Color perp,
     }
   }
 #endif
+#if defined(__AVX512BW__)
+  // 512-bit path (MainEngine-avx512): 32 int16 per register
+  {
+    constexpr int regs512 = OutDim / 32 >= 16 ? 16 : OutDim / 32;
+    for (int k = 0; k < OutDim / 32; k += regs512) {
+      __m512i r[regs512];
+      for (int i = 0; i < regs512; ++i)
+        r[i] = _mm512_load_si512(input + (k + i) * 32);
+      for (int f = 0; f < num_active; ++f) {
+        const int16_t *col = w.ft_weights + OutDim * active_features[f] + k * 32;
+        for (int i = 0; i < regs512; ++i)
+          r[i] = _mm512_add_epi16(r[i], _mm512_load_si512(col + i * 32));
+      }
+      for (int f = 0; f < num_removed; ++f) {
+        const int16_t *col = w.ft_weights + OutDim * removed_features[f] + k * 32;
+        for (int i = 0; i < regs512; ++i)
+          r[i] = _mm512_sub_epi16(r[i], _mm512_load_si512(col + i * 32));
+      }
+      for (int i = 0; i < regs512; ++i)
+        _mm512_store_si512(input + (k + i) * 32, r[i]);
+    }
+    return;
+  }
+#endif
   auto *accu = reinterpret_cast<__m256i *>(input);
   constexpr int num_regs = 16; // number of available avx2 registers
   constexpr int OutRegisters = OutDim / 16; // each register can hold 16 int16_t

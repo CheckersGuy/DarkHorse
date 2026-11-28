@@ -282,6 +282,14 @@ EXAMPLES
 }
 
 int main(int argl, const char **argc) {
+#if defined(__AVX512BW__)
+  // MainEngine-avx512 on a CPU without AVX-512: report instead of crashing
+  if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl")) {
+    std::cerr << "MainEngine-avx512 needs a CPU with AVX-512 (AMD Zen 4+ / Intel "
+                 "server and 11th gen); use MainEngine-vnni or MainEngine" << std::endl;
+    return 1;
+  }
+#endif
 #if defined(__AVXVNNI__)
   // MainEngine-vnni on a CPU without AVX-VNNI: report instead of crashing
   if (!__builtin_cpu_supports("avxvnni")) {

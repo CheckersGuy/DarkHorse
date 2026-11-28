@@ -72,6 +72,13 @@ set(VNNI_FLAGS "-mavxvnni")
 add_executable(MainEngine-vnni ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
 target_compile_options(MainEngine-vnni PRIVATE ${VNNI_FLAGS})
 target_compile_definitions(MainEngine-vnni PUBLIC "USEDB")
+# AVX-512 variant: MainEngine-vnni plus 512-bit accumulator update and activation
+# (AMD Zen 4+ with AVX-VNNI = Zen 5, Intel with AVX-512 + AVX-VNNI). Bit-exact.
+set(AVX512_FLAGS -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavxvnni)
+add_executable(MainEngine-avx512 ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
+target_compile_options(MainEngine-avx512 PRIVATE ${AVX512_FLAGS})
+target_compile_definitions(MainEngine-avx512 PUBLIC "USEDB")
+set_target_properties(MainEngine-avx512 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
 add_executable(generator ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
 target_compile_definitions(generator PUBLIC "GENERATOR")
 if (UNIX)
@@ -84,24 +91,27 @@ if(WIN32)
   set(WIN32_STATIC_PTHREAD
     -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic
   )
-  # CheckerBoard engines: building the target "Dark" produces both DLLs,
-  # DarkHorse-<version>-avx2.dll and DarkHorse-<version>-vnni.dll (AVX-VNNI, see
-  # MainEngine-vnni). The version is also the one CheckerBoard shows ("name").
+  # CheckerBoard engines: building the target "Dark" produces three DLLs,
+  # DarkHorse-<version>-avx2.dll, -vnni.dll (AVX-VNNI, see MainEngine-vnni) and
+  # -avx512.dll (see MainEngine-avx512). The version is also the one CheckerBoard
+  # shows ("name").
   set(DARKHORSE_VERSION "1.1")
-  foreach(variant avx2 vnni)
+  foreach(variant avx2 vnni avx512)
     add_library(Dark-${variant} SHARED ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/CheckerBoard.cpp ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/CheckerBoard.h ${CHeaders} ${CSources})
     target_compile_definitions(Dark-${variant} PUBLIC "CHECKERBOARD" "DARKHORSE_VERSION=\"${DARKHORSE_VERSION}\"")
     set_target_properties(Dark-${variant} PROPERTIES PREFIX "" OUTPUT_NAME "DarkHorse-${DARKHORSE_VERSION}-${variant}")
     target_link_libraries(Dark-${variant} ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/egdb64.lib ${WIN32_STATIC_PTHREAD})
   endforeach()
   target_compile_options(Dark-vnni PRIVATE ${VNNI_FLAGS})
-  add_custom_target(Dark DEPENDS Dark-avx2 Dark-vnni)
+  target_compile_options(Dark-avx512 PRIVATE ${AVX512_FLAGS})
+  add_custom_target(Dark DEPENDS Dark-avx2 Dark-vnni Dark-avx512)
   target_compile_definitions(MainEngine PUBLIC "USEDB")
 
   add_library(RustDll SHARED ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/helper.h ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/helper.cpp ${CHeaders} ${CSources})
 
   target_link_libraries(MainEngine ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/egdb64.lib ${WIN32_STATIC_PTHREAD})
   target_link_libraries(MainEngine-vnni ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/egdb64.lib ${WIN32_STATIC_PTHREAD})
+  target_link_libraries(MainEngine-avx512 ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/egdb64.lib ${WIN32_STATIC_PTHREAD})
   target_link_libraries(RustDll ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/egdb64.lib )
 endif()
 add_executable(sparse_opt ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/test.cpp ${CHeaders} ${CSources})
