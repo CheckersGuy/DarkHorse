@@ -27,8 +27,16 @@ import sys
 import threading
 import time
 
-PS_LOOP = ("while($true){ (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor "
-           "-Filter \"Name='_Total'\").PercentProcessorTime; Start-Sleep -Seconds 5 }")
+# every 5 s: "<total CPU %> <GPU 3D % of Windows programs>". The 3D load excludes the
+# WSL VM (vmwp/vmmem: CUDA of the WSL training shows up as 3D there). A game drives
+# the 3D engine even when the generation starves it of CPU (it then uses little CPU,
+# so the CPU measurement alone does not see it).
+PS_LOOP = ("while($true){ "
+           "$c=(Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\").PercentProcessorTime; "
+           "$ex=@((Get-Process -Name vmwp,vmmem,vmmemWSL -ErrorAction SilentlyContinue).Id); "
+           "$g=0; foreach($e in (Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine)){ "
+           "if($e.Name -like '*engtype_3D*' -and $e.Name -match 'pid_(\\d+)_' -and $ex -notcontains [int]$matches[1]){ $g+=$e.UtilizationPercentage } }; "
+           "\"$c $g\"; Start-Sleep -Seconds 5 }")
 
 
 def cpu_times():
@@ -89,6 +97,10 @@ def main():
                     help="extra CPUs left free while other programs use the CPU")
     ap.add_argument("--min-active", type=int, default=1,
                     help="engines that always keep running (0 = may pause completely)")
+    ap.add_argument("--game-engines", type=int, default=6,
+                    help="engines while a Windows program uses the GPU's 3D engine (game)")
+    ap.add_argument("--game-gpu", type=float, default=15.0,
+                    help="GPU 3D load (%%) of Windows programs that counts as a game")
     args = ap.parse_args()
     ncpu = os.cpu_count() or 1
     log = open(os.path.join(args.run_dir, "throttle.log"), "a", buffering=1)
@@ -108,11 +120,14 @@ def main():
         log.write(f"{time.strftime('%F %T')} cannot read the Windows CPU load ({e}); "
                   "all engines keep running (lowest priority only)\n")
 
+    gpu3d = []                             # GPU 3D load of Windows programs (%)
+
     def reader():
         for line in ps.stdout:
-            line = line.strip()
-            if line.isdigit():
-                win.append(float(line))
+            f = line.split()
+            if len(f) == 2 and all(x.replace(".", "", 1).isdigit() for x in f):
+                win.append(float(f[0]))
+                gpu3d.append(float(f[1]))
     if ps is not None:
         threading.Thread(target=reader, daemon=True).start()
 
@@ -137,6 +152,7 @@ def main():
 
     other_ema, last_target = None, None
     last_match = 0.0      # SPSA starts the match tool once per iteration: hold for 5 min
+    last_game = 0.0       # game detected (GPU 3D load): hold for 60 s
     t0, i0 = cpu_times()
     log.write(f"{time.strftime('%F %T')} throttle start: {ncpu} CPUs, interval {args.interval:g} s, "
               f"reserve {args.reserve}\n")
@@ -148,6 +164,10 @@ def main():
         if os.path.exists(paused_flag):
             continue                       # local_run.sh pause: everything is stopped
         samples, win[:] = win[:], []
+        g3d, gpu3d[:] = gpu3d[:], []
+        if g3d and max(g3d) >= args.game_gpu:
+            last_game = time.time()
+        game_hold = time.time() - last_game < 60
         if match_running():
             last_match = time.time()
         match_hold = time.time() - last_match < 300
@@ -165,6 +185,8 @@ def main():
         other_cpus = other_ema / 100.0 * ncpu
         busy = other_cpus + (args.reserve if other_ema > 5.0 else 0)
         target = max(min(args.min_active, n), min(n, int(round(ncpu - busy))))
+        if game_hold:
+            target = min(target, max(min(args.min_active, n), args.game_engines))
         if match_hold:
             target = 0                     # SPRT / SPSA / match running: freeze everything
         running = [p for p, s in procs if p not in frozen]
@@ -184,10 +206,14 @@ def main():
                 frozen.discard(p)
         with open(state_file, "w") as f:
             wv = sum(samples) / len(samples) if samples else 0
+            gv = max(g3d) if g3d else 0
             f.write(f"{time.strftime('%F %T')} windows {wv:.0f} % wsl {wsl:.0f} % other {other_ema:.0f} % "
-                    f"-> {target}/{n} engines running{' (match tool running)' if match_hold else ''}\n")
+                    f"gpu3d {gv:.0f} % -> {target}/{n} engines running"
+                    f"{' (match tool running)' if match_hold else ' (game: GPU 3D load)' if game_hold else ''}\n")
         if target != last_target:
-            why = "match tool (SPRT/SPSA) running" if match_hold else f"other programs {other_ema:.0f} % of the CPU"
+            why = ("match tool (SPRT/SPSA) running" if match_hold else
+                   "game (GPU 3D load of a Windows program)" if game_hold else
+                   f"other programs {other_ema:.0f} % of the CPU")
             log.write(f"{time.strftime('%F %T')} {why} -> {target} of {n} engines running\n")
             last_target = target
     release_all()

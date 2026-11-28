@@ -121,9 +121,10 @@ def main():
         thr = ""
         try:
             t = open(os.path.join(d, "throttle.state")).read().strip()
-            m = re.search(r"other (\d+) % -> (\d+)/(\d+)", t)
+            m = re.search(r"other (\d+) %.*?-> (\d+)/(\d+)", t)
             if m and run and not paused:
-                thr = f" (adaptive: {m.group(2)} of {m.group(3)} engines active, other programs {m.group(1)} % CPU)"
+                game = ", game detected (GPU 3D)" if "game" in t else ""
+                thr = f" (adaptive: {m.group(2)} of {m.group(3)} engines active, other programs {m.group(1)} % CPU{game})"
         except OSError:
             pass
         total = s["total"] or 1
