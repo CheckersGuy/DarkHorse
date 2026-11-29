@@ -57,6 +57,40 @@ def check_fen(fen):
     return fen.replace(" ", "")
 
 
+_building = set()
+
+
+def engine_for(f):
+    """the engine build for the request: the chosen build, or the bucket-scheme build that the
+    chosen value / policy net needs (MainEngine-avx512-vbN / -pbN, built in the background)"""
+    need = []
+    for key in ("value_file", "policy_file"):
+        if f.get(key):
+            p = os.path.join(NETS, os.path.basename(f[key]))
+            exe = cat.eval_binary(p)
+            if exe is None and cat.quant_arch(p):
+                raise Bad(f"{os.path.basename(p)}: no engine build for this net width (L1)")
+            if exe and os.path.basename(exe) != "MainEngine-avx512":
+                need.append(os.path.basename(exe))
+    if not need:
+        return engine(f.get("build"))
+    if len(need) > 1:
+        raise Bad("value and policy net both use another bucket scheme: no engine build for that combination")
+    exe = os.path.join(BUILD_DIR, need[0])
+    if not os.path.exists(exe):
+        if need[0] not in _building:
+            _building.add(need[0])
+            def build(t=need[0]):
+                try:
+                    subprocess.run(["nice", "-n", "5", "cmake", "--build", ".", "--target", t, "-j", "8"], cwd=ROOT,
+                                   capture_output=True, timeout=1800)
+                finally:
+                    _building.discard(t)
+            threading.Thread(target=build, daemon=True).start()
+        raise Bad(f"this net needs the engine build {need[0]}: it is being built (1-2 min), try again then")
+    return exe
+
+
 def net_opts(f):
     """--policy_file / --value_file / --policy_scale from the request (only nets in Networks/)"""
     out = []
@@ -218,7 +252,7 @@ _alock = threading.Lock()
 
 
 def _analyzer(f):
-    exe = engine(f.get("build"))
+    exe = engine_for(f)
     cmd = [exe, "--analyze"] + net_opts(f)
     key = " ".join(cmd)
     with _alock:
@@ -363,7 +397,7 @@ def finish(t, fn):
 
 
 def search_cmd(f, fen, multipv=None):
-    cmd = [engine(f.get("build")), "--search", "--position", fen,
+    cmd = [engine_for(f), "--search", "--position", fen,
            "--time", str(num(f.get("ms"), 1, 3_600_000, "time (ms)", default=2000)),
            "--multipv", str(multipv or num(f.get("multipv"), 1, 40, "multipv", default=3)),
            "--threads", str(num(f.get("threads"), 1, 64, "threads", default=4)),

@@ -75,7 +75,7 @@ export default function EngineTab() {
 
   // policy + static eval of the shown position: cached per position and net settings,
   // the neighbouring positions of the line are fetched ahead (instant stepping)
-  const [ana, setAna] = useState(null), [ana2, setAna2] = useState(null);
+  const [ana, setAna] = useState(null), [ana2, setAna2] = useState(null), [anaTry, setAnaTry] = useState(0);
   const cache = useRef(new Map());
   const anaGet = useCallback((f, policy_file) => {
     const body = { fen: f, build: nets.build, value_file: nets.value_file || undefined, policy_scale: nets.policy_scale || undefined, policy_file };
@@ -83,7 +83,9 @@ export default function EngineTab() {
     if (!cache.current.has(key)) {
       if (cache.current.size > 3000) cache.current.clear();
       cache.current.set(key, fetch("/api/engine/analyze", { method: "POST", headers: { "Content-Type": "application/json", "X-DH": "1" }, body: JSON.stringify(body) })
-        .then((r) => r.json()).then((d) => (d.ok === false ? (cache.current.delete(key), null) : d)).catch(() => (cache.current.delete(key), null)));
+        // an error is shown (not cached): e.g. a bucket-scheme net whose engine build is still being built
+        .then((r) => r.json()).then((d) => (d.ok === false ? (cache.current.delete(key), { error: d.error || "the engine failed" }) : d))
+        .catch(() => (cache.current.delete(key), { error: "no answer from the control server" })));
     }
     return cache.current.get(key);
   }, [nets.build, nets.value_file, nets.policy_scale]);
@@ -91,10 +93,19 @@ export default function EngineTab() {
     if (edit) return;
     let live = true;
     const p1 = nets.policy_file || undefined, p2 = nets.compare ? (nets.compare === "embedded" ? undefined : nets.compare) : null;
-    Promise.all([anaGet(fen, p1), p2 === null ? null : anaGet(fen, p2)]).then(([a, b]) => { if (live) { setAna(a); setAna2(b); } });
-    for (const k of [cur + 1, cur + 2, cur - 1]) if (line.fens[k]) anaGet(line.fens[k], p1);   // prefetch
-    return () => { live = false; };
-  }, [fen, nets, edit, anaGet]);
+    let retry;
+    Promise.all([anaGet(fen, p1), p2 === null ? null : anaGet(fen, p2)]).then(([a, b]) => {
+      if (!live) return;
+      if (a?.error || b?.error) {   // shown, and asked again after 8 s (a build in progress finishes)
+        setAna({ error: a?.error || b?.error }); setAna2(null);
+        retry = setTimeout(() => setAnaTry((x) => x + 1), 8000);
+        return;
+      }
+      setAna(a); setAna2(b);
+      for (const k of [cur + 1, cur + 2, cur - 1]) if (line.fens[k]) anaGet(line.fens[k], p1);   // prefetch
+    });
+    return () => { live = false; clearTimeout(retry); };
+  }, [fen, nets, edit, anaGet, anaTry]);
 
   // play a move from the shown position (keeps the rest of the line when it is the line's next move)
   const play = useCallback(async (mv) => {
@@ -125,7 +136,10 @@ export default function EngineTab() {
   const netMove = useCallback(() => {
     if (!ana || posKey(ana.fen) !== posKey(fen)) return;
     if (!ana.moves.length) return toast.info("No legal moves: the side to move has lost.");
-    const score = (m) => (ana.policy ? m.prob : m.value);
+    // the net chosen under "distribution": value net -> the best child value, policy net (and
+    // "both") -> the policy's top move; captures always by the value net
+    const byValue = !ana.policy || nets.dist === "value";
+    const score = (m) => (byValue ? m.value ?? -Infinity : m.prob);
     const order = [...ana.moves].sort((a, b) => score(b) - score(a));
     // only the side that is ahead avoids repetitions; the side behind may repeat (a draw is its
     // best defence). Ahead = static eval > 0 (with a capture on the board: the best
@@ -136,7 +150,7 @@ export default function EngineTab() {
     if (!m) return toast.warning("Every legal move repeats a position of this line.");
     if (m !== order[0]) toast.message(`${order[0].move} would repeat ply ${repeats(order[0]).slice(-1)[0]}: played ${m.move} instead (ahead: ${fmtScore(own)})`);
     play(`${m.from}-${m.to}`);
-  }, [ana, fen, repeats, play]);
+  }, [ana, fen, repeats, play, nets.dist]);
   const loadGame = (g, label) => { setLine({ ...g, label: label || g.label }); setCur(0); setSel(null); setGame(null); setSearch(null); };
 
   const onSquare = (q) => {
@@ -234,7 +248,7 @@ export default function EngineTab() {
               <Button size="icon" variant="outline" onClick={() => setCur(Math.min(line.moves.length, cur + 1))} title="forward (→)"><ChevronRight className="h-4 w-4" /></Button>
               <Button size="icon" variant="outline" onClick={() => setCur(line.moves.length)} title="end (End)"><ChevronLast className="h-4 w-4" /></Button>
               <Button size="sm" className="ml-2" onClick={netMove} disabled={!ana || !ana.moves?.length}
-                title="the policy net's best move (captures: the value net's); the side that is ahead (static eval > 0) never repeats a position of this line, the side behind may (key N)">
+                title={`${nets.dist === "value" ? "the value net's best move (highest child value)" : "the policy net's best move (captures: the value net's)"}, as chosen under 'distribution'; the side that is ahead (static eval > 0) never repeats a position of this line, the side behind may (key N)`}>
                 <Play className="h-3.5 w-3.5" /> Net move</Button>
             </div>
           )}
@@ -353,7 +367,7 @@ function PolicyPanel({ ana, ana2, info, nets, setNets, play, repeats = () => [] 
           <Lbl>value-net temperature T{dist === "policy" && <span className="ml-1 font-normal normal-case tracking-normal">(value-net distribution only)</span>}</Lbl>
           <Choice size="sm" value={T} onChange={(x) => setNets({ ...nets, vtemp: x })} options={["5", "10", "20", "50", "100"]} /></div>
       </div>
-      {!ana ? <p className="text-sm text-muted-foreground">evaluating…</p> : (
+      {ana?.error ? <p className="text-sm text-bad">{ana.error}</p> : !ana ? <p className="text-sm text-muted-foreground">evaluating…</p> : (
         <>
           <div className="mb-3 flex flex-wrap gap-x-6 gap-y-1 text-sm">
             <span><span className="lbl text-muted-foreground">static eval</span> <b className="tnum">{fmtScore(ana.value)}</b> <span className="text-muted-foreground">for {sideName(ana.side)}{ana.quiet ? "" : " (not quiet: a capture is pending)"}</span></span>

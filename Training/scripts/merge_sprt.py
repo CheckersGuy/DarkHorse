@@ -167,6 +167,9 @@ def plan(opts1, opts2, ended=None, changed_at=None):
             base = os.path.basename(v)[:-len(".quant")] if v.endswith(".quant") else None
             if not base:
                 return dict(state="manual", changes=[], reason=f"{k}: not a .quant file")
+            arch = cat.quant_arch(v) if os.path.exists(v) else None
+            if arch and arch[2] != 128:
+                return dict(state="manual", changes=[], reason=f"{k}: a {arch[2]}-bucket net, the engine embeds 128-bucket nets")
             cur = re.search(rf'^INCBIN\({sym},\s*"([^"]+)\.dhn"\)', incbin, re.M)
             if not cur or cur.group(1) != base:
                 if not os.path.exists(v):
