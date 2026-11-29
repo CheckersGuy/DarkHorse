@@ -10,8 +10,9 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { FormGrid, Field, TextF, NumF, SelF, startAtToEpoch, StartAt } from "./FormKit";
 
-const DEF = { train_limit: "", net: "policy", name: "", l1: 1024, epochs: 40, lr: "5e-3", schedule: "cosine", warmup: "0.01", label_mode: "soft", temperature: 20, start_at: "", train: "", val: "", resume: false };
-export const fromJob = (j) => ({ ...DEF, ...j, train_limit: j.train_limit ? String(j.train_limit) : "", start_at: "" });
+const DEF = { train_limit: "", net: "policy", name: "", l1: 1024, epochs: 40, lr: "5e-3", schedule: "cosine", warmup: "0.01", label_mode: "soft", temperature: 20, start_at: "", train: "", val: "", resume: false, then: "none", then_bounds: "normal" };
+export const fromJob = (j) => ({ ...DEF, ...j, train_limit: j.train_limit ? String(j.train_limit) : "", start_at: "",
+  then: j.then_sprt ? "sprt" : "none", then_bounds: j.then_sprt && j.then_sprt.elo0 < 0 ? "nr" : "normal" });
 
 const fmtPos = (p) => (p >= 1e9 ? `${(p / 1e9).toFixed(2)}B` : `${(p / 1e6).toFixed(p >= 1e8 ? 0 : 1)}M`);
 const epochsText = (r) => `${r.epochs_done}${r.epochs ? ` / ${r.epochs}` : ""} epochs`;
@@ -79,7 +80,8 @@ export default function TrainForm({ c, st, prefill, editId, nonce, onDone }) {
     const m = lim.match(/^(\d+(?:\.\d+)?)([kKmMbB]?)$/);
     if (lim && !m) return toast.error("positions: a number, e.g. 250M or 250000000");
     const train_limit = m ? Math.round(parseFloat(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1)) : 0;
-    const d = { ...v, resume: mode === "continue", train_limit, not_before: startAtToEpoch(v.start_at), replace: editId || undefined };
+    const then_sprt = v.then === "sprt" ? { elo0: v.then_bounds === "normal" ? 0 : -3, elo1: v.then_bounds === "normal" ? 3 : 1, book: "mixed_70_150.book" } : undefined;
+    const d = { ...v, resume: mode === "continue", train_limit, not_before: startAtToEpoch(v.start_at), replace: editId || undefined, then_sprt };
     if ((await post("/api/queue/train", d)).ok) onDone();
   };
   const cont = mode === "continue";
@@ -146,6 +148,15 @@ export default function TrainForm({ c, st, prefill, editId, nonce, onDone }) {
           <Field label="training data" wide><SelF v={v} set={set} k="train" options={files.map((f) => ({ value: f, label: f.split("/").pop(), hint: [cnt(f), f.startsWith("/mnt/c/") ? "C: drive" : "Linux disk"].filter(Boolean).join(" · "), title: f }))} /></Field>
           </>}
           <Field label="validation data" wide><SelF v={v} set={set} k="val" options={files.map((f) => ({ value: f, label: f.split("/").pop(), hint: [cnt(f), f.startsWith("/mnt/c/") ? "C: drive" : "Linux disk"].filter(Boolean).join(" · "), title: f }))} /></Field>
+          <Field label="afterwards" wide tip="after a finished training: once every epoch is evaluated on the validation set, the best epoch (policy: lowest regret, value: lowest loss) is tested against the embedded net">
+            <div className="flex flex-wrap items-center gap-3">
+              <Choice value={v.then} onChange={(x) => set({ ...v, then: x })} options={[{ value: "none", label: "nothing" }, { value: "sprt", label: "SPRT of the best epoch" }]} />
+              {v.then === "sprt" && <Choice size="sm" value={v.then_bounds} onChange={(x) => set({ ...v, then_bounds: x })}
+                options={[{ value: "normal", label: "normal [0, 3]" }, { value: "nr", label: "non-regression [-3, 1]" }]} />}
+            </div>
+            {v.then === "sprt" && <p className="mt-1.5 text-xs text-muted-foreground">
+              {(v.net === "value" ? "6,000 nodes per move" : `20 ms per move, POLICY_SCALE_X100 = current default`)} · mixed_70_150 · against the embedded net</p>}
+          </Field>
           <Field label="start at" wide><StartAt v={v} set={set} st={st} kind="train" /></Field>
         </FormGrid>
         <div className="mt-5 flex items-center justify-end gap-3">

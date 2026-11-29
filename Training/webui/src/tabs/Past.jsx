@@ -1,5 +1,7 @@
 // past runs per job kind (SPRT / tuning / training): replaces the old History tab
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend } from "recharts";
+import { Checkbox } from "@/components/ui/checkbox";
 import { useCatalog, useStatus, post } from "@/lib/api";
 import { useUI } from "@/lib/store";
 import { Button } from "@/components/ui/button";
@@ -86,6 +88,7 @@ function MergeCell({ r, merged, busy }) {
 }
 
 export function PastSprts() {
+  const ui = useUI();
   const { data } = useCatalog("history", 30000);
   const st = useStatus();
   const mergeJobs = (st?.control?.queue || []).filter((j) => j.kind === "merge");
@@ -94,7 +97,7 @@ export function PastSprts() {
   const [q, setQ] = useState(""), [res, setRes] = useState("");
   const all = useMemo(() => (data?.sprt || []).map((x) => ({
     name: x.name.replace(/_sprt(_[a-z0-9]+)?$/i, ""), result: x.result, ended: x.ended, elo: x.last.elo, err: x.last.err, llr: x.last.llr,
-    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log, plan: x.merge_plan,
+    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log, plan: x.merge_plan, games: x.games,
     rplan: x.remove_plan, rjob: x.remove_job })), [data]);
   const list = all.filter((r) => (!res || r.result === res) && (!q || `${r.name} ${r.opts1.join(" ")} ${r.opts2.join(" ")} ${r.book}`.toLowerCase().includes(q.toLowerCase())));
   const cols = [
@@ -109,6 +112,9 @@ export function PastSprts() {
     { id: "opts", header: "engine 1 options", enableSorting: false, meta: { align: "left", wrap: true, className: "min-w-[150px] max-w-[300px]" },
       cell: (c) => { const r = c.row.original; return <><Chips items={r.opts1} max={4} />{r.opts2?.length ? <div className="mt-1 text-xs text-muted-foreground">engine 2: <Chips items={r.opts2} max={3} /></div> : null}</>; } },
     { accessorKey: "ended", header: "ended", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
+    { id: "games", header: "games", enableSorting: false, cell: (c) => { const g = c.row.original.games; return g ? (
+        <Button size="sm" variant="outline" title={`${g.n} recorded games: engine 1 won ${g.won}, lost ${g.lost}, drew ${g.draw}. Opens the lost ones in the Engine tab's game analysis.`}
+          onClick={() => ui.openEngineGames(g.path, "lost")}>{g.lost} lost</Button>) : null; } },
     { id: "merge", header: "merge / remove", enableSorting: false, cell: (c) => { const r = c.row.original, f = lastFail(r.log); return <>
         {r.result === "H0" ? <RemoveCell r={r} /> : <MergeCell r={r} merged={data?.merged?.[r.log]} busy={busyFor(r.log)} />}
         {f && !data?.merged?.[r.log] && !busyFor(r.log) && <div className="mt-1 max-w-[220px] whitespace-normal text-xs text-bad">{f.result}</div>}</>; } },
@@ -146,9 +152,65 @@ export function PastTunings() {
   );
 }
 
+// ---- comparison of training runs: every epoch on the common validation set (auto-evaluation)
+// categorical slots 1-6 of the validated reference palette (light / dark), fixed order
+const RUN_COLORS_LIGHT = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"];
+const RUN_COLORS_DARK = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23"];
+const runColors = () => (document.documentElement.classList.contains("dark") ? RUN_COLORS_DARK : RUN_COLORS_LIGHT);
+const METRICS = {
+  policy: [["regret", "regret", false], ["top1_tie10", "top-1 tie 10", true], ["top1_tie5", "top-1 tie 5", true], ["ce_hard", "CE", false],
+           ["blunder50", "blunders > 50", false], ["pmax", "pmax", null], ["entropy", "entropy", null]],
+  value: [["loss", "loss", false], ["mae_cp", "MAE (cp)", false], ["sign_acc", "sign accuracy", true], ["value_acc", "value accuracy", true],
+          ["value_regret", "value regret", false]],
+};
+const runSize = (run) => { const m = run.match(/_(\d+(?:\.\d+)?)M$/); return m ? +m[1] * 1e6 : null; };
+
+function CompareRuns({ runs, onClear }) {
+  const kind = runs[0]?.kind;
+  const [metric, setMetric] = useState(METRICS[kind][0][0]);
+  const [xMode, setX] = useState("epoch");
+  useEffect(() => { if (!METRICS[kind].some(([k]) => k === metric)) setMetric(METRICS[kind][0][0]); }, [kind]);
+  const [, label, higherBetter] = METRICS[kind].find(([k]) => k === metric) || METRICS[kind][0];
+  const series = runs.map((r, i) => ({ run: r.run, color: runColors()[i], data: r.files.filter((f) => f.eval?.[metric] != null).map((f) => ({
+    x: xMode === "epoch" ? f.epoch : ((f.epoch + 1) * (runSize(r.run) || 0)) / 1e6, y: f.eval[metric] })) }));
+  const fmtY = (v) => (Math.abs(v) < 0.1 ? v.toFixed(4) : Math.abs(v) < 10 ? v.toFixed(3) : v.toFixed(2));
+  return (
+    <Card>
+      <CardTitle right={<Button size="sm" variant="outline" onClick={onClear}>clear selection</Button>}>
+        Compare {runs.length} {kind} runs <span className="font-normal text-muted-foreground">(every epoch on the common validation set, engine int8)</span></CardTitle>
+      <div className="mb-3 flex flex-wrap items-center gap-x-6 gap-y-2">
+        <Choice size="sm" value={metric} onChange={setMetric} options={METRICS[kind].map(([k, l]) => ({ value: k, label: l }))} />
+        <Choice size="sm" value={xMode} onChange={setX} options={[{ value: "epoch", label: "x: epoch" }, { value: "pos", label: "x: positions trained" }]} />
+        {higherBetter != null && <span className="text-xs text-muted-foreground">{higherBetter ? "higher is better" : "lower is better"}</span>}
+      </div>
+      <div className="h-[300px]">
+        <ResponsiveContainer>
+          <LineChart margin={{ top: 8, right: 16, left: 4, bottom: 4 }}>
+            <CartesianGrid vertical={false} />
+            <XAxis dataKey="x" type="number" domain={["dataMin", "dataMax"]} allowDuplicatedCategory={false} tickLine={false}
+              tickFormatter={(v) => (xMode === "epoch" ? v : v >= 1000 ? `${(v / 1000).toFixed(1)}B` : `${Math.round(v)}M`)} />
+            <YAxis width={62} domain={["auto", "auto"]} tickFormatter={fmtY} tickLine={false} axisLine={false} />
+            <Tooltip contentStyle={{ background: "rgb(var(--card))", border: "1px solid rgb(var(--border))", borderRadius: 10, fontSize: 12.5 }}
+              labelFormatter={(v) => (xMode === "epoch" ? `epoch ${v}` : `${n(v)}M positions`)} formatter={(v, name) => [fmtY(v), name]} />
+            <Legend wrapperStyle={{ fontSize: 12.5 }} />
+            {series.map((sr) => <Line key={sr.run} data={sr.data} dataKey="y" name={sr.run} stroke={sr.color} strokeWidth={2}
+              dot={{ r: 2.5, strokeWidth: 0, fill: sr.color }} activeDot={{ r: 5 }} isAnimationActive={false} />)}
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+      {xMode === "pos" && series.some((sr, i) => !runSize(runs[i].run)) && <p className="mt-1 text-xs text-warn">The run size is not known for some runs (no _NNN.NM in the name): their x values are 0.</p>}
+    </Card>
+  );
+}
+
 export function PastTrainings() {
   const { data } = useCatalog("nets", 60000);
   const [kind, setKind] = useState("");
+  // runs to compare (same net type, at most 6); ?cmp=run1,run2 preselects (bookmarks, tests)
+  const [sel, setSel] = useState(() => (new URLSearchParams(location.search).get("cmp") || "").split(",").filter(Boolean).slice(0, 6));
+  const toggle = (r) => setSel((x) => x.includes(r.run) ? x.filter((y) => y !== r.run)
+    : [...x.filter((y) => (data?.nets || []).find((z) => z.run === y)?.kind === r.kind), r.run].slice(-6));
+  const selRuns = sel.map((x) => (data?.nets || []).find((z) => z.run === x)).filter(Boolean);
   const rows = (data?.nets || []).filter((r) => !r.embedded && (r.kind === "policy" || r.kind === "value") && (!kind || r.kind === kind)).map((r) => {
     const ev = r.files.filter((f) => f.eval);
     const best = r.kind === "policy" ? ev.sort((a, b) => a.eval.regret - b.eval.regret)[0] : ev.sort((a, b) => a.eval.loss - b.eval.loss)[0];
@@ -156,7 +218,11 @@ export function PastTrainings() {
       key: best ? (r.kind === "policy" ? best.eval.regret : best.eval.loss) : null };
   });
   const cols = [
-    { accessorKey: "run", header: "run", cell: (c) => <b>{c.getValue()}</b>, meta: { wrap: true, className: "break-words" } },
+    { id: "cmp", header: "compare", enableSorting: false, cell: (c) => { const r = c.row.original, i = sel.indexOf(r.run);
+      return <label className="inline-flex cursor-pointer items-center gap-1.5" title="compare (up to 6 runs of one net type)">
+        <Checkbox checked={i >= 0} onCheckedChange={() => toggle(r)} />
+        {i >= 0 && <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: runColors()[i] }} />}</label>; } },
+    { accessorKey: "run", header: "run", cell: (c) => <b>{c.getValue()}</b>, meta: { align: "left", wrap: true, className: "break-words" } },
     { accessorKey: "kind", header: "net", meta: { align: "left" } },
     { accessorKey: "epochs", header: "epochs" },
     { id: "best", header: "best (common validation set)", accessorFn: (r) => r.key ?? 1e9, sortDescFirst: false,
@@ -166,11 +232,14 @@ export function PastTrainings() {
     { accessorKey: "mtime", header: "last epoch", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
   ];
   return (
+    <>
+    {selRuns.length > 0 && <CompareRuns runs={selRuns} onClear={() => setSel([])} />}
     <Card>
       <CardTitle right={<Choice size="sm" value={kind} onChange={setKind} options={[{ value: "", label: "all nets" }, { value: "policy", label: "policy" }, { value: "value", label: "value" }]} />}>
         Past training runs <span className="font-normal text-muted-foreground">({rows.length}; details in the <a className="text-primary" href="#nets">Network</a> tab)</span>
       </CardTitle>
       {!data ? <div className="text-sm text-muted-foreground">loading…</div> : <DataTable data={rows} columns={cols} initialSort={[{ id: "mtime", desc: true }]} />}
     </Card>
+    </>
   );
 }

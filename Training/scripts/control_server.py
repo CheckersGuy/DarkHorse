@@ -390,6 +390,13 @@ def new_train(f, q):
              lr=num(f.get("lr", 5e-3), 1e-6, 1.0, "learning rate", float), schedule=sched,
              warmup=num(f.get("warmup", 0.01), 0, 0.5, "warm-up", float),
              train_limit=num(f.get("train_limit") or 0, 0, 10**12, "positions"))
+    ts = f.get("then_sprt")
+    if ts:  # after the training: SPRT of the best epoch against the embedded net
+        lo, hi = num(ts.get("elo0", 0), -20, 20, "elo0", float), num(ts.get("elo1", 3), -20, 20, "elo1", float)
+        if hi <= lo:
+            raise Bad("SPRT bounds: elo1 must be larger than elo0")
+        j["then_sprt"] = dict(elo0=lo, elo1=hi, book=book(ts.get("book") or "mixed_70_150.book"),
+                              mode="time" if net == "policy" else "nodes", time=20, nodes=6000)
     if net == "policy":
         lm = f.get("label_mode", "soft")
         if lm not in ("soft", "hard"):
@@ -883,6 +890,58 @@ class LiveCount:
 live = None
 
 
+def policy_scale_default():
+    try:
+        return int(re.search(r"inline int POLICY_SCALE_X100 = (\d+)",
+                             open(os.path.join(ROOT, "Checkers", "CheckerEngineX", "types.h")).read()).group(1))
+    except (OSError, AttributeError):
+        return 224
+
+
+def chain_sprt(j, q):
+    """training finished with a then_sprt: once every epoch is evaluated, queue the SPRT of the
+    best epoch (policy: lowest regret, value: lowest loss) against the embedded net"""
+    if not (j.get("result") or "").startswith("finished"):
+        j.update(then_state="skipped", then_note="no SPRT: the training did not finish")
+        return True
+    files = sorted(glob.glob(os.path.join(TRAIN, "Networks", glob.escape(j["name"]) + "_*M_[0-9]*.quant")),
+                   key=lambda p: int(re.search(r"_(\d+)\.quant$", p).group(1)))
+    if not files:
+        j.update(then_state="skipped", then_note="no SPRT: no epoch files found")
+        return True
+    cache = cat.read_json(cat.EVAL_CACHE, {})
+    metric = "regret" if j["net"] == "policy" else "loss"
+    vals = {p: ((cache.get(p) or {}).get("metrics") or {}).get(metric) for p in files}
+    if any(v is None for v in vals.values()):
+        note = f"SPRT waits for the evaluation ({sum(v is not None for v in vals.values())}/{len(files)} epochs)"
+        if j.get("then_note") != note:
+            j.update(then_state="waiting", then_note=note)
+            return True
+        return False
+    best = min(files, key=lambda p: vals[p])
+    ep = int(re.search(r"_(\d+)\.quant$", best).group(1))
+    ts = j["then_sprt"]
+    opts1 = (f"policy_file={best} POLICY_SCALE_X100={policy_scale_default()}" if j["net"] == "policy"
+             else f"value_file={best}")
+    base = re.sub(r"[^A-Za-z0-9_]", "_", f"{j['name']}_e{ep}")[:36]
+    name, k = base, 2
+    while True:
+        try:
+            sj = new_sprt(dict(name=name, mode=ts["mode"], time=ts["time"], nodes=ts["nodes"], elo0=ts["elo0"],
+                               elo1=ts["elo1"], book=ts["book"], opts1=opts1, opts2=""), q)
+            break
+        except Bad as e:
+            if "exists" not in str(e) and "already" not in str(e) or k > 9:
+                j.update(then_state="skipped", then_note=f"no SPRT: {e}")
+                return True
+            name, k = f"{base}_{k}", k + 1
+    sj.update(id=f"q{int(time.time() * 1000)}", state="queued", created=time.time(), git=cat.git_state(),
+              note=f"best epoch of {j['name']} ({metric} {vals[best]:.4g})")
+    q.append(sj)
+    j.update(then_state="queued", then_note=f"SPRT {name}: epoch {ep} ({metric} {vals[best]:.4g})")
+    return True
+
+
 def scheduler():
     while True:
         try:
@@ -932,6 +991,10 @@ def scheduler():
                                 j["result"] = ("bench OK" if b.get("bench_ok") else
                                                "BUILD FAILED" if not b.get("build_ok") else "bench MISMATCH")
                         changed = True
+                for j in list(q):  # trainings with a follow-up SPRT
+                    if j["kind"] == "train" and j["state"] == "done" and j.get("then_sprt") and \
+                            j.get("then_state") not in ("queued", "skipped") and j.get("result_v2") == 2:
+                        changed = chain_sprt(j, q) or changed
                 for j in q:
                     if j["kind"] == "train" and j["state"] == "done" and j.get("result_v2") != 2:
                         j["result"], j["result_v2"] = train_result(j, q), 2
@@ -1066,6 +1129,13 @@ def catalog_part(part, run_dir):
         import merge_sprt
         changed_at = merge_sprt.defaults_changed_at()
         q_all = load_queue() + read_archive()
+        # recorded games of each SPRT (Train --games_out): counts from the engine-1 view
+        for x in h["sprt"]:
+            base = re.sub(r"_sprt(_[a-z0-9]+)?$", "", x["name"], flags=re.I)
+            gf = os.path.join(TRAIN, "sprt_games", base + ".games")
+            if os.path.exists(gf):
+                res = [l.rstrip("\n").rsplit(";", 1)[-1] for l in open(gf, errors="ignore") if l.count(";") == 3]
+                x["games"] = dict(path=gf, n=len(res), lost=res.count("0"), won=res.count("1"), draw=res.count("1/2"))
         for x in h["sprt"]:
             if x.get("result") == "H0":
                 try:
