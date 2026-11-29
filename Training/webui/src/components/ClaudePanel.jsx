@@ -1,6 +1,9 @@
 // Claude Code runs started from the page: live view of a run, review of a removal
 import { useEffect, useRef, useState } from "react";
-import { Sparkles, Square, Check, X, Wrench } from "lucide-react";
+import { Sparkles, Square, Check, X, Wrench, RotateCcw } from "lucide-react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import { useStatus } from "@/lib/api";
 import { post } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
@@ -25,6 +28,9 @@ export function useClaudeRun(tid, live = true) {
   return v;
 }
 
+// Claude's answers are Markdown (headings, numbered lists, code, tables)
+export const Md = ({ children }) => <div className="md"><Markdown remarkPlugins={[remarkGfm]}>{children || ""}</Markdown></div>;
+
 export function RunView({ events = [], running }) {
   const end = useRef(null);
   useEffect(() => { end.current?.scrollIntoView({ block: "nearest" }); }, [events.length]);
@@ -33,7 +39,7 @@ export function RunView({ events = [], running }) {
       {events.map((e, i) => e.kind === "tool"
         ? <div key={i} className="flex items-center gap-1.5 font-mono text-[11.5px] text-muted-foreground"><Wrench className="h-3 w-3 shrink-0" />{e.text}</div>
         : e.kind === "result" ? null
-        : <div key={i} className="whitespace-pre-wrap leading-relaxed">{e.text}</div>)}
+        : <Md key={i}>{e.text}</Md>)}
       {running && <div className="text-muted-foreground"><span className="animate-pulse">●</span> Claude is working…</div>}
       {!events.length && !running && <div className="text-muted-foreground">no output</div>}
       <div ref={end} />
@@ -43,24 +49,30 @@ export function RunView({ events = [], running }) {
 
 // read-only analysis of a finished job
 export function ExplainButton({ job }) {
-  const [tid, setTid] = useState(null), [open, setOpen] = useState(false);
+  const st = useStatus();
+  const known = st?.control?.explained?.[job.id];          // an analysis of this job exists
+  const [tid, setTid] = useState(null), [open, setOpen] = useState(false), [cached, setCached] = useState(false);
   const run = useClaudeRun(open ? tid : null);
-  const start = async () => {
+  const start = async (fresh = false) => {
     setOpen(true);
-    if (tid) return;
-    const r = await post("/api/claude/explain", { id: job.id }, { quiet: true });
-    if (r?.tid) setTid(r.tid);
+    if (tid && !fresh) return;
+    const r = await post("/api/claude/explain", { id: job.id, fresh }, { quiet: true });
+    if (r?.tid) { setTid(r.tid); setCached(!!r.cached); }
   };
   const done = run?.events?.some((e) => e.kind === "result");
+  const when = run?.events?.length ? new Date(run.events[run.events.length - 1].t * 1000).toLocaleString("en-GB", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
   return (
     <>
-      <Button size="icon" variant="ghost" className="h-7 w-7" title="Analyze with Claude (read-only)" onClick={start}><Sparkles /></Button>
+      <Button size="icon" variant="ghost" className={cn("h-7 w-7", known && "text-primary")} title={known ? "show Claude's analysis" : "Analyze with Claude (read-only)"} onClick={() => start(false)}>
+        <Sparkles className={known ? "fill-primary/25" : ""} /></Button>
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent title={`Why did ${job.name} end like this?`} className="max-w-3xl">
-          <p className="-mt-1 mb-3 text-xs text-muted-foreground">Claude reads the log and the code (read-only, nothing is changed). It can be wrong; check the evidence it names.</p>
+          <p className="-mt-1 mb-3 text-xs text-muted-foreground">
+            {cached ? `Saved analysis from ${when}. ` : ""}Claude reads the log and the code (read-only, nothing is changed). It can be wrong; check the evidence it names.</p>
           <RunView events={run?.events || []} running={!!tid && !done} />
           <div className="mt-3 flex justify-end gap-2">
             {tid && !done && <Button variant="outline" onClick={() => post("/api/claude/stop", { tid }, { quiet: true })}><Square className="h-4 w-4" /> Stop</Button>}
+            {done && <Button variant="outline" title="runs a new analysis (uses your Claude subscription)" onClick={() => start(true)}><RotateCcw className="h-4 w-4" /> Ask again</Button>}
             <Button variant="outline" onClick={() => setOpen(false)}>Close</Button>
           </div>
         </DialogContent>
@@ -99,7 +111,7 @@ export function RemovalDialog({ open, onOpenChange, rj }) {
               <Pill>{(rv.files || []).length} files</Pill>
               {rv.state !== "pending" && <Pill tone="info">{rv.state}{rv.commit ? ` ${rv.commit}` : ""}</Pill>}
             </div>
-            {rv.summary && <div className="whitespace-pre-wrap rounded-lg border bg-muted px-3.5 py-2.5 text-[13.5px]">{rv.summary}</div>}
+            {rv.summary && <div className="rounded-lg border bg-muted px-3.5 py-2.5 text-[13.5px]"><Md>{rv.summary}</Md></div>}
             <Diff text={rv.diff} />
             {rv.build_tail && <pre className="max-h-40 overflow-auto rounded border bg-muted p-2 text-xs">{rv.build_tail}</pre>}
             {rv.state === "pending" && (

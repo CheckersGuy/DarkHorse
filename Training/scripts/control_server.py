@@ -519,10 +519,12 @@ def review_action(f, q, action):
         nb.update(id=f"q{int(time.time() * 1000)}", state="queued", created=time.time(), git=cat.git_state())
         q.append(nb)
         return "discarded: the files are restored, a rebuild is queued"
-    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
-    diff = subprocess.run(["git", "diff"], cwd=ROOT, capture_output=True, text=True).stdout
-    if head != rv["head"] or diff[:400_000] != rv["diff"]:
-        raise Bad("the working tree changed since the review was prepared: discard it or commit by hand")
+    # only the files of this removal must be as reviewed (other commits in between are fine)
+    diff = subprocess.run(["git", "diff", "--", *files], cwd=ROOT, capture_output=True, text=True).stdout
+    since = subprocess.run(["git", "diff", "--stat", rv["head"], "HEAD", "--", *files], cwd=ROOT, capture_output=True,
+                           text=True).stdout.strip()
+    if diff[:400_000] != rv["diff"] or since:
+        raise Bad("the files of this removal changed since the review was prepared: discard it or commit by hand")
     if not rv.get("bench_ok") and not f.get("force"):
         raise Bad("the bench check failed: discard it (or commit by hand after checking)")
     names = ", ".join(rv["names"])
@@ -1028,7 +1030,7 @@ def status_data(run_dir):
         binaries=[dict(name=b, mtime=os.path.getmtime(os.path.join(BUILD, b))) for b in BINARIES
                   if os.path.exists(os.path.join(BUILD, b))],
         spsa_states=sorted(os.path.basename(p) for p in glob.glob(os.path.join(TRAIN, "spsa*_state.json"))),
-        spsa_params=engine_params(), resumable=resumable_runs(),
+        spsa_params=engine_params(), resumable=resumable_runs(), explained=cj.explained_jobs(),
         bench_expected=cat.bench_expected(), paused=os.path.exists(QUEUE_PAUSED),
         suites=sorted(os.path.basename(x) for x in glob.glob(os.path.join(SUITES, "*.suite"))),
         build=cat.build_status(), git=cat.git_state())
@@ -1232,7 +1234,8 @@ class Handler(BaseHTTPRequestHandler):
                 jb = next((x for x in read_archive() + load_queue() if x["id"] == f.get("id")), None)
                 if not jb:
                     return self.send(400, json.dumps({"ok": False, "error": "job not found"}))
-                return self.send(200, json.dumps({"ok": True, "tid": cj.explain(jb)}))
+                tid, cached = cj.explain(jb, fresh=bool(f.get("fresh")))
+                return self.send(200, json.dumps({"ok": True, "tid": tid, "cached": cached}))
             if path == "/api/claude/stop":
                 cj.stop(f.get("tid"))
                 return self.send(200, json.dumps({"ok": True, "message": "stopped"}))

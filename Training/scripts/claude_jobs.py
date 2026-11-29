@@ -89,11 +89,26 @@ def run_claude(tid, prompt, allowed, state):
 
 # ---------------------------------------------------------------- explain (read-only)
 TASKS = {}
+EXPLAINED = os.path.join(LOGS, "claude_explained.json")  # job id -> task id of its last analysis
+
+FORMAT = """Format the answer in Markdown for a small window:
+- start directly with the content (no greeting, no preamble, no restating the question);
+- use `## ` headings only if the answer has more than one part, never deeper than `### `;
+- numbered lists for steps or ranked causes, short bullet points otherwise;
+- file references as `path:line` in backticks, short log excerpts in fenced code blocks;
+- keep it brief: a few short sections at most."""
 
 
-def explain(job):
-    """starts the read-only analysis of a finished job; returns the task id"""
+def explain(job, fresh=False):
+    """read-only analysis of a finished job; returns (task id, cached?). One analysis per job
+    is kept (on disk): unless `fresh`, a second request returns the existing one"""
+    known = cat.read_json(EXPLAINED, {})
+    old = known.get(job.get("id"))
+    if old and not fresh and (old in TASKS or os.path.exists(events_path(old))):
+        return old, True
     tid = f"x{int(time.time() * 1000)}"
+    known[job.get("id")] = tid
+    cat.write_json(EXPLAINED, known)
     log = job.get("log") or ""
     try:
         tail = "".join(open(log, errors="ignore").readlines()[-80:]) if log else ""
@@ -110,10 +125,12 @@ Last lines of the log:
 {tail[-6000:]}
 ---
 
-Answer in plain text for the owner, short and concrete:
+Answer for the owner, short and concrete, in two parts:
 1. Cause (one or two sentences), with the evidence (log line / file:line).
 2. What to do about it (or that nothing needs to be done).
-Say clearly if you are not sure."""
+Say clearly if you are not sure.
+
+""" + FORMAT
     state = TASKS[tid] = dict(id=tid, kind="explain", job=job.get("name"), state="running", started=time.time())
 
     def body():
@@ -124,17 +141,23 @@ Say clearly if you are not sure."""
             state.update(state="error", error=str(e))
         state["ended"] = time.time()
     threading.Thread(target=body, daemon=True).start()
-    return tid
+    return tid, False
 
 
 def task_view(tid):
-    st = TASKS.get(tid, {})
+    st = TASKS.get(tid) or dict(id=tid)  # after a server restart: from the events file
     evs = []
     try:
         evs = [json.loads(l) for l in open(events_path(tid)) if l.strip()]
     except OSError:
         pass
+    if "state" not in st:
+        st = dict(st, state="done" if any(e.get("kind") == "result" for e in evs) else "stopped")
     return dict({k: v for k, v in st.items() if k != "proc"}, events=evs)
+
+
+def explained_jobs():
+    return cat.read_json(EXPLAINED, {})
 
 
 def stop(tid):
@@ -193,7 +216,8 @@ The default behaviour must not change: build with
   cmake --build . --target MainEngine MainEngine-avx512 -j 8
 and check that `cmake-build-debug/MainEngine-avx512 --bench` still prints bench nodes {bench}.
 Do NOT commit, stash, reset or check out anything; the owner reviews the diff.
-Finish with a short summary (3-6 bullet points) of what you removed, file by file."""
+Finish with a short summary of what you removed: Markdown bullet points ("- "), one per file,
+no headings, no preamble."""
 
 
 def remove_job(spec_path):
