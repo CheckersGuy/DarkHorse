@@ -35,8 +35,8 @@ export default function NetworkTab({ st }) {
   const setKind = (k) => { setKindRaw(k); try { localStorage.setItem("dh-netkind", k); } catch {} };
   const [q, setQ] = useState(""), [open, setOpen] = useState(new Set()), [suite, setSuite] = useState(false);
   const N = data?.nets || [];
-  const emb = N.find((r) => r.embedded && r.kind === "policy"), ref = emb?.files[0].eval;
-  const vemb = N.find((r) => r.embedded && r.kind === "value"), vref = vemb?.files[0];
+  const emb = N.find((r) => r.embedded && r.kind === "policy"), ref = (emb?.embedded_file || emb?.files[0])?.eval;
+  const vemb = N.find((r) => r.embedded && r.kind === "value"), vref = vemb?.embedded_file || vemb?.files[0];
   const auto = data?.auto_eval || {};
   const evalState = (f) => (f.eval ? null : auto.current === f.path ? "evaluating…" : "waiting for evaluation");
   const queued = new Set((st.control.queue || []).filter((j) => j.kind === "eval" && ["queued", "running"].includes(j.state)).map((j) => j.path));
@@ -56,14 +56,16 @@ export default function NetworkTab({ st }) {
     const last = r.files[r.files.length - 1];
     const best = r.kind === "value" ? r.files.filter((f) => vget(f, "val_loss") != null).sort((a, b) => vget(a, "val_loss") - vget(b, "val_loss"))[0]
       : r.files.filter((f) => f.eval).sort((a, b) => a.eval.regret - b.eval.regret)[0];
-    return { ...r, last, best, show: best || last };
+    // the embedded run shows its embedded epoch (the reference for all other rows)
+    return { ...r, last, best, show: r.embedded_file || best || last };
   });
   const isValue = kind === "value";
   const m = (key) => (r) => (isValue ? vget(r.show, key) : r.show.eval?.[key]) ?? null;
   const cols = [
     { accessorKey: "run", header: "run", meta: { wrap: true, className: "min-w-[280px]" }, cell: (c) => { const r = c.row.original, isOpen = open.has(r.run);
-      const info = [r.embedded && r.show.same_as ? `= ${r.show.same_as}` : (r.kind === "policy" || r.kind === "value") ? (r.best ? `best: epoch ${r.best.epoch}` : `latest: epoch ${r.last.epoch}`) : r.kind,
-        !r.embedded && `${r.files.length} epoch${r.files.length === 1 ? "" : "s"}`, date(r.mtime)].filter(Boolean).join(" · ");
+      const info = [r.embedded && r.embedded_file?.epoch >= 0 && `embedded as ${r.embedded_name}: epoch ${r.embedded_file.epoch}`,
+        (r.kind === "policy" || r.kind === "value") ? (r.best ? `best: epoch ${r.best.epoch}` : `latest: epoch ${r.last.epoch}`) : r.kind,
+        r.files.length > 1 && `${r.files.length} epochs`, date(r.mtime)].filter(Boolean).join(" · ");
       return (<div>
         <button className="inline-flex items-center gap-1 font-semibold" onClick={() => { const s = new Set(open); isOpen ? s.delete(r.run) : s.add(r.run); setOpen(s); }}>
           {isOpen ? <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" /> : <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}{r.run}</button>
@@ -92,7 +94,7 @@ export default function NetworkTab({ st }) {
   ];
   const sub = (r) => open.has(r.run) ? r.files.slice().reverse().map((f) => (
     <tr key={r.run + f.path} className="bg-muted/40">
-      <td className="border-b py-1.5 pl-8 pr-2.5 text-left text-[12.5px]"><span className="text-muted-foreground">{f.epoch >= 0 ? `epoch ${f.epoch}` : f.path.split("/").pop()}</span> <span className="ml-2.5 inline-flex"><Acts f={f} r={r} /></span></td>
+      <td className="border-b py-1.5 pl-8 pr-2.5 text-left text-[12.5px]"><span className="text-muted-foreground">{f.epoch >= 0 ? `epoch ${f.epoch}` : f.path.split("/").pop()}</span>{f.embedded && <span className="ml-2 rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-semibold text-primary">embedded</span>} <span className="ml-2.5 inline-flex"><Acts f={f} r={r} /></span></td>
       {isValue ? [["val_loss", 5, "low"], ["mae_cp", 1, "low"], ["sign_acc", 4, "high"], ["value_acc", 4, "high"], ["value_regret", 2, "low"]].map(([k, d, b]) =>
           <td key={k} className="border-b px-2.5 py-1.5 text-right text-[12.5px]">{vget(f, k) != null ? <Metric v={vget(f, k)} digits={d} base={vget(vref, k)} better={b} /> : k === "val_loss" ? <span className="text-muted-foreground">{evalState(f)}</span> : ""}</td>)
         : f.eval ? ["regret", "top1_tie10", "top1_tie5", "blunder50", "ce_hard"].map((k, i) => <td key={k} className="border-b px-2.5 py-1.5 text-right text-[12.5px]"><Metric v={f.eval[k]} digits={i ? 4 : 2} base={i < 3 ? ref?.[k] : null} better={i ? "high" : "low"} /></td>)

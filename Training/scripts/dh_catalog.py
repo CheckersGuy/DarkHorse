@@ -248,14 +248,15 @@ def nets():
             except OSError:
                 pass
             if same:
-                entry["same_as"] = f"{same[0]}, epoch {same[1]['epoch']}"
-                for k in VALUE_KEYS:
-                    if k in same[1]:
-                        entry[k] = same[1][k]
-                if not entry["eval"]:
-                    entry["eval"] = same[1]["eval"]
+                # the embedded net is an epoch of a run: mark that run instead of a second row
+                r = next(r for r in out if r["run"] == same[0])
+                same[1]["embedded"] = True
+                if not same[1]["eval"]:
+                    same[1]["eval"] = entry["eval"]
+                r.update(embedded=True, embedded_file=same[1], embedded_name=f[:-6])
+                continue
             out.append(dict(run=f[:-6] + " (embedded)", kind=kind, mtime=os.path.getmtime(p), embedded=True,
-                            files=[entry]))
+                            files=[entry], embedded_file=entry, embedded_name=f[:-6]))
     out.sort(key=lambda r: (not r.get("embedded"), -r["mtime"]))
     return out
 
