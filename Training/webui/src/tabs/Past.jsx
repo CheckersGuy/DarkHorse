@@ -27,11 +27,20 @@ function MergeCell({ r, merged, busy }) {
   if (merged) return <Tip content={`${merged.change} · ${shortDate(merged.when)}`}><span><Pill tone="good">merged {merged.commit}</Pill></span></Tip>;
   if (r.result !== "H1") return null;
   if (busy) return <Pill tone="info">{busy}</Pill>;
+  const plan = r.plan || { state: "mergeable", changes: [] };
+  const LABEL = { defaults: ["already default", "none"], outdated: ["outdated", "warn"], manual: ["merge by hand", "none"] };
+  if (plan.state !== "mergeable") {
+    const [label, tone] = LABEL[plan.state] || [plan.state, "none"];
+    return <Tip content={plan.reason}><span className="cursor-help"><Pill tone={tone}>{label}</Pill></span></Tip>;
+  }
   const go = async () => {
     const ok = await ui.confirm({
       title: `Merge ${r.name} into the engine?`,
       text: <div className="space-y-2 text-sm">
-        <div>Engine-1 options: <Chips items={r.opts1} max={8} /></div>
+        <div className="font-semibold text-foreground">Changes</div>
+        <ul className="space-y-0.5 font-mono text-[12.5px] text-foreground">
+          {plan.changes.map((c) => <li key={c.name}>{c.name}: {String(c.old)} → <b>{String(c.new)}</b></li>)}
+        </ul>
         <ol className="list-decimal space-y-0.5 pl-5 text-muted-foreground">
           <li>Parameters become the new defaults in types.h; a net is embedded (permutation, NetPack, INCBIN).</li>
           <li>MainEngine, -vnni and -avx512 are rebuilt; every bench must equal the bench of the current engine with these options.</li>
@@ -55,7 +64,7 @@ export function PastSprts() {
   const [q, setQ] = useState(""), [res, setRes] = useState("");
   const all = useMemo(() => (data?.sprt || []).map((x) => ({
     name: x.name.replace(/_sprt(_[a-z0-9]+)?$/i, ""), result: x.result, ended: x.ended, elo: x.last.elo, err: x.last.err, llr: x.last.llr,
-    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log })), [data]);
+    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log, plan: x.merge_plan })), [data]);
   const list = all.filter((r) => (!res || r.result === res) && (!q || `${r.name} ${r.opts1.join(" ")} ${r.opts2.join(" ")} ${r.book}`.toLowerCase().includes(q.toLowerCase())));
   const cols = [
     { accessorKey: "name", header: "test", cell: (c) => <b>{c.getValue()}</b>, meta: { wrap: true, className: "min-w-[90px] max-w-[180px] [overflow-wrap:anywhere]" } },

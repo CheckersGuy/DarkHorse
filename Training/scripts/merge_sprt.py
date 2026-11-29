@@ -139,6 +139,60 @@ def bench(exe, opts=()):
     return int(m.group(1))
 
 
+def defaults_changed_at():
+    """time of the last commit that changed the engine defaults (types.h, INCBIN lines, nets)"""
+    out = run(["git", "log", "-1", "--format=%ct", "--", "Checkers/CheckerEngineX/types.h",
+               "Checkers/CheckerEngineX/main.cpp", "Checkers/CheckerEngineX/CheckerBoard.cpp", "*.dhn", "*.perm"]).strip()
+    return float(out) if out else 0.0
+
+
+def plan(opts1, opts2, ended=None, changed_at=None):
+    """what a merge would change, without building: dict(state, changes, reason)
+    state: "mergeable" | "defaults" (nothing to change) | "manual" (cannot be merged here)"""
+    o1, o2 = dict(o.split("=", 1) for o in opts1 or [] if "=" in o), dict(o.split("=", 1) for o in opts2 or [] if "=" in o)
+    if len(o1) != len(opts1 or []) or len(o2) != len(opts2 or []):
+        return dict(state="manual", changes=[], reason="an engine option is not of the form name=value")
+    if o1.get("nodes") is not None and o1.get("nodes") == o2.get("nodes"):
+        o1.pop("nodes"), o2.pop("nodes")
+    if o2:
+        return dict(state="manual", changes=[], reason=f"engine 2 had options ({', '.join(o2)}): not a test against the defaults")
+    if not o1:
+        return dict(state="manual", changes=[], reason="no engine options: the tested change is in the code")
+    types = open(TYPES).read()
+    incbin = open(INCBIN_FILES[0]).read()
+    changes = []
+    for k, v in o1.items():
+        if k in NETS:
+            sym = NETS[k][0]
+            base = os.path.basename(v)[:-len(".quant")] if v.endswith(".quant") else None
+            if not base:
+                return dict(state="manual", changes=[], reason=f"{k}: not a .quant file")
+            cur = re.search(rf'^INCBIN\({sym},\s*"([^"]+)\.dhn"\)', incbin, re.M)
+            if not cur or cur.group(1) != base:
+                if not os.path.exists(v):
+                    return dict(state="manual", changes=[], reason=f"{k}: {v} no longer exists")
+                changes.append(dict(name=f"{'policy' if sym == 'policy' else 'value'} net", old=cur.group(1) if cur else "?", new=base))
+            continue
+        if not re.fullmatch(r"-?\d+", v):
+            return dict(state="manual", changes=[], reason=f"{k}={v}: not an integer parameter")
+        try:
+            a, b = decl_value(types, param_var(k))
+        except Abort as e:
+            return dict(state="manual", changes=[], reason=str(e))
+        if int(types[a:b]) != int(v):
+            changes.append(dict(name=k, old=int(types[a:b]), new=int(v)))
+    if not changes:
+        return dict(state="defaults", changes=[], reason="all tested values are already the defaults")
+    # an H1 holds against the defaults of its time: after a later change of the defaults the
+    # merge would undo newer results
+    changed_at = defaults_changed_at() if changed_at is None else changed_at
+    if ended and ended < changed_at:
+        return dict(state="outdated", changes=changes,
+                    reason="the engine defaults changed after this SPRT (it was tested against older defaults); "
+                           "re-run the SPRT against the current engine to merge it")
+    return dict(state="mergeable", changes=changes, reason="")
+
+
 def main():
     jid = sys.argv[1]
     dry = "--dry-run" in sys.argv
@@ -155,6 +209,10 @@ def main():
     if not o1:
         raise Abort("engine 1 had no options: the change was in the code; merge it by hand")
     say(f"SPRT {j['name']}: H1, engine-1 options {o1}")
+
+    p = plan(j.get("opts1"), j.get("opts2"), j.get("ended"))
+    if p["state"] != "mergeable":
+        raise Abort(p["reason"])
 
     # clean state: committed sources and nets, current build = expected bench
     dirty = run(["git", "status", "--porcelain", "--untracked-files=no", "--", "Checkers/CheckerEngineX", "*.dhn", "*.perm", "*.quant"]).strip()

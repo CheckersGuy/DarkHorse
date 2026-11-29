@@ -455,7 +455,7 @@ def new_merge(f, q):
             raise Bad(f"a {j['kind']} job is already queued or running")
     t = str(x.get("time") or "")
     nodes = next((o.split("=", 1)[1] for o in x.get("opts1") or [] if o.startswith("nodes=")), None)
-    spec = dict(kind="sprt", name=x["name"], log=log, result="H1", opts1=x.get("opts1") or [], opts2=x.get("opts2") or [],
+    spec = dict(kind="sprt", name=x["name"], log=log, result="H1", ended=x.get("ended"), opts1=x.get("opts1") or [], opts2=x.get("opts2") or [],
                 book=x.get("book"), elo0=x.get("elo0"), elo1=x.get("elo1"), final=x.get("last") or {},
                 mode="nodes" if nodes else "time", nodes=int(nodes) if nodes else None,
                 time=(t.split() or ["?"])[0])
@@ -963,6 +963,15 @@ def catalog_part(part, run_dir):
             x["running"] = os.path.basename(x["state"]) in live
         h["jobs"] = [j for j in read_archive() + load_queue() if j["state"] in ("done", "cancelled")]
         h["merged"] = cat.read_json(MERGED, {})
+        # what a merge would change, for every passed SPRT (cheap: no build)
+        import merge_sprt
+        changed_at = merge_sprt.defaults_changed_at()
+        for x in h["sprt"]:
+            if x.get("result") == "H1" and x.get("log") not in h["merged"]:
+                try:
+                    x["merge_plan"] = merge_sprt.plan(x.get("opts1"), x.get("opts2"), x.get("ended"), changed_at)
+                except Exception as e:
+                    x["merge_plan"] = dict(state="manual", changes=[], reason=f"check failed: {e}")
         return h
     if part == "nets":
         return dict(nets=cat.nets(), suites=cat.suite_results(), auto_eval=dict(cat.auto_state))
