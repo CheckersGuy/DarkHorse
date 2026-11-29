@@ -810,10 +810,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   if (!in_pv && depth <= RAZOR_MAX_DEPTH && isEval(static_eval) &&
       static_eval + RAZOR_BASE + RAZOR_QUAD_X4 * depth * depth / 4 <= alpha &&
       !board.get_position().has_jumps()) {
-    // RAZOR_BLEND_W > 0: fail-low value pulled towards alpha (like the RFP blend)
-    return RAZOR_BLEND_W
-               ? (RAZOR_BLEND_W * static_eval + (1024 - RAZOR_BLEND_W) * alpha) / 1024
-               : static_eval;
+    return static_eval;
   }
 
   // a position already above beta counts as improving

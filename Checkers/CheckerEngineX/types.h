@@ -231,7 +231,6 @@ inline std::array<float, 9> LMP_MASS = {
 inline int PC_EXCL_FIX = 1;   // no ProbCut TT store inside singular searches (NR-SPRT H1 +2.5, 2026-11-28)
 inline int TT_CAPTURES = 0;   // TT moves for captures (stored as move-list index)
 // second round (2026-11-28)
-inline int RAZOR_BLEND_W = 0;    // razoring returns (W*eval + (1024-W)*alpha)/1024
 inline int ENDGAME_PIECES = 8;   // ENDGAME_LMR_FP applies below this piece count
 inline int ENDGAME_LMR_FP = 0;   // less LMR in endgames (1/1024 ply)
 inline int FORCING_LMP = 0;      // no LMP for quiet moves that give the opponent a capture
