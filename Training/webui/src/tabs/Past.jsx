@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, Legend } from "recharts";
 import { Checkbox } from "@/components/ui/checkbox";
 import { useCatalog, useStatus, post } from "@/lib/api";
+import { cn } from "@/lib/utils";
 import { useUI } from "@/lib/store";
 import { Button } from "@/components/ui/button";
 import { GitMerge, Eraser } from "lucide-react";
@@ -156,7 +157,9 @@ export function PastTunings() {
 // categorical slots 1-6 of the validated reference palette (light / dark), fixed order
 const RUN_COLORS_LIGHT = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"];
 const RUN_COLORS_DARK = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23"];
-const runColors = () => (document.documentElement.classList.contains("dark") ? RUN_COLORS_DARK : RUN_COLORS_LIGHT);
+// slot 0 (blue) = the running training; compared runs use slots 1-5
+export const runColors = () => (document.documentElement.classList.contains("dark") ? RUN_COLORS_DARK : RUN_COLORS_LIGHT);
+export const cmpColor = (i) => runColors()[(i % 5) + 1];
 const METRICS = {
   policy: [["regret", "regret", false], ["top1_tie10", "top-1 tie 10", true], ["top1_tie5", "top-1 tie 5", true], ["ce_hard", "CE", false],
            ["blunder50", "blunders > 50", false], ["pmax", "pmax", null], ["entropy", "entropy", null]],
@@ -171,7 +174,7 @@ function CompareRuns({ runs, onClear }) {
   const [xMode, setX] = useState("epoch");
   useEffect(() => { if (!METRICS[kind].some(([k]) => k === metric)) setMetric(METRICS[kind][0][0]); }, [kind]);
   const [, label, higherBetter] = METRICS[kind].find(([k]) => k === metric) || METRICS[kind][0];
-  const series = runs.map((r, i) => ({ run: r.run, color: runColors()[i], data: r.files.filter((f) => f.eval?.[metric] != null).map((f) => ({
+  const series = runs.map((r, i) => ({ run: r.run, color: cmpColor(i), data: r.files.filter((f) => f.eval?.[metric] != null).map((f) => ({
     x: xMode === "epoch" ? f.epoch : ((f.epoch + 1) * (runSize(r.run) || 0)) / 1e6, y: f.eval[metric] })) }));
   const fmtY = (v) => (Math.abs(v) < 0.1 ? v.toFixed(4) : Math.abs(v) < 10 ? v.toFixed(3) : v.toFixed(2));
   return (
@@ -207,22 +210,37 @@ export function PastTrainings() {
   const { data } = useCatalog("nets", 60000);
   const [kind, setKind] = useState("");
   // runs to compare (same net type, at most 6); ?cmp=run1,run2 preselects (bookmarks, tests)
-  const [sel, setSel] = useState(() => (new URLSearchParams(location.search).get("cmp") || "").split(",").filter(Boolean).slice(0, 6));
-  const toggle = (r) => setSel((x) => x.includes(r.run) ? x.filter((y) => y !== r.run)
-    : [...x.filter((y) => (data?.nets || []).find((z) => z.run === y)?.kind === r.kind), r.run].slice(-6));
+  const ui = useUI();
+  const sel = ui.cmpRuns, setSel = ui.setCmpRuns;   // shared with the Validation metrics chart
+  const stx = useStatus();
+  const running = (stx?.jobs || []).find((j) => j.kind === "train" && j.running);
+  const trainingNow = !!running;
+  // while a training runs: its net type is preselected and only that type can be compared
+  const trainKind = running ? running.net || running.args?.net || null : null;
+  useEffect(() => {
+    if (!trainKind || !data) return;   // only with the run list: before it, every selection would look unknown
+    setKind(trainKind);
+    setSel((x) => x.filter((y) => (data?.nets || []).find((z) => z.run === y)?.kind === trainKind));
+  }, [trainKind, !!data]);
+  const toggle = (r) => (trainKind && r.kind !== trainKind) || (running && r.run === running.run_full) ? null : setSel((x) => x.includes(r.run) ? x.filter((y) => y !== r.run)
+    : [...x.filter((y) => (data?.nets || []).find((z) => z.run === y)?.kind === r.kind), r.run].slice(-5));
   const selRuns = sel.map((x) => (data?.nets || []).find((z) => z.run === x)).filter(Boolean);
-  const rows = (data?.nets || []).filter((r) => !r.embedded && (r.kind === "policy" || r.kind === "value") && (!kind || r.kind === kind)).map((r) => {
+  // runs with epoch nets (embedded ones included: they are trainings too); not the "(embedded)" file entries
+  const rows = (data?.nets || []).filter((r) => !r.empty && !/\(embedded\)$/.test(r.run) && (r.kind === "policy" || r.kind === "value") && (!kind || r.kind === kind)).map((r) => {
     const ev = r.files.filter((f) => f.eval);
     const best = r.kind === "policy" ? ev.sort((a, b) => a.eval.regret - b.eval.regret)[0] : ev.sort((a, b) => a.eval.loss - b.eval.loss)[0];
-    return { run: r.run, kind: r.kind, epochs: r.files.length, mtime: r.mtime, best,
+    return { run: r.run, kind: r.kind, epochs: r.files.length, mtime: r.mtime, best, embedded: r.embedded,
       key: best ? (r.kind === "policy" ? best.eval.regret : best.eval.loss) : null };
   });
   const cols = [
     { id: "cmp", header: "compare", enableSorting: false, cell: (c) => { const r = c.row.original, i = sel.indexOf(r.run);
-      return <label className="inline-flex cursor-pointer items-center gap-1.5" title="compare (up to 6 runs of one net type)">
-        <Checkbox checked={i >= 0} onCheckedChange={() => toggle(r)} />
-        {i >= 0 && <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: runColors()[i] }} />}</label>; } },
-    { accessorKey: "run", header: "run", cell: (c) => <b>{c.getValue()}</b>, meta: { align: "left", wrap: true, className: "break-words" } },
+      const self = running && r.run === running.run_full;   // the running training is already in the chart
+      const other = (trainKind && r.kind !== trainKind) || self;
+      return <label className={cn("inline-flex items-center gap-1.5", other ? "cursor-not-allowed opacity-40" : "cursor-pointer")}
+        title={self ? "this run is training: it is already shown in the Validation metrics chart" : other ? `a ${trainKind} net is training: only ${trainKind} runs can be compared with it` : "compare (up to 5 runs of one net type; while a training runs they appear in its Validation metrics chart)"}>
+        <Checkbox checked={i >= 0} disabled={!!other} onCheckedChange={() => toggle(r)} />
+        {i >= 0 && <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: cmpColor(i) }} />}</label>; } },
+    { accessorKey: "run", header: "run", cell: (c) => <><b>{c.getValue()}</b>{c.row.original.embedded && <span className="ml-2 rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-semibold text-primary">embedded</span>}</>, meta: { align: "left", wrap: true, className: "break-words" } },
     { accessorKey: "kind", header: "net", meta: { align: "left" } },
     { accessorKey: "epochs", header: "epochs" },
     { id: "best", header: "best (common validation set)", accessorFn: (r) => r.key ?? 1e9, sortDescFirst: false,
@@ -233,7 +251,8 @@ export function PastTrainings() {
   ];
   return (
     <>
-    {selRuns.length > 0 && <CompareRuns runs={selRuns} onClear={() => setSel([])} />}
+    {/* while a training runs, the selection is drawn into its Validation metrics chart instead */}
+    {selRuns.length > 0 && !trainingNow && <CompareRuns runs={selRuns} onClear={() => setSel([])} />}
     <Card>
       <CardTitle right={<Choice size="sm" value={kind} onChange={setKind} options={[{ value: "", label: "all nets" }, { value: "policy", label: "policy" }, { value: "value", label: "value" }]} />}>
         Past training runs <span className="font-normal text-muted-foreground">({rows.length}; details in the <a className="text-primary" href="#nets">Network</a> tab)</span>

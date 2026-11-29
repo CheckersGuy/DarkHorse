@@ -28,7 +28,7 @@ export function resultTone(j) {
 export function ResultPill({ job: j }) {
   if (j.state === "queued" || j.state === "running") return null;
   const r = j.state === "cancelled" ? j.result || "cancelled" : j.result || (j.stopped ? "stopped" : "finished");
-  return <Pill tone={resultTone(j)} className={r.length > 24 ? "whitespace-normal rounded-lg text-left leading-snug" : ""}>{r}</Pill>;
+  return <Pill tone={resultTone(j)} className={r.length > 24 ? "max-w-[240px] whitespace-normal rounded-lg text-left leading-snug [overflow-wrap:anywhere]" : ""}>{r}</Pill>;
 }
 export const Chips = ({ items = [], max = 0 }) => {
   if (!items.length) return null;

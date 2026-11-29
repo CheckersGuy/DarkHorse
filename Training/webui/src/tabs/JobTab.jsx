@@ -66,8 +66,19 @@ function JobControl({ st, j }) {
         <Button variant="outline" onClick={() => ui.openForm("sprt", { name: j.name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 32) + "_verify", from_spsa: stf, spsa_name: j.name, spsa_done: done })}>Create SPRT from this run</Button>
       </SideCard>);
   }
-  if (j.kind === "train" && !j.running)
-    out.push(<SideCard key="res" title={j.name} text="Training ended. Resume queues it again with --resume."><Button onClick={() => post("/api/queue/resume", { pid: j.pid })}>Resume training</Button></SideCard>);
+  if (j.kind === "train" && !j.running) {
+    // the server's rule (status.control.can_resume): checkpoint, not finished, nothing of the run queued
+    const cr = (st.control.can_resume || {})[j.name];
+    const run = (st.control.resumable || []).find((r) => r.name === j.name);
+    const queued = (st.control.queue || []).some((x) => x.kind === "train" && x.name === j.name && (x.state === "queued" || x.state === "running"));
+    const why = queued ? "It is already queued again." : !run ? "There is no checkpoint (it was stopped before the first one)."
+      : run.epochs && run.epochs_done >= run.epochs && !run.mid_batch ? `It has finished all ${run.epochs} epochs.` : "It cannot be resumed.";
+    out.push(cr
+      ? <SideCard key="res" title={j.name} text={cr.mid_batch ? `Paused in epoch ${cr.epochs_done + 1}${cr.epochs ? ` of ${cr.epochs}` : ""}; resume continues after the saved batch.`
+          : `Stopped after epoch ${cr.epochs_done}${cr.epochs ? ` of ${cr.epochs}` : ""}; resume continues with the next epoch.`}>
+          <Button onClick={() => post("/api/queue/resume", { name: j.name })}>Resume training</Button></SideCard>
+      : <SideCard key="res" title={j.name} text={`Training ended. ${why}`} />);
+  }
   return out;
 }
 

@@ -25,6 +25,7 @@ running are detached and survive a server restart.
 """
 import argparse
 import glob
+import shlex
 import math
 import json
 import os
@@ -207,6 +208,18 @@ def new_sprt(f, q):
         # engine 1 = the tuned values, filled in when the tuning run has finished
         j.update(from_spsa=from_spsa, spsa_name=os.path.basename(from_spsa).replace("_state.json", ""),
                  spsa_engine=os.path.basename(src), binary=os.path.basename(src), resolved=False)
+    # engine 1 with a net of another bucket scheme needs its own build (MainEngine-avx512-vbN / -pbN);
+    # engine 2 keeps the chosen build (the embedded nets)
+    for o in j["opts1"]:
+        k, _, v = o.partition("=")
+        if k in ("value_file", "policy_file") and v.endswith(".quant"):
+            exe = cat.eval_binary(v)
+            if exe is None:
+                raise Bad(f"engine 1: no engine build for the net {os.path.basename(v)} (its width L1)")
+            if os.path.basename(exe) != "MainEngine-avx512":
+                j.update(engine1=f"{name}-dev1", engine1_build=os.path.basename(exe))
+                if os.path.exists(exe):
+                    shutil.copy2(exe, os.path.join(ENGINES, j["engine1"]))
     # snapshot of the build at queue time
     shutil.copy2(src, os.path.join(ENGINES, j["engine"]))
     return j
@@ -445,6 +458,13 @@ def new_suite(f, q):
         if kind not in ("policy", "value") or not net.startswith(ROOT):
             raise Bad("net: not a loadable policy/value net")
         o = [f"{kind}_file={net}"] + o
+        # a net with another bucket scheme needs its engine build (MainEngine-avx512-vbN / -pbN)
+        exe = cat.eval_binary(net)
+        if exe is None:
+            raise Bad("net: no engine build for this net width (L1)")
+        if os.path.basename(exe) != "MainEngine-avx512":
+            return dict(kind="suite", name=label, suite=suite, budgets=budgets, options=o,
+                        binary=os.path.basename(exe), log=tool_log("suite", label))
     src = binary(f.get("binary", "MainEngine-avx512"))
     return dict(kind="suite", name=label, suite=suite, budgets=budgets, options=o, binary=os.path.basename(src),
                 log=tool_log("suite", label))
@@ -719,8 +739,12 @@ def command(j):
         return [os.path.join(BUILD, j["binary"]), "--policy_file", j["path"], "--policy_scale", f"{j['scale']:g}",
                 "--policy_eval", j["val"]], ROOT
     if j["kind"] == "suite":
-        return (["python3", os.path.join(TRAIN, "scripts", "testsuite.py"), "run", os.path.join(SUITES, j["suite"])]
-                + j["options"] + ["--engine", os.path.join(BUILD, j["binary"]), "--budgets", j["budgets"]], ROOT)
+        cmd = (["python3", os.path.join(TRAIN, "scripts", "testsuite.py"), "run", os.path.join(SUITES, j["suite"])]
+               + j["options"] + ["--engine", os.path.join(BUILD, j["binary"]), "--budgets", j["budgets"]])
+        if not os.path.exists(os.path.join(BUILD, j["binary"])):   # bucket-scheme build: build it first
+            return ["bash", "-c", f"echo '== building {j['binary']}' && cmake --build . --target {shlex.quote(j['binary'])} -j 8 "
+                    f"2>&1 | tail -3 && " + " ".join(shlex.quote(c) for c in cmd)], ROOT
+        return cmd, ROOT
     if j["kind"] == "build":
         return ["bash", "-c", BUILD_SCRIPT], ROOT
     if j["kind"] == "merge":
@@ -742,7 +766,7 @@ def command(j):
             cmd += ["--resume"]
         return cmd, TRAIN
     if j["kind"] == "sprt":
-        cmd = ["./Train", "--match", "--engines", j["engine"], j["engine"], "--time", str(j["time"]), str(j["time"]),
+        cmd = ["./Train", "--match", "--engines", j.get("engine1") or j["engine"], j["engine"], "--time", str(j["time"]), str(j["time"]),
                "--threads", str(j["threads"]), "--book", "../Training/Positions/" + j["book"],
                "--sprt", f"{j['elo0']:g}", f"{j['elo1']:g}"]
         # every SPRT keeps its games (for mining test-suite positions, mine_suite.py)
@@ -752,6 +776,11 @@ def command(j):
             cmd += ["--opts1"] + j["opts1"]
         if j["opts2"]:
             cmd += ["--opts2"] + j["opts2"]
+        if j.get("engine1") and not os.path.exists(os.path.join(ENGINES, j["engine1"])):
+            # engine 1's bucket-scheme build did not exist at queue time: build and copy it first
+            b, e1 = shlex.quote(j["engine1_build"]), shlex.quote(os.path.join(ENGINES, j["engine1"]))
+            return ["bash", "-c", f"cd {shlex.quote(ROOT)} && cmake --build . --target {b} -j 8 2>&1 | tail -2 && "
+                    f"cp cmake-build-debug/{b} {e1} && cd cmake-build-debug && " + " ".join(shlex.quote(c) for c in cmd)], BUILD
         return cmd, BUILD
     cmd = ["python3", "Training/spsa.py", "--engine", j["engine"], "--iterations", str(j["iterations"]),
            "--time", str(j["time"]), "--threads", str(j["threads"]), "--book", "../Training/Positions/" + j["book"],
@@ -1120,6 +1149,8 @@ def status_data(run_dir):
                   if os.path.exists(os.path.join(BUILD, b))],
         spsa_states=sorted(os.path.basename(p) for p in glob.glob(os.path.join(TRAIN, "spsa*_state.json"))),
         spsa_params=engine_params(), resumable=resumable_runs(), explained=cj.explained_jobs(),
+        can_resume={k: dict(epochs_done=v["epochs_done"], epochs=v.get("epochs"), mid_batch=v.get("mid_batch"))
+                    for k, v in resumable_state(load_queue()).items()},
         bench_expected=cat.bench_expected(), paused=os.path.exists(QUEUE_PAUSED),
         suites=sorted(os.path.basename(x) for x in glob.glob(os.path.join(SUITES, "*.suite"))),
         build=cat.build_status(), git=cat.git_state())
@@ -1167,7 +1198,7 @@ def catalog_part(part, run_dir):
                     x["merge_plan"] = dict(state="manual", changes=[], reason=f"check failed: {e}")
         return h
     if part == "nets":
-        return dict(nets=cat.nets(), suites=cat.suite_results(), auto_eval=dict(cat.auto_state))
+        return dict(nets=cat.nets(), suites=cat.suite_results(), auto_eval=dict(cat.auto_state), trash=cat.trash_list())
     if part == "machine":
         return machine.snapshot() if machine else {}
     raise Bad("unknown part")
@@ -1188,10 +1219,36 @@ def read_archive():
     return cat.read_json(ARCHIVE, [])
 
 
+def resumable_state(q):
+    """name -> resumable run (checkpoint, epochs left or paused mid-epoch, nothing of the run
+    queued or running): the one rule for every resume button and for keeping queue entries"""
+    busy = {j["name"] for j in q if j["kind"] == "train" and j["state"] in ("queued", "running")}
+    for pid, argv, cwd, out in rs.processes():   # trainings started outside the queue
+        if any(os.path.basename(a) in rs.TRAIN_SCRIPTS for a in argv[:3]):
+            busy.add(rs.train_args(argv).get("run"))
+    out = {}
+    for r in resumable_runs():
+        if r["name"] in busy or r["name"] in out:
+            continue
+        if r.get("mid_batch") or (r.get("epochs") and r["epochs_done"] < r["epochs"]):
+            out[r["name"]] = r
+    return out
+
+
+def keep_in_queue(j, q, res):
+    """a finished entry stays while it is the newest entry of a resumable training"""
+    if j["kind"] != "train" or j["name"] not in res:
+        return False
+    newest = max((x for x in q if x["kind"] == "train" and x["name"] == j["name"]), key=lambda x: x.get("created") or 0)
+    return newest is j
+
+
 def archive_old(q):
     """finished jobs older than 24 h leave the queue for the history; returns the shortened queue"""
     now = time.time()
-    old = [j for j in q if j["state"] in ("done", "cancelled") and now - (j.get("ended") or j.get("created", now)) > 86400]
+    res = resumable_state(q)
+    old = [j for j in q if j["state"] in ("done", "cancelled") and now - (j.get("ended") or j.get("created", now)) > 86400
+           and not keep_in_queue(j, q, res)]
     if not old:
         return q
     cat.write_json(ARCHIVE, (read_archive() + old)[-2000:])
@@ -1364,6 +1421,15 @@ class Handler(BaseHTTPRequestHandler):
                         j = new_spsa(f, q)
                     elif path.endswith("train"):
                         j = new_train(f, q)
+                    elif f.get("name"):  # resume a training by its run name (the checkpoint has the settings)
+                        r = resumable_state(q).get(f["name"])
+                        if not r:
+                            raise Bad(f"'{f['name']}' cannot be resumed (finished, no checkpoint, or already "
+                                      "queued / running)")
+                        last = next((x for x in sorted(q + read_archive(), key=lambda x: -(x.get("created") or 0))
+                                     if x["kind"] == "train" and x["name"] == f["name"]), {})
+                        val = last.get("val") or os.path.join(ROOT, "TrainingData", "new.val.children.samples")
+                        j = new_train(dict(name=f["name"], net=r["net"], resume=True, train=r.get("train"), val=val), q)
                     else:  # resume a training: from a queue entry or from a detected process
                         src = next((x for x in q if x["id"] == f.get("id")), None)
                         if src:
@@ -1398,6 +1464,27 @@ class Handler(BaseHTTPRequestHandler):
                     msg = f"{j['kind'].upper()} '{j['name']}' queued" + (f" (waits: {b})" if b else ", starts in a few seconds")
                 elif path in ("/api/claude/review/commit", "/api/claude/review/discard"):
                     msg = review_action(f, q, path.rsplit("/", 1)[1])
+                elif path == "/api/nets/trash":   # soft delete of a run (restorable)
+                    key = os.path.basename(f.get("run") or "")
+                    entry = next((r for r in cat.nets() if r["run"] == key), None)
+                    if not entry:
+                        raise Bad("run not found")
+                    if entry.get("embedded"):
+                        raise Bad("this run contains an embedded net")
+                    name = cat.run_files(key)[0]
+                    if any(j["kind"] == "train" and j["name"] == name and j["state"] in ("queued", "running") for j in q):
+                        raise Bad(f"{name} is queued or training right now")
+                    try:
+                        msg = f"{key}: {cat.trash_run(key)} files moved to the trash"
+                    except (ValueError, OSError) as e:
+                        raise Bad(str(e))
+                    _resumable_cache[0] = 0
+                elif path == "/api/nets/restore":
+                    try:
+                        msg = f"{cat.restore_run(f.get('id') or '')} restored"
+                    except (ValueError, OSError) as e:
+                        raise Bad(str(e))
+                    _resumable_cache[0] = 0
                 elif path == "/api/queue/cancel":
                     for j in q:
                         if j["id"] == f.get("id") and j["state"] == "queued":
@@ -1413,7 +1500,13 @@ class Handler(BaseHTTPRequestHandler):
                         q[a], q[b2] = q[b2], q[a]
                         save_queue(q)
                 elif path == "/api/queue/clear":
-                    q = [j for j in q if j["state"] in ("queued", "running")]
+                    # finished, failed and cancelled jobs; trainings that can be resumed stay
+                    res = resumable_state(q)
+                    kept = [j for j in q if j["state"] in ("queued", "running") or keep_in_queue(j, q, res)]
+                    n_res = sum(1 for j in kept if j["state"] not in ("queued", "running"))
+                    msg = f"removed {len(q) - len(kept)} finished jobs" + (
+                        f"; {n_res} resumable training{'s' if n_res != 1 else ''} kept" if n_res else "")
+                    q = kept
                     save_queue(q)
                 elif path == "/api/queue/pause":
                     if f.get("paused"):

@@ -106,14 +106,23 @@ export function TrainView({ j }) {
     <>
       <Head j={j} extra={<> · {j.net} net{j.run_full ? ` · ${j.run_full}` : ""}{a.resume ? " · resumed from checkpoint" : ""}</>} />
       <Grid>
-        <Stat label="epoch" value={<>{s ? s[0] : doneEp}<span className="text-base font-semibold text-muted-foreground"> / {j.max_epochs} (0-based)</span></>} sub={`${(100 * frac).toFixed(1)} %${s ? ` · step ${n(s[1])} / ${n(s[2])}` : ""}`}>
-          <Bar value={100 * frac} className="mt-2" thin />
+        <Stat label="epoch" value={<>{s ? s[0] : doneEp}<span className="text-base font-semibold text-muted-foreground"> / {j.max_epochs} (0-based)</span></>}>
+          {/* two bars: the whole run and the current epoch */}
+          <div className="mt-2 grid grid-cols-[3.2rem_1fr_3.2rem] items-center gap-x-2 gap-y-1.5 text-[12px] tnum">
+            <span className="lbl text-muted-foreground">run</span>
+            <Bar value={100 * frac} thin />
+            <span className="text-right font-semibold">{(100 * frac).toFixed(1)} %</span>
+            <span className="lbl text-muted-foreground">epoch</span>
+            <Bar value={s ? (100 * s[1]) / s[2] : 0} thin />
+            <span className="text-right font-semibold">{s ? `${((100 * s[1]) / s[2]).toFixed(1)} %` : "–"}</span>
+          </div>
+          {s && <div className="mt-1 text-[13px] text-muted-foreground">step {n(s[1])} / {n(s[2])}</div>}
         </Stat>
         <Stat label="speed" value={s ? s[3].toFixed(1) : E.length ? E[E.length - 1][3].toFixed(1) : "–"} sub={`batches per second${s ? " (now)" : " (last epoch)"}`} />
         <Stat label="validation loss" value={E.length ? E[E.length - 1][4].toFixed(4) : "–"} sub={best ? `best ${best[4].toFixed(4)} (epoch ${best[0]})` : null} />
         <Stat label="expected end" value={<span className="text-[22px]">{fin ? date(fin) : "–"}</span>} sub={fin ? `in ~${dur(j.eta_min)}` : null} />
       </Grid>
-      <TrainMetrics run={j.run_full} />
+      <TrainMetrics run={j.run_full} epochsDone={E.length} />
       <Card><CardTitle>Settings</CardTitle>
         <KV rows={[["training data", `${a.train || "–"}${a.train_limit ? ` (first ${n(+a.train_limit)} positions)` : j.positions ? ` (${n(j.positions)} positions)` : ""}`], ["validation data", a.val || "–"], ["L1", a.l1 || "default"],
           ["learning rate", `${a.lr || "default"} · ${a.schedule || ""}${a.warmup ? ` · warm-up ${a.warmup}` : ""}`],

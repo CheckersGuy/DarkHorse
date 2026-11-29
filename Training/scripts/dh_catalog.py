@@ -234,14 +234,101 @@ def train_metrics(run_full):
     ev = glob.glob(os.path.join(d, "**", "events.*"), recursive=True)
     if not ev:
         return {}
-    key = max(os.path.getmtime(f) for f in ev)
+    # re-read when an epoch has finished (a new .quant: the validation is written before the
+    # export), not on every change of the event files (training values every 50 steps)
+    nq = len(glob.glob(os.path.join(NETS, glob.escape(run_full) + "_[0-9]*.quant")))
+    key = (nq, os.path.isdir(os.path.join(NETS, run_full + "_ckpt")))
     with _metric_lock:
         c = _metric_cache.get(run_full)
-        stale = not c or (c[0] != key and time.time() - c[1] > 600)
+        stale = not c or c[0] != key
         if stale and run_full not in _metric_busy:
             _metric_busy.add(run_full)
             threading.Thread(target=_read_metrics, args=(run_full, d, key), daemon=True).start()
         return {"metrics": c[2] if c else None, "loading": run_full in _metric_busy, "read": c[1] if c else None}
+
+
+# ---------------- trash bin for runs (soft delete) ----------------
+TRASH = os.path.join(TRAIN, "Trash")
+EXP_LOGS_DIR = os.path.join(TRAIN, "exp_logs")
+
+
+def run_files(key):
+    """everything of a run (key = Networks name without epoch, e.g. value2048_b32_998.5M):
+    epoch nets, checkpoint folder, TensorBoard logs, and the training log of its name
+    (only if no other run of that name remains)"""
+    m = re.match(r"(.+)_([\d.]+)M$", key)
+    name = m.group(1) if m else key
+    files = sorted(glob.glob(os.path.join(NETS, glob.escape(key) + "_[0-9]*.quant")))
+    for p in (os.path.join(NETS, key + "_ckpt"), os.path.join(LIGHTNING, key)):
+        if os.path.exists(p):
+            files.append(p)
+    others = [p for p in glob.glob(os.path.join(NETS, glob.escape(name) + "_*M_*")) if not os.path.basename(p).startswith(key + "_")]
+    log = os.path.join(EXP_LOGS_DIR, name + ".log")
+    if os.path.exists(log) and not others:
+        files.append(log)
+    return name, files
+
+
+def trash_run(key):
+    name, files = run_files(key)
+    if not files:
+        raise ValueError(f"nothing found for {key}")
+    dest = os.path.join(TRASH, time.strftime("%Y%m%d-%H%M%S") + "_" + key)
+    os.makedirs(dest)
+    moved = []
+    for p in files:
+        rel = os.path.relpath(p, TRAIN)
+        os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+        os.rename(p, os.path.join(dest, rel))   # same file system: a move, nothing is copied
+        moved.append(rel)
+    write_json(os.path.join(dest, "manifest.json"), dict(run=key, name=name, when=time.time(), files=moved))
+    return len(moved)
+
+
+def trash_list():
+    out = []
+    for d in sorted(glob.glob(os.path.join(TRASH, "*")), reverse=True):
+        m = read_json(os.path.join(d, "manifest.json"), None)
+        if m:
+            out.append(dict(id=os.path.basename(d), run=m["run"], when=m["when"], files=m["files"],
+                            nets=sum(1 for f in m["files"] if f.endswith(".quant"))))
+    return out
+
+
+def restore_run(tid):
+    d = os.path.join(TRASH, os.path.basename(tid))
+    m = read_json(os.path.join(d, "manifest.json"), None)
+    if not m:
+        raise ValueError("not in the trash")
+    clash = [f for f in m["files"] if os.path.exists(os.path.join(TRAIN, f))]
+    if clash:
+        raise ValueError("already exists again: " + ", ".join(clash[:3]))
+    for f in m["files"]:
+        os.makedirs(os.path.dirname(os.path.join(TRAIN, f)), exist_ok=True)
+        os.rename(os.path.join(d, f), os.path.join(TRAIN, f))
+    shutil.rmtree(d)
+    return m["run"]
+
+
+def runs_without_nets(known):
+    """trainings that left no net (stopped before the first epoch): checkpoint folders and
+    training logs without .quant files, so their names can be freed via the trash"""
+    out = {}
+    for d in glob.glob(os.path.join(NETS, "*_ckpt")):
+        key = os.path.basename(d)[:-5]
+        if key not in known:
+            out[key] = os.path.getmtime(d)
+    for lg in glob.glob(os.path.join(EXP_LOGS_DIR, "*.log")):
+        name = os.path.basename(lg)[:-4]
+        if any(k == name or k.startswith(name + "_") for k in list(known) + list(out)):
+            continue
+        try:
+            if "training positions from" not in open(lg, errors="ignore").read(4000):
+                continue
+        except OSError:
+            continue
+        out[name] = os.path.getmtime(lg)
+    return [dict(run=k, kind="other", empty=True, mtime=mt, files=[]) for k, mt in out.items()]
 
 
 def nets():
@@ -296,6 +383,7 @@ def nets():
                 continue
             out.append(dict(run=f[:-6] + " (embedded)", kind=kind, mtime=os.path.getmtime(p), embedded=True,
                             files=[entry], embedded_file=entry, embedded_name=f[:-6]))
+    out += runs_without_nets({r["run"] for r in out})
     out.sort(key=lambda r: (not r.get("embedded"), -r["mtime"]))
     return out
 

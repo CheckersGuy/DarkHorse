@@ -1032,3 +1032,4 @@ Training/merged_sprts.json
 
 # the web UI keeps its own modules in src/lib (the lib/ rule above is for Python builds)
 !Training/webui/src/lib/
+Training/Trash/

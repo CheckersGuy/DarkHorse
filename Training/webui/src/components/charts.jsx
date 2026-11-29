@@ -3,7 +3,7 @@ import { ResponsiveContainer, ComposedChart, Line, Area, XAxis, YAxis, Cartesian
 const tipStyle = { background: "rgb(var(--card))", border: "1px solid rgb(var(--border))", borderRadius: 10, fontSize: 12.5, boxShadow: "var(--shadow-lift)" };
 // data: [{x, y, lo?, hi?}]; refs: [{y, label}]; fmt(y) for the tooltip
 export function LineChartBox({ data, height = 240, refs = [], xLabel = "", yFmt = (v) => v, tipLabel = (x) => `${xLabel} ${x}`, band, area = true, domain }) {
-  if (!data || data.length < 2) return <div className="text-sm text-muted-foreground">not enough data yet</div>;
+  if (!data || data.length < 1) return <div className="text-sm text-muted-foreground">no data yet</div>;
   const d = band ? data.map((p) => ({ ...p, range: [p.lo, p.hi] })) : data;
   // y range from the data (+5 % margin, reference lines included), so the filled area never clips the line
   const ys = data.flatMap((p) => (band ? [p.lo, p.hi] : [p.y])).concat(refs.map((r) => r.y)).filter((v) => v != null && isFinite(v));
@@ -30,8 +30,10 @@ export function LineChartBox({ data, height = 240, refs = [], xLabel = "", yFmt 
           <Tooltip contentStyle={tipStyle} labelFormatter={tipLabel} formatter={(v, name) => (name === "range" ? [`${yFmt(v[0])} … ${yFmt(v[1])}`, "± error"] : [yFmt(v), name])} />
           {refs.map((r) => <ReferenceLine key={r.label} y={r.y} stroke="rgb(var(--muted-fg))" strokeDasharray="4 4" label={{ value: r.label, position: "insideTopRight", fontSize: 11, fill: "rgb(var(--muted-fg))" }} />)}
           {band && <Area dataKey="range" stroke="none" fill="rgb(var(--primary))" fillOpacity={0.15} isAnimationActive={false} />}
-          {area && !band && <Area dataKey="y" stroke="none" fill="url(#fillA)" baseValue={yDomain[0]} isAnimationActive={false} name="value" />}
-          <Line dataKey="y" stroke="rgb(var(--primary))" strokeWidth={2.25} dot={false} activeDot={{ r: 4 }} isAnimationActive={false} name="value" />
+          {area && !band && <Area dataKey="y" stroke="none" fill="url(#fillA)" baseValue={yDomain[0]} isAnimationActive={false} tooltipType="none" />}
+          {/* points visible while there are few (e.g. one epoch: a single point instead of nothing) */}
+          <Line dataKey="y" stroke="rgb(var(--primary))" strokeWidth={2.25} dot={data.length <= 30 ? { r: 3, strokeWidth: 0, fill: "rgb(var(--primary))" } : false}
+            activeDot={{ r: 4 }} isAnimationActive={false} name="value" />
         </ComposedChart>
       </ResponsiveContainer>
     </div>

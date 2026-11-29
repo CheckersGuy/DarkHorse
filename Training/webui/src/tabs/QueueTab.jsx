@@ -18,11 +18,19 @@ const FROM = { sprt: sprtFrom, spsa: spsaFrom, train: trainFrom };
 
 const STATE_TONE = { running: "good", queued: "info", done: "none", cancelled: "none" };
 
+// network architecture of a training: L1 x2 -> L2 -> L3 -> outputs, bucket scheme
+// (L2 = L3 = 32 in Experimental.py; value 1 output, policy 128)
+const SCHEME = { 128: "B: central squares", 1: "A: no buckets", 12: "C: piece count", 32: "D: piece bands × kings", 36: "E: piece count × material" };
+function archText(j) {
+  const nb = j.buckets || 128, out = j.net === "policy" ? 128 : 1;
+  return `${j.net} net ${j.l1}×2 → 32 → 32 → ${out} · ${nb} bucket${nb === 1 ? "" : "s"} (${SCHEME[nb] || "custom"})`;
+}
+
 function settings(j) {
   if (j.kind === "eval") return `policy eval · ${j.path.split("/").pop()}`;
   if (j.kind === "suite") return <>{j.suite} · {j.budgets}<div className="mt-1"><Chips items={j.options || []} /></div></>;
   if (j.kind === "build") return "build 3 engines + bench";
-  if (j.kind === "train") return <>{j.net} · L1 {j.l1}{j.buckets && j.buckets !== 128 ? ` · ${j.buckets} buckets` : ""} · {j.epochs} epochs · lr {j.lr} {j.schedule}{j.resume ? " · resume" : ""}<div className="text-muted-foreground">{(j.train || "").split("/").pop()}{j.train_limit ? ` · first ${n(j.train_limit)} positions` : ""}</div>
+  if (j.kind === "train") return <><span className="font-semibold">{archText(j)}</span><br />{j.epochs} epochs · lr {j.lr} {j.schedule}{j.resume ? " · resume" : ""}<div className="text-muted-foreground"><span className="whitespace-nowrap">{(j.train || "").split("/").pop()}</span>{j.train_limit ? ` · first ${n(j.train_limit)} positions` : ""}</div>
     {j.then_sprt && <div className="mt-0.5 text-xs font-semibold text-primary">then: SPRT of the best epoch [{j.then_sprt.elo0}, {j.then_sprt.elo1}]{j.then_note ? <span className="block font-normal text-muted-foreground">{j.then_note}</span> : null}</div>}</>;
   if (j.kind === "spsa") return <>{n(j.iterations)} iterations · {j.time} ms · {j.book}{j.only?.length ? <div className="text-muted-foreground">only {j.only.join(", ")}</div> : null}</>;
   const lim = j.mode === "nodes" ? `${n(j.nodes)} nodes` : `${j.time} ms`;
@@ -39,13 +47,11 @@ export default function QueueTab({ st }) {
   const tl = timeline(st);
   // resume only for the newest job of a run that has a checkpoint and is not finished
   // (epochs left or paused inside an epoch), and nothing of that run waiting or running
-  const res = Object.fromEntries((c.resumable || []).map((r) => [r.name, r]));
+  // the server's rule (can_resume): checkpoint, not finished, nothing of the run queued or running;
+  // the button sits on the newest entry of the run
   const canResume = (j) => {
-    if (j.kind !== "train" || j.state !== "done") return false;
-    const r = res[j.name];
-    if (!r || !(r.mid_batch || (r.epochs && r.epochs_done < r.epochs))) return false;
+    if (j.kind !== "train" || j.state !== "done" || !(c.can_resume || {})[j.name]) return false;
     const same = (c.queue || []).filter((x) => x.kind === "train" && x.name === j.name);
-    if (same.some((x) => x.state === "queued" || x.state === "running")) return false;
     return same.reduce((a, x) => ((x.created || 0) > (a.created || 0) ? x : a), j).id === j.id;
   };
   const [view, setViewRaw] = useState(() => { try { return localStorage.getItem("dh-queue-view") || "lanes"; } catch { return "lanes"; } });
@@ -55,7 +61,8 @@ export default function QueueTab({ st }) {
     <Card>
       <CardTitle right={<span className="flex gap-1.5">
         <Button size="sm" variant={c.paused ? "default" : "outline"} onClick={() => post("/api/queue/pause", { paused: !c.paused })}>{c.paused ? <><Play /> resume queue</> : <><Pause /> pause queue</>}</Button>
-        <Button size="sm" variant="outline" onClick={() => post("/api/queue/clear", {}, { quiet: true })}><Trash2 /> clear finished</Button>
+        <Tip content="removes finished, failed and cancelled jobs; trainings that can still be resumed stay until they are resumed or finished">
+          <Button size="sm" variant="outline" onClick={() => post("/api/queue/clear", {})}><Trash2 /> clear finished</Button></Tip>
       </span>}>Queue</CardTitle>
       {c.paused && <p className="mb-3 text-sm text-warn">Queue paused: running jobs continue, no new job starts.</p>}
       <div className="-mt-1.5 flex flex-wrap items-center justify-between gap-3">
@@ -63,7 +70,7 @@ export default function QueueTab({ st }) {
         <Choice size="sm" value={view} onChange={setView} options={[{ value: "lanes", label: "by lane" }, { value: "list", label: "one list" }]} />
       </div>
       {view === "list" && <div className="mt-3" />}
-      {view === "lanes" ? null : <QueueTable q={q} tl={tl} stop={stop} edit={edit} canResume={canResume} />}
+      {view === "lanes" ? null : <FilteredTable q={q} tl={tl} stop={stop} edit={edit} canResume={canResume} emptyText="empty" />}
     </Card>
     {view === "lanes" && LANES.map(([key, title, sub, kinds]) => {
       const jobs = laneJobs(q, kinds);
@@ -73,7 +80,7 @@ export default function QueueTab({ st }) {
           <CardTitle right={<span className="flex gap-1.5">{running > 0 && <Pill tone="good" dot>{running} running</Pill>}{waiting > 0 && <Pill tone="info">{waiting} waiting</Pill>}</span>}>
             {title}<span className="ml-2 text-[13px] font-normal text-muted-foreground">{sub}</span>
           </CardTitle>
-          <QueueTable q={jobs} tl={tl} stop={stop} edit={edit} canResume={canResume} emptyText="nothing queued in this lane" />
+          <FilteredTable q={jobs} tl={tl} stop={stop} edit={edit} canResume={canResume} emptyText="nothing queued in this lane" />
         </Card>
       );
     })}
@@ -101,7 +108,7 @@ function QueueTable({ q, tl, stop, edit, canResume, emptyText = "empty" }) {
                       : <Pill tone={STATE_TONE[j.state]}>{j.state}</Pill>}
                     {j.state === "queued" && j.from_spsa && !j.resolved && <div className="text-xs text-muted-foreground">waits for {j.spsa_name}</div>}
                     {j.note && <div className="text-xs text-muted-foreground">{j.note}</div>}</td>
-                  <td className="min-w-[160px] max-w-[320px] whitespace-normal border-b px-2.5 py-2 text-left align-top [overflow-wrap:anywhere]">{settings(j)}</td>
+                  <td className="min-w-[230px] max-w-[340px] whitespace-normal border-b px-2.5 py-2 text-left align-top [overflow-wrap:break-word]">{settings(j)}</td>
                   <td className="hidden whitespace-normal border-b px-2.5 py-2 text-right align-top lg:table-cell"><span className="inline-block max-w-[70px]">{date(j.created)}</span></td>
                   <td className="whitespace-normal border-b px-2.5 py-2 text-right align-top [&>*]:max-w-[78px] [&>span]:inline-block">
                     {j.state !== "queued" ? date(j.started)
@@ -112,7 +119,7 @@ function QueueTable({ q, tl, stop, edit, canResume, emptyText = "empty" }) {
                     {j.ended ? date(j.ended)
                       : tl[j.id]?.end ? <Tip content="estimate from the current speed"><span className="cursor-help text-muted-foreground">~{date(tl[j.id].end)}</span></Tip>
                       : <span className="text-muted-foreground">{j.kind === "sprt" && j.state === "running" ? "open (SPRT)" : "–"}</span>}</td>
-                  <td className="border-b px-2.5 py-2 text-right align-top"><ResultPill job={j} />
+                  <td className="max-w-[260px] border-b px-2.5 py-2 text-right align-top"><ResultPill job={j} />
                     {j.final && <div className="text-xs text-muted-foreground">{signed(j.final.elo)} ± {j.final.err.toFixed(1)} · {n(j.final.games)} games</div>}</td>
                   <td className="border-b px-2 py-2 text-right align-top"><div className="ml-auto flex max-w-[110px] flex-wrap justify-end gap-0.5">
                     {j.state === "queued" && <>
@@ -122,7 +129,7 @@ function QueueTable({ q, tl, stop, edit, canResume, emptyText = "empty" }) {
                       <IconBtn tip="cancel" onClick={() => post("/api/queue/cancel", { id: j.id }, { quiet: true })}><X /></IconBtn>
                     </>}
                     {j.state === "running" && <IconBtn tip="stop" danger onClick={() => stop(j)}><Square /></IconBtn>}
-                    {canResume?.(j) && <IconBtn tip="resume (queue with --resume)" onClick={() => post("/api/queue/resume", { id: j.id })}><RotateCcw /></IconBtn>}
+                    {canResume?.(j) && <IconBtn tip="resume (queue with --resume)" onClick={() => post("/api/queue/resume", { name: j.name })}><RotateCcw /></IconBtn>}
                     {FROM[j.kind] && <IconBtn tip="duplicate" onClick={() => edit(j, false)}><Copy /></IconBtn>}
                     {j.state === "done" && /^(failed|not merged|BUILD FAILED|bench MISMATCH|stopped|review ready, warning)/.test(j.result || "") && <ExplainButton job={j} onOpen={ui.openExplain} />}
                   </div></td>
@@ -132,6 +139,23 @@ function QueueTable({ q, tl, stop, edit, canResume, emptyText = "empty" }) {
           </table>
         </div>
       )
+  );
+}
+
+// state filter (tiles with counts): scheduled = waiting with a start time in the future
+const FILTERS = [["all", "all"], ["running", "running"], ["queued", "waiting"], ["scheduled", "scheduled"], ["done", "done"], ["cancelled", "cancelled"]];
+const isScheduled = (j) => j.state === "queued" && (j.not_before || 0) * 1000 > Date.now();
+const matches = (j, f) => f === "all" || (f === "scheduled" ? isScheduled(j) : j.state === f);
+function FilteredTable({ q, emptyText, ...rest }) {
+  const [f, setF] = useState("all");
+  const opts = FILTERS.map(([k, l]) => ({ k, l, n: q.filter((j) => matches(j, k)).length })).filter((o) => o.k === "all" || o.n > 0);
+  const cur = opts.some((o) => o.k === f) ? f : "all";
+  return (
+    <>
+      {q.length > 0 && opts.length > 2 && <Choice size="sm" className="mb-3" value={cur} onChange={setF}
+        options={opts.map((o) => ({ value: o.k, label: `${o.l} (${o.n})` }))} />}
+      <QueueTable q={q.filter((j) => matches(j, cur))} emptyText={cur === "all" ? emptyText : `no ${FILTERS.find(([k]) => k === cur)[1]} jobs`} {...rest} />
+    </>
   );
 }
 

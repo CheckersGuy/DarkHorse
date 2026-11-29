@@ -9,7 +9,9 @@ export function UIProvider({ children }) {
   const [dlg, setDlg] = useState(null);
   // Claude windows at app level: tables re-render with every live update and would close them
   const [removalJob, setRemovalJob] = useState(null), [explainJob, setExplainJob] = useState(null);
-  const [engineReq, setEngineReq] = useState(null);   // {games: path, filter}: open in the Engine tab
+  const [engineReq, setEngineReq] = useState(null);
+  // training runs to compare (Past trainings checkboxes; drawn into the Validation metrics chart)
+  const [cmpRuns, setCmpRuns] = useState(() => (new URLSearchParams(location.search).get("cmp") || "").split(",").filter(Boolean).slice(0, 5));   // {games: path, filter}: open in the Engine tab
   const resolver = useRef(null);
   const openForm = (kind, prefill = null, editId = null) => {
     setForms((f) => ({ ...f, [kind]: { open: true, prefill, editId, nonce: Date.now() } }));
@@ -23,7 +25,7 @@ export function UIProvider({ children }) {
   return (
     <Ctx.Provider value={{ forms, openForm, closeForm, closeAll, confirm, openRemoval: setRemovalJob, openExplain: setExplainJob,
       engineReq, openEngineGames: (games, filter = "lost") => { setEngineReq({ games, filter, t: Date.now() }); location.hash = "#engine"; },
-      clearEngineReq: () => setEngineReq(null) }}>
+      clearEngineReq: () => setEngineReq(null), cmpRuns, setCmpRuns }}>
       {children}
       <Confirm open={!!dlg} onOpenChange={(o) => !o && done(false)} title={dlg?.title} text={dlg?.text} danger={dlg?.danger}
         confirmLabel={dlg?.confirmLabel} onConfirm={() => done(true)} />

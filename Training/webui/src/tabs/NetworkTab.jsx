@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, ChevronDown, ChevronRight, Plus } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Plus, Trash2, RotateCcw } from "lucide-react";
 import { post, useCatalog, useRefreshCatalog } from "@/lib/api";
 import { useUI } from "@/lib/store";
 import { date, shortDate } from "@/lib/format";
@@ -47,13 +47,25 @@ export default function NetworkTab({ st }) {
     if (a === "sprt") ui.openForm("sprt", { name: r.run.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 36), mode: r.kind === "policy" ? "time" : "nodes", time: 20, nodes: 6000, elo0: 0, elo1: 3,
       opts1: r.kind === "policy" ? `policy_file=${f.path} POLICY_SCALE_X100=224` : `value_file=${f.path}` });
   };
+  const trash = async (r) => {
+    const name = r.run.replace(/_[\d.]+M$/, "");
+    const res = (st.control.can_resume || {})[name];
+    const ok = await ui.confirm({ title: `Move ${r.run} to the trash?`, confirmLabel: "Move to trash", danger: !!res,
+      text: <div className="space-y-1.5 text-sm">
+        <div>{r.empty ? "The run has no nets." : `${r.files.length} net${r.files.length === 1 ? "" : "s"}`}, its checkpoint folder, the TensorBoard logs and the training log
+          (if no other run of that name remains) are moved to Training/Trash. The run name is free again afterwards.</div>
+        {res && <div className="font-semibold text-bad">This training can still be resumed ({res.mid_batch ? `paused in epoch ${res.epochs_done + 1}` : `${res.epochs_done} of ${res.epochs} epochs`}); after moving it, only a restore brings that back.</div>}
+        <div className="text-muted-foreground">Nothing is deleted: "Restore" in the trash section below moves it all back.</div>
+      </div> });
+    if (ok) { await post("/api/nets/trash", { run: r.run }); refresh(); }
+  };
   const Acts = ({ f, r }) => (
     <span className="inline-flex flex-wrap gap-1.5">
       {(r.kind === "policy" || r.kind === "value") && <><Button size="sm" variant="outline" onClick={() => act("suite", f, r)}>test suite</Button><Button size="sm" variant="outline" onClick={() => act("sprt", f, r)}>SPRT…</Button></>}
     </span>
   );
   const rows = N.filter((r) => (!kind || r.kind === kind) && (!q || r.run.toLowerCase().includes(q.toLowerCase()))).map((r) => {
-    const last = r.files[r.files.length - 1];
+    const last = r.files[r.files.length - 1] || {};
     const best = r.kind === "value" ? r.files.filter((f) => vget(f, "val_loss") != null).sort((a, b) => vget(a, "val_loss") - vget(b, "val_loss"))[0]
       : r.files.filter((f) => f.eval).sort((a, b) => a.eval.regret - b.eval.regret)[0];
     // the embedded run shows its embedded epoch (the reference for all other rows)
@@ -63,7 +75,7 @@ export default function NetworkTab({ st }) {
   const m = (key) => (r) => (isValue ? vget(r.show, key) : r.show.eval?.[key]) ?? null;
   const cols = [
     { accessorKey: "run", header: "run", meta: { wrap: true, className: "min-w-[280px]" }, cell: (c) => { const r = c.row.original, isOpen = open.has(r.run);
-      const info = [r.embedded && r.embedded_file?.epoch >= 0 && `embedded as ${r.embedded_name}: epoch ${r.embedded_file.epoch}`,
+      const info = r.empty ? "no nets (stopped before the first epoch)" : [r.embedded && r.embedded_file?.epoch >= 0 && `embedded as ${r.embedded_name}: epoch ${r.embedded_file.epoch}`,
         (r.kind === "policy" || r.kind === "value") ? (r.best ? `best: epoch ${r.best.epoch}` : `latest: epoch ${r.last.epoch}`) : r.kind,
         r.files.length > 1 && `${r.files.length} epochs`, date(r.mtime)].filter(Boolean).join(" · ");
       return (<div>
@@ -71,7 +83,9 @@ export default function NetworkTab({ st }) {
           {isOpen ? <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" /> : <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />}{r.run}</button>
         <div className="ml-[18px] text-xs text-muted-foreground">{info}</div>
         <div className="ml-[18px] mt-2 flex flex-wrap gap-1.5">
-          <Acts f={r.show} r={r} />
+          {!r.empty && <Acts f={r.show} r={r} />}
+          {!r.embedded && <Button size="sm" variant="ghost" className="text-muted-foreground hover:text-bad" onClick={() => trash(r)} title="move this run to the trash (restorable)">
+            <Trash2 className="h-3.5 w-3.5" /> trash</Button>}
         </div>
       </div>); } },
     ...(isValue ? [
@@ -132,6 +146,19 @@ export default function NetworkTab({ st }) {
         {!data ? <div className="text-sm text-muted-foreground">loading…</div>
           : <DataTable data={rows} columns={cols} renderSub={sub} rowClassName={(r) => (r.embedded ? "bg-primary/[.07]" : "")} getRowId={(r) => r.run} />}
       </Card>
+      {(data?.trash || []).length > 0 && (
+        <Card>
+          <CardTitle>Trash <span className="font-normal text-muted-foreground">({data.trash.length} run{data.trash.length === 1 ? "" : "s"}, in Training/Trash)</span></CardTitle>
+          <div className="space-y-1.5">
+            {data.trash.map((t) => (
+              <div key={t.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[13.5px]">
+                <span><b>{t.run}</b> <span className="text-muted-foreground">· {t.nets} net{t.nets === 1 ? "" : "s"}, {t.files.length} items · moved {date(t.when)}</span></span>
+                <Button size="sm" variant="outline" onClick={async () => { await post("/api/nets/restore", { id: t.id }); refresh(); }}><RotateCcw className="h-3.5 w-3.5" /> Restore</Button>
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
       <Card>
         <CardTitle>Test suite results</CardTitle>
         {!S.length ? <div className="text-sm text-muted-foreground">no results yet</div> : (
