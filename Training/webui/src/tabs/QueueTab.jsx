@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { Pill, ResultPill, Chips } from "@/components/common";
 import { timeline } from "@/lib/timeline";
+import { ExplainButton } from "@/components/ClaudePanel";
 import { fromJob as sprtFrom } from "@/forms/SprtForm";
 import { fromJob as spsaFrom } from "@/forms/SpsaForm";
 import { fromJob as trainFrom } from "@/forms/TrainForm";
@@ -121,6 +122,7 @@ function QueueTable({ q, tl, stop, edit, canResume, emptyText = "empty" }) {
                     {j.state === "running" && <IconBtn tip="stop" danger onClick={() => stop(j)}><Square /></IconBtn>}
                     {canResume?.(j) && <IconBtn tip="resume (queue with --resume)" onClick={() => post("/api/queue/resume", { id: j.id })}><RotateCcw /></IconBtn>}
                     {FROM[j.kind] && <IconBtn tip="duplicate" onClick={() => edit(j, false)}><Copy /></IconBtn>}
+                    {j.state === "done" && /^(failed|not merged|BUILD FAILED|bench MISMATCH|stopped|review ready, warning)/.test(j.result || "") && <ExplainButton job={j} />}
                   </div></td>
                 </tr>
               ))}

@@ -40,7 +40,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_status as rs  # noqa: E402
 import dh_catalog as cat
-import engine_tab as et  # noqa: E402
+import engine_tab as et
+import claude_jobs as cj  # noqa: E402
 
 ROOT = "/home/leaguerobin/DarkHorse"
 TRAIN = os.path.join(ROOT, "Training")
@@ -450,6 +451,8 @@ def new_merge(f, q):
         raise Bad("only a passed SPRT (H1) can be merged")
     if log in cat.read_json(MERGED, {}):
         raise Bad(f"{x['name']} is already merged")
+    if review_pending(q):
+        raise Bad("a Claude removal waits for its review (commit or discard it first)")
     for j in q:
         if j["kind"] in ("merge", "build") and j["state"] in ("queued", "running"):
             raise Bad(f"a {j['kind']} job is already queued or running")
@@ -468,7 +471,75 @@ def new_merge(f, q):
 MERGED = os.path.join(TRAIN, "merged_sprts.json")
 
 
+def review_pending(q):
+    """a Claude removal waiting for the owner's commit / discard (blocks builds and merges)"""
+    for j in q:
+        if j["kind"] == "remove" and (j["state"] in ("queued", "running") or
+                                      cat.read_json(j.get("review") or "", {}).get("state") == "pending"):
+            return j
+    return None
+
+
+def new_remove(f, q):
+    """H0 SPRT of search switches: Claude removes them (no commit; the owner reviews)"""
+    log = f.get("log") or ""
+    x = next((x for x in cat.history(set())["sprt"] if x.get("log") == log), None)
+    if not x or x.get("result") != "H0":
+        raise Bad("only a rejected SPRT (H0) can be removed")
+    plan = cj.remove_plan(x.get("opts1"), x.get("opts2"))
+    if plan["state"] != "removable":
+        raise Bad(plan["reason"])
+    r = review_pending(q)
+    if r:
+        raise Bad(f"the removal of {r['name']} still waits for its review (commit or discard it first)")
+    for j in q:
+        if j["kind"] in ("merge", "build") and j["state"] in ("queued", "running"):
+            raise Bad(f"a {j['kind']} job is queued or running")
+    tid = f"r{int(time.time() * 1000)}"
+    os.makedirs(TOOL_LOGS, exist_ok=True)
+    spec = os.path.join(TOOL_LOGS, f"remove_{tid}.json")
+    json.dump(dict(tid=tid, name=x["name"], log=log, opts1=x.get("opts1") or [], opts2=x.get("opts2") or [],
+                   names=plan["names"], baseline=plan.get("baseline", [])), open(spec, "w"))
+    return dict(kind="remove", name=x["name"], spec=spec, tid=tid, sprt_log=log,
+                review=spec.replace(".json", ".review.json"), log=tool_log("remove", x["name"]))
+
+
+def review_action(f, q, action):
+    j = next((j for j in q if j["id"] == f.get("job") and j["kind"] == "remove"), None)
+    rv = cat.read_json(j.get("review") or "", {}) if j else {}
+    if not j or rv.get("state") != "pending":
+        raise Bad("no pending review for this job")
+    files = rv.get("files") or []
+    if action == "discard":
+        if files:
+            subprocess.run(["git", "checkout", "--", *files], cwd=ROOT, check=True)
+        rv["state"] = "discarded"
+        cat.write_json(j["review"], rv)
+        nb = new_build({"_after_review": True}, q)
+        nb.update(id=f"q{int(time.time() * 1000)}", state="queued", created=time.time(), git=cat.git_state())
+        q.append(nb)
+        return "discarded: the files are restored, a rebuild is queued"
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    diff = subprocess.run(["git", "diff"], cwd=ROOT, capture_output=True, text=True).stdout
+    if head != rv["head"] or diff[:400_000] != rv["diff"]:
+        raise Bad("the working tree changed since the review was prepared: discard it or commit by hand")
+    if not rv.get("bench_ok") and not f.get("force"):
+        raise Bad("the bench check failed: discard it (or commit by hand after checking)")
+    names = ", ".join(rv["names"])
+    summary = "\n".join(l for l in (rv.get("summary") or "").splitlines() if l.strip().startswith(("-", "*", "•")))
+    msg = f"Remove {names} (SPRT {rv['sprt']}: H0)\n\n" + (summary + "\n\n" if summary else "") + \
+          f"Default behaviour unchanged: bench {rv['bench_ref']}."
+    subprocess.run(["git", "add", "--", *files], cwd=ROOT, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", msg], cwd=ROOT, check=True)
+    h = subprocess.run(["git", "log", "--oneline", "-1"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    rv.update(state="committed", commit=h.split()[0])
+    cat.write_json(j["review"], rv)
+    return f"committed {h}"
+
+
 def new_build(f, q):
+    if review_pending(q) and not f.get("_after_review"):
+        raise Bad("a Claude removal waits for its review (commit or discard it first)")
     for j in q:
         if j["kind"] == "build" and j["state"] in ("queued", "running"):
             raise Bad("a build is already queued")
@@ -632,6 +703,8 @@ def command(j):
         return ["bash", "-c", BUILD_SCRIPT], ROOT
     if j["kind"] == "merge":
         return [sys.executable, os.path.join(TRAIN, "scripts", "merge_sprt.py"), j["spec"]], ROOT
+    if j["kind"] == "remove":
+        return [sys.executable, os.path.join(TRAIN, "scripts", "claude_jobs.py"), "remove", j["spec"]], ROOT
     if j["kind"] == "train":
         cmd = [PYTHON, "train_policy.py" if j["net"] == "policy" else "train_value.py",
                "--train", j["train"], "--val", j["val"], "--l1", str(j["l1"]), "--run", j["name"],
@@ -815,6 +888,15 @@ def scheduler():
                             r = rs.sprt_info(j["pid"], [], "", j["log"], j.get("started"))
                             j["result"] = r["result"] or "stopped"
                             j["final"] = r["last"]
+                        elif j["kind"] == "remove":
+                            try:
+                                text = open(j["log"], errors="ignore").read()
+                            except OSError:
+                                text = ""
+                            m = re.findall(r"^(REVIEW READY(?: \(WARNING\))?|FAILED):? ?(.*)$", text, re.M)
+                            j["result"] = ("review ready" if m and m[-1][0] == "REVIEW READY" else
+                                           "review ready, warning: " + m[-1][1][:120] if m and "WARNING" in m[-1][0]
+                                           else "failed: " + (m[-1][1][:160] if m else "see the log"))
                         elif j["kind"] == "merge":
                             try:
                                 text = open(j["log"], errors="ignore").read()
@@ -966,6 +1048,19 @@ def catalog_part(part, run_dir):
         # what a merge would change, for every passed SPRT (cheap: no build)
         import merge_sprt
         changed_at = merge_sprt.defaults_changed_at()
+        q_all = load_queue() + read_archive()
+        for x in h["sprt"]:
+            if x.get("result") == "H0":
+                try:
+                    x["remove_plan"] = cj.remove_plan(x.get("opts1"), x.get("opts2"))
+                except Exception as e:
+                    x["remove_plan"] = dict(state="none", reason=f"check failed: {e}")
+                rj = [j for j in q_all if j["kind"] == "remove" and j.get("sprt_log") == x.get("log")]
+                if rj:
+                    last = max(rj, key=lambda j: j.get("created") or 0)
+                    rv = cat.read_json(last.get("review") or "", {})
+                    x["remove_job"] = dict(id=last["id"], state=last["state"], tid=last.get("tid"),
+                                           result=last.get("result"), review=rv.get("state"), commit=rv.get("commit"))
         for x in h["sprt"]:
             if x.get("result") == "H1" and x.get("log") not in h["merged"]:
                 try:
@@ -1029,6 +1124,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self.host_ok():
             return self.send(403, '{"error": "bad host"}')
         path = self.path.split("?")[0]
+        if path in ("/api/claude/task", "/api/claude/review"):
+            from urllib.parse import parse_qs, urlparse
+            qs = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            if path == "/api/claude/task":
+                return self.send(200, json.dumps(cj.task_view(qs.get("tid", ""))))
+            jb = next((x for x in load_queue() + read_archive() if x["id"] == qs.get("job")), None)
+            rv = cat.read_json(jb.get("review") or "", {}) if jb else {}
+            return self.send(200, json.dumps(dict(rv, job=jb)))
         if path.startswith("/api/engine/"):  # Engine tab (engine_tab.py, not the queue)
             from urllib.parse import parse_qs, urlparse
             try:
@@ -1125,6 +1228,14 @@ class Handler(BaseHTTPRequestHandler):
             f = json.loads(self.rfile.read(min(n, 100_000)) or b"{}")
             path = self.path.split("?")[0]
             msg = "ok"
+            if path == "/api/claude/explain":  # read-only analysis of a finished job
+                jb = next((x for x in read_archive() + load_queue() if x["id"] == f.get("id")), None)
+                if not jb:
+                    return self.send(400, json.dumps({"ok": False, "error": "job not found"}))
+                return self.send(200, json.dumps({"ok": True, "tid": cj.explain(jb)}))
+            if path == "/api/claude/stop":
+                cj.stop(f.get("tid"))
+                return self.send(200, json.dumps({"ok": True, "message": "stopped"}))
             if path.startswith("/api/engine/"):  # Engine tab: runs the engine directly
                 try:
                     r = et.post(path, f)
@@ -1136,13 +1247,16 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 q = load_queue()
                 if path in ("/api/queue/sprt", "/api/queue/spsa", "/api/queue/train", "/api/queue/resume",
-                            "/api/queue/eval", "/api/queue/suite", "/api/queue/build", "/api/queue/merge"):
+                            "/api/queue/eval", "/api/queue/suite", "/api/queue/build", "/api/queue/merge",
+                            "/api/queue/remove"):
                     if path.endswith("eval"):
                         j = new_eval(f, q)
                     elif path.endswith("suite"):
                         j = new_suite(f, q)
                     elif path.endswith("merge"):
                         j = new_merge(f, q)
+                    elif path.endswith("remove"):
+                        j = new_remove(f, q)
                     elif path.endswith("build"):
                         j = new_build(f, q)
                     elif path.endswith("sprt"):
@@ -1183,6 +1297,8 @@ class Handler(BaseHTTPRequestHandler):
                     b = (training_busy() if lane(j) == "gpu" else busy() if lane(j) == "match"
                          else next((f"{x['kind']} running" for x in q if x["state"] == "running" and lane(x) == "tools"), None))
                     msg = f"{j['kind'].upper()} '{j['name']}' queued" + (f" (waits: {b})" if b else ", starts in a few seconds")
+                elif path in ("/api/claude/review/commit", "/api/claude/review/discard"):
+                    msg = review_action(f, q, path.rsplit("/", 1)[1])
                 elif path == "/api/queue/cancel":
                     for j in q:
                         if j["id"] == f.get("id") and j["state"] == "queued":

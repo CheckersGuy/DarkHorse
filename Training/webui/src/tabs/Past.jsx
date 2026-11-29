@@ -3,7 +3,8 @@ import { useMemo, useState } from "react";
 import { useCatalog, useStatus, post } from "@/lib/api";
 import { useUI } from "@/lib/store";
 import { Button } from "@/components/ui/button";
-import { GitMerge } from "lucide-react";
+import { GitMerge, Eraser } from "lucide-react";
+import { RemovalDialog } from "@/components/ClaudePanel";
 import { n, shortDate, signed, boundsName } from "@/lib/format";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -20,6 +21,39 @@ const limitText = (x) => {
   return /fixed/.test(x.time || "") ? `${t} ms` : t;
 };
 const muted = { className: "text-muted-foreground" };
+
+// H0: remove the rejected switches with Claude (review before commit)
+function RemoveCell({ r }) {
+  const ui = useUI();
+  const [open, setOpen] = useState(false);
+  const rj = r.rjob, p = r.rplan || {};
+  if (rj && (rj.state === "queued" || rj.state === "running" || rj.review === "pending"))
+    return <>
+      <Button size="sm" variant={rj.review === "pending" ? "default" : "outline"} onClick={() => setOpen(true)}>
+        {rj.review === "pending" ? "review" : rj.state === "queued" ? "removal queued" : <><span className="animate-pulse">●</span> Claude working</>}</Button>
+      <RemovalDialog open={open} onOpenChange={setOpen} rj={rj} />
+    </>;
+  if (rj?.review === "committed") return <Pill tone="good">removed {rj.commit}</Pill>;
+  if (p.state === "removed") return <Tip content={p.reason}><span className="cursor-help"><Pill>removed</Pill></span></Tip>;
+  if (p.state !== "removable") return null;
+  const go = async () => {
+    const ok = await ui.confirm({
+      title: `Remove ${p.names.join(", ")} from the engine?`,
+      text: <div className="space-y-2 text-sm">
+        <div>The SPRT {r.name} rejected it (H0); project rule: remove it completely.</div>
+        <ol className="list-decimal space-y-0.5 pl-5 text-muted-foreground">
+          <li>Claude (headless, your login) removes the switch, its code paths, the Params.h entry and helpers. It may edit, build and run the bench; it cannot commit.</li>
+          <li>The page then builds all engines and checks that the bench is unchanged.</li>
+          <li>You review the diff and commit or discard it. Until then no build or merge starts.</li>
+        </ol>
+        {rj?.result && <div className="text-xs text-muted-foreground">last attempt: {rj.result}{rj.review ? ` (${rj.review})` : ""}</div>}
+      </div>,
+      confirmLabel: "Start the removal",
+    });
+    if (ok) post("/api/queue/remove", { log: r.log });
+  };
+  return <Button size="sm" variant="outline" onClick={go}><Eraser className="h-3.5 w-3.5" /> remove</Button>;
+}
 
 // merge a passed SPRT into the engine: new defaults / embedded net, rebuild, bench, git commit
 function MergeCell({ r, merged, busy }) {
@@ -64,7 +98,8 @@ export function PastSprts() {
   const [q, setQ] = useState(""), [res, setRes] = useState("");
   const all = useMemo(() => (data?.sprt || []).map((x) => ({
     name: x.name.replace(/_sprt(_[a-z0-9]+)?$/i, ""), result: x.result, ended: x.ended, elo: x.last.elo, err: x.last.err, llr: x.last.llr,
-    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log, plan: x.merge_plan })), [data]);
+    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log, plan: x.merge_plan,
+    rplan: x.remove_plan, rjob: x.remove_job })), [data]);
   const list = all.filter((r) => (!res || r.result === res) && (!q || `${r.name} ${r.opts1.join(" ")} ${r.opts2.join(" ")} ${r.book}`.toLowerCase().includes(q.toLowerCase())));
   const cols = [
     { accessorKey: "name", header: "test", cell: (c) => <b>{c.getValue()}</b>, meta: { wrap: true, className: "min-w-[90px] max-w-[180px] [overflow-wrap:anywhere]" } },
@@ -78,8 +113,8 @@ export function PastSprts() {
     { id: "opts", header: "engine 1 options", enableSorting: false, meta: { align: "left", wrap: true, className: "min-w-[150px] max-w-[300px]" },
       cell: (c) => { const r = c.row.original; return <><Chips items={r.opts1} max={4} />{r.opts2?.length ? <div className="mt-1 text-xs text-muted-foreground">engine 2: <Chips items={r.opts2} max={3} /></div> : null}</>; } },
     { accessorKey: "ended", header: "ended", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
-    { id: "merge", header: "merge", enableSorting: false, cell: (c) => { const r = c.row.original, f = lastFail(r.log); return <>
-        <MergeCell r={r} merged={data?.merged?.[r.log]} busy={busyFor(r.log)} />
+    { id: "merge", header: "merge / remove", enableSorting: false, cell: (c) => { const r = c.row.original, f = lastFail(r.log); return <>
+        {r.result === "H0" ? <RemoveCell r={r} /> : <MergeCell r={r} merged={data?.merged?.[r.log]} busy={busyFor(r.log)} />}
         {f && !data?.merged?.[r.log] && !busyFor(r.log) && <div className="mt-1 max-w-[220px] whitespace-normal text-xs text-bad">{f.result}</div>}</>; } },
   ];
   const results = [...new Set(all.map((r) => r.result))];
