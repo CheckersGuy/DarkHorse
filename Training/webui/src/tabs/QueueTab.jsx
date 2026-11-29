@@ -22,7 +22,7 @@ function settings(j) {
   if (j.kind === "eval") return `policy eval · ${j.path.split("/").pop()}`;
   if (j.kind === "suite") return <>{j.suite} · {j.budgets}<div className="mt-1"><Chips items={j.options || []} /></div></>;
   if (j.kind === "build") return "build 3 engines + bench";
-  if (j.kind === "train") return <>{j.net} · L1 {j.l1} · {j.epochs} epochs · lr {j.lr} {j.schedule}{j.resume ? " · resume" : ""}<div className="text-muted-foreground">{(j.train || "").split("/").pop()}{j.train_limit ? ` · first ${n(j.train_limit)} positions` : ""}</div>
+  if (j.kind === "train") return <>{j.net} · L1 {j.l1}{j.buckets && j.buckets !== 128 ? ` · ${j.buckets} buckets` : ""} · {j.epochs} epochs · lr {j.lr} {j.schedule}{j.resume ? " · resume" : ""}<div className="text-muted-foreground">{(j.train || "").split("/").pop()}{j.train_limit ? ` · first ${n(j.train_limit)} positions` : ""}</div>
     {j.then_sprt && <div className="mt-0.5 text-xs font-semibold text-primary">then: SPRT of the best epoch [{j.then_sprt.elo0}, {j.then_sprt.elo1}]{j.then_note ? <span className="block font-normal text-muted-foreground">{j.then_note}</span> : null}</div>}</>;
   if (j.kind === "spsa") return <>{n(j.iterations)} iterations · {j.time} ms · {j.book}{j.only?.length ? <div className="text-muted-foreground">only {j.only.join(", ")}</div> : null}</>;
   const lim = j.mode === "nodes" ? `${n(j.nodes)} nodes` : `${j.time} ms`;

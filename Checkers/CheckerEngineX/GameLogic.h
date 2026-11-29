@@ -172,10 +172,21 @@ Value evaluate(Position pos, Ply ply);
 std::array<float, 40> get_probability_distribution(MoveListe &liste,
                                                    Position pos);
 
-extern Network<2048, 32, 32, 1, 128> network;
+// bucket schemes of the value / policy net (compile time, see Position::bucket_index):
+// 128 = the embedded nets; other schemes need --value_file / --policy_file
+#ifndef DH_VALUE_BUCKETS
+#define DH_VALUE_BUCKETS 128
+#endif
+#ifndef DH_POLICY_BUCKETS
+#define DH_POLICY_BUCKETS 128
+#endif
+constexpr int VALUE_BUCKETS = DH_VALUE_BUCKETS;
+constexpr int POLICY_BUCKETS = DH_POLICY_BUCKETS;
+constexpr int EMBEDDED_BUCKETS = 128;
+extern Network<2048, 32, 32, 1, VALUE_BUCKETS> network;
 
 extern Network<128, 32, 32, 1, 128> mlh_net;
 
-extern Network<1024, 32, 32, 128, 128> policy;
+extern Network<1024, 32, 32, 128, POLICY_BUCKETS> policy;
 
 #endif // CHECKERSTEST_GAMELOGIC_H

@@ -50,9 +50,11 @@ constexpr auto get_lut(Generator &&generator) {
   }
   return result;
 }
-constexpr std::array<int, 25> piece_count_to_bucket = {
-    11, 11, 11, 11, 10, 9, 8, 7, 6, 5, 4, 3, 3,
-    2,  2,  2,  1,  1,  1, 0, 0, 0, 0, 0, 0};
+// bucket schemes by piece count (see Position::bucket_index), index = pieces on the board
+constexpr std::array<int, 25> piece_count_to_bucket12 = {
+    0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 10, 11, 11, 11, 11, 11, 11, 11};
+constexpr std::array<int, 25> piece_count_to_band8 = {
+    0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7};
 constexpr std::array<int, 32> BIT_TO_BOARD = {
     3,  2,  1,  0,  7,  6,  5,  4,  11, 10, 9,  8,  15, 14, 13, 12,
     19, 18, 17, 16, 23, 22, 21, 20, 27, 26, 25, 24, 31, 30, 29, 28};

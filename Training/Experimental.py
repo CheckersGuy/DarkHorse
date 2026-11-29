@@ -505,7 +505,7 @@ def bucket_blocks_gpu(buckets, num_buckets=128, rows=BLOCK_ROWS):
 class PolicyNetwork(BucketedMixin, pl.LightningModule):
 
     def __init__(self, run_name, l1=256, label_mode="soft", temperature=50.0,
-                 tie_tol=10.0, blunder_cp=50.0):
+                 tie_tol=10.0, blunder_cp=50.0, num_buckets=128):
         """l1 = width of ONE accumulator half (the C++ template's L1)."""
         super().__init__()
         assert label_mode in ("soft", "hard")
@@ -517,7 +517,7 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         self.blunder_cp = blunder_cp    # cp: regret above this counts as a blunder
         self.run_name = run_name
         self.gamma = 0.93
-        self.num_buckets = 128
+        self.num_buckets = num_buckets
         self.delta_l1 = 0.0
         self.delta_lr_mult = 1.0
         self.max_weight_hidden = 127.0 / 64.0
@@ -909,13 +909,13 @@ class ValueNetwork(PolicyNetwork):
 
     EVAL_SCALE = 127.0
 
-    def __init__(self, run_name, l1=2048):
+    def __init__(self, run_name, l1=2048, num_buckets=128):
         pl.LightningModule.__init__(self)
         self.save_hyperparameters()
         self.l1 = l1
         self.run_name = run_name
         self.gamma = 0.93
-        self.num_buckets = 128
+        self.num_buckets = num_buckets
         self.delta_l1 = 0.0
         self.delta_lr_mult = 1.0
         self.max_weight_hidden = 127.0 / 64.0
@@ -956,6 +956,8 @@ class ValueNetwork(PolicyNetwork):
         cpos, cbuck = cpos.view(-1, 3)[quiet].reshape(-1), cbuck[quiet]
         rows, scores = rows[quiet], scores[quiet]
         n = rows.numel()
+        if self.num_buckets != 128:   # value_children gives the central-square (128) buckets
+            cbuck = bucket_ids(cpos.reshape(-1), n, self.num_buckets)
         cpos = cpos.view(-1, 3)
         vals = torch.empty(n, device=pos.device)
         for s in range(0, n, B):          # chunks of B rows: same shapes as a batch
@@ -1188,6 +1190,38 @@ def white_has_jumps(wp, bp, k):
     return (m & 0xFFFFFFFF) != 0
 
 
+# bucket schemes (identified by their bucket count) = the engine's Position::bucket_index;
+# "own" = the side to move = white in the training data. 128 comes from the Rust loader.
+BUCKET_SCHEMES = {1: "A: no buckets", 128: "B: central squares (7,10,11,14,15,18,19) of the opponent",
+                  12: "C: piece count", 32: "D: piece bands x kings", 36: "E: piece count x material"}
+_PC12 = [0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 10, 11, 11, 11, 11, 11, 11, 11]
+_BAND8 = [0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+_lut = {}
+
+
+def bucket_ids(pos, B, num_buckets):
+    """bitboards [B*3] (wp, bp, k, white to move) -> bucket per position [B] (long)"""
+    if num_buckets == 1:
+        return torch.zeros(B, dtype=torch.long, device=pos.device)
+    wp, bp, k = pos.view(B, 3).unbind(1)
+    sh = torch.arange(32, device=pos.device)
+    cnt = lambda v: ((v[:, None] >> sh) & 1).sum(1)
+    n = cnt(wp) + cnt(bp)
+    key = (num_buckets, pos.device)
+    if key not in _lut:
+        _lut[key] = (torch.tensor(_PC12, device=pos.device), torch.tensor(_BAND8, device=pos.device))
+    pc12, band8 = _lut[key]
+    if num_buckets == 12:
+        return pc12[n]
+    if num_buckets == 32:
+        kings = ((wp & k) != 0).long() + 2 * ((bp & k) != 0).long()
+        return band8[n] * 4 + kings
+    if num_buckets == 36:
+        m = cnt(wp) + cnt(wp & k) - cnt(bp) - cnt(bp & k)
+        return pc12[n] * 3 + torch.where(m < 0, 0, torch.where(m == 0, 1, 2))
+    raise ValueError(f"unknown bucket scheme {num_buckets}")
+
+
 def expand_inputs(pos, B):
     """bitboards [B*3] (wp, bp, k, white to move) -> the 120 piece-square inputs
     (feature layout of AccumulatorState::apply / the Rust fill)"""
@@ -1229,11 +1263,12 @@ class ThreadedBatchLoader:
     # max non-capture children per batch for the compact buffers (avg ~7.5 per position)
     CHILD_CAP_PER_SAMPLE = 64
 
-    def __init__(self, dataset, depth=4, device="cuda", compact=True, kind="policy"):
+    def __init__(self, dataset, depth=4, device="cuda", compact=True, kind="policy", num_buckets=128):
         # kind="value": bitboards + root value + bucket only (fill_value), yields
         # (evals [B,1], buckets [B,1], inputs [B,120])
         assert kind in ("policy", "value")
         self.kind = kind
+        self.num_buckets = num_buckets   # != 128: buckets computed from the bitboards (bucket_ids)
         self.ds = dataset
         self.depth = depth
         self.device = device
@@ -1354,7 +1389,8 @@ class ThreadedBatchLoader:
                 self._free.put(slot)
                 # 4th element: (root bitboards, child rows, encodings, scores) for the
                 # move-choice metrics; the compiled training loss only sees batch[:3]
-                yield (g["evals"].view(B, 1), g["buckets"].view(B, 1), expand_inputs(g["pos"], B),
+                bk = g["buckets"] if self.num_buckets == 128 else bucket_ids(g["pos"], B, self.num_buckets)
+                yield (g["evals"].view(B, 1), bk.view(B, 1), expand_inputs(g["pos"], B),
                        (g["pos"], rows, encs, scores))
                 continue
             if self.compact:
@@ -1367,7 +1403,8 @@ class ThreadedBatchLoader:
                 slot["event"] = ev
                 self._free.put(slot)
                 x, q, m = expand_compact(g["pos"], rows, encs, scores, B)
-                yield (g["evals"].view(B, 1), g["buckets"].view(B, 1), x, q, m)
+                bk = g["buckets"] if self.num_buckets == 128 else bucket_ids(g["pos"], B, self.num_buckets)
+                yield (g["evals"].view(B, 1), bk.view(B, 1), x, q, m)
                 continue
             g = {k: slot[k].to(dev, non_blocking=True)
                  for k in ("evals", "buckets", "inputs", "q_score", "q_mask")}
@@ -1384,9 +1421,10 @@ class PolicyLitDataModule(pl.LightningDataModule):
     """kind="value": the same POL1 files for the value net (root value as target)"""
 
     def __init__(self, train_data, val_data, buffer_size=5_000_000, batch_size=8192,
-                 kind="policy", rotate=True, train_limit=0):
+                 kind="policy", rotate=True, train_limit=0, num_buckets=128):
         super().__init__()
         self.kind = kind
+        self.num_buckets = num_buckets
         self.train_set = PolicyBatchDataSet(
             batch_size, buffer_size, train_data, True, rotate=rotate, limit=train_limit)
         self.val_set = PolicyBatchDataSet(
@@ -1396,12 +1434,12 @@ class PolicyLitDataModule(pl.LightningDataModule):
     # created once so the training stream continues across epochs
     def train_dataloader(self):
         if not hasattr(self, "_train_loader"):
-            self._train_loader = ThreadedBatchLoader(self.train_set, kind=self.kind)
+            self._train_loader = ThreadedBatchLoader(self.train_set, kind=self.kind, num_buckets=self.num_buckets)
         return self._train_loader
 
     def val_dataloader(self):
         if not hasattr(self, "_val_loader"):
-            self._val_loader = ThreadedBatchLoader(self.val_set, kind=self.kind)
+            self._val_loader = ThreadedBatchLoader(self.val_set, kind=self.kind, num_buckets=self.num_buckets)
         return self._val_loader
 
 

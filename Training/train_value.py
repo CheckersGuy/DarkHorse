@@ -37,6 +37,9 @@ if __name__ == "__main__":
     ap.add_argument("--train-limit", type=int, default=0,
                     help="train only on the first N positions of the training file (0 = all)")
     ap.add_argument("--val", default=VAL_DATA, help="validation file (POL1)")
+    ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128),
+                    help="bucket scheme (Position::bucket_index): 128 central squares (the engine's), "
+                         "1 none, 12 piece count, 32 piece bands x kings, 36 piece count x material")
     ap.add_argument("--l1", type=int, default=2048, help="accumulator half size")
     ap.add_argument("--max-epochs", type=int, default=15)
     ap.add_argument("--run", default=None, help="run name prefix (default value<l1>)")
@@ -70,12 +73,13 @@ if __name__ == "__main__":
     positions = sample_count(args.train)
     if args.train_limit:
         positions = min(positions, args.train_limit)
-    prefix = args.run or f"value{args.l1}"
+    prefix = args.run or (f"value{args.l1}" + (f"_b{args.buckets}" if args.buckets != 128 else ""))
     run = f"{prefix}_{positions / 1e6:.1f}M" + ("_fastdev" if args.fast_dev else "")
     ckpt_dir = os.path.join("Networks", run + "_ckpt")
-    print(f"run {run}: {positions:,} training positions from {args.train}")
+    print(f"run {run}: {positions:,} training positions from {args.train}"
+          + (f", {args.buckets} buckets" if args.buckets != 128 else ""))
 
-    model = Experimental.ValueNetwork(run_name=os.path.join("Networks", run), l1=args.l1)
+    model = Experimental.ValueNetwork(run_name=os.path.join("Networks", run), l1=args.l1, num_buckets=args.buckets)
     model.opt_name = args.optimizer
     model.base_lr = args.lr
     model.schedule = args.schedule
@@ -89,7 +93,7 @@ if __name__ == "__main__":
     model.gamma = 0.93 ** (29 / max(1, args.max_epochs - 1))
     print(f"lr schedule: {args.schedule}, {args.max_epochs} epochs, peak lr {args.lr:.1e}, "
           f"final lr {args.lr * 0.93 ** 29:.2e}" + (f", gamma {model.gamma:.4f}" if args.schedule == "step" else ""))
-    data = Experimental.PolicyLitDataModule(train_data=args.train, train_limit=args.train_limit, val_data=args.val,
+    data = Experimental.PolicyLitDataModule(num_buckets=args.buckets, train_data=args.train, train_limit=args.train_limit, val_data=args.val,
                                             batch_size=args.batch_size,
                                             buffer_size=args.buffer_size, kind="value",
                                             rotate=args.rotate_epochs)

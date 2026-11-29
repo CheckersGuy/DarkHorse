@@ -220,10 +220,31 @@ struct Position {
 
   int bucket_index();
 
+  // Bucket schemes of the networks, identified by their bucket count (chosen at
+  // compile time per net, DH_VALUE_BUCKETS / DH_POLICY_BUCKETS in GameLogic.h);
+  // "own" = the side to move. Training: Experimental.bucket_ids (must match).
+  //   1  (A) no buckets
+  //   128 (B) occupancy of squares 7,10,11,14,15,18,19 by the opponent (side to move = white)
+  //   12 (C) piece count: <=5,6,7,8,9,10,11,12,13,14-15,16-17,>=18
+  //   32 (D) 8 piece bands (<=6,7,8,9,10,11-12,13-15,>=16) x kings: none/own/opponent/both
+  //   36 (E) the 12 bands of C x material (men 1, kings 2): behind/equal/ahead
   template <int NUM_BUCKETS> int bucket_index() {
-
-    if constexpr (NUM_BUCKETS == 12) {
-      return piece_count_to_bucket[piece_count()];
+    static_assert(NUM_BUCKETS == 1 || NUM_BUCKETS == 12 || NUM_BUCKETS == 32 ||
+                      NUM_BUCKETS == 36 || NUM_BUCKETS == 128,
+                  "unknown bucket scheme");
+    if constexpr (NUM_BUCKETS == 1) {
+      return 0;
+    } else if constexpr (NUM_BUCKETS == 12) {
+      return piece_count_to_bucket12[piece_count()];
+    } else if constexpr (NUM_BUCKETS == 32) {
+      const uint32_t own = color == BLACK ? BP : WP, opp = color == BLACK ? WP : BP;
+      const int kings = ((own & K) ? 1 : 0) + ((opp & K) ? 2 : 0);
+      return piece_count_to_band8[piece_count()] * 4 + kings;
+    } else if constexpr (NUM_BUCKETS == 36) {
+      const uint32_t own = color == BLACK ? BP : WP, opp = color == BLACK ? WP : BP;
+      const int m = (int)Bits::pop_count(own) + (int)Bits::pop_count(own & K) -
+                    (int)Bits::pop_count(opp) - (int)Bits::pop_count(opp & K);
+      return piece_count_to_bucket12[piece_count()] * 3 + (m < 0 ? 0 : m == 0 ? 1 : 2);
     }
 
     Position copy = *this;

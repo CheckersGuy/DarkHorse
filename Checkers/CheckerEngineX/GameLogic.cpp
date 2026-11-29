@@ -33,11 +33,11 @@ Value glob_current_score = -SCORE_INFINITE;
 uint64_t last_nodes_per_second = 0ull;
 SearchGlobal glob;
 
-Network<2048, 32, 32, 1, 128> network;
+Network<2048, 32, 32, 1, VALUE_BUCKETS> network;
 
 Network<128, 32, 32, 1, 128> mlh_net;
 
-Network<1024, 32, 32, 128, 128> policy;
+Network<1024, 32, 32, 128, POLICY_BUCKETS> policy;
 
 Reservoir reservoir;
 

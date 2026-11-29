@@ -24,6 +24,45 @@ DEFAULT_VAL = "/mnt/c/TrainingData/new.val.children.samples"
 EMBEDDED = {"policy": "policy_500M_40ep.quant", "value": "value2048_1B40.quant"}
 # loadable sizes of .quant files: Network<1024,32,32,128,128> policy, Network<2048,32,32,1,128> value
 SIZES = {5443584: "policy", 9548288: "value"}
+BUCKET_COUNTS = (128, 1, 12, 32, 36)   # Position::bucket_index schemes
+ENGINE_L1 = {"value": 2048, "policy": 1024}   # the engine's net widths (Network<...> in GameLogic)
+_arch_cache = {}
+
+
+def quant_arch(path):
+    """(kind, L1, buckets) of a .quant from its size (no header in the format): accumulator
+    120*2L1 int16 + 2L1 bias, then per bucket L1*32 int8 + 32 int32 + 32*32 + 32 int32 +
+    32*Out int8 + Out int32 (value Out 1, policy Out 128); None if nothing fits"""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return None
+    if size in _arch_cache:
+        return _arch_cache[size]
+    res = None
+    for kind, out in (("value", 1), ("policy", 128)):
+        for l1 in sorted({32 * k for k in range(1, 257)}, key=lambda x: abs(x - ENGINE_L1[kind])):
+            base, per = 120 * 2 * l1 * 2 + 2 * l1 * 2, l1 * 32 + 128 + 1024 + 128 + 32 * out + 4 * out
+            for nb in BUCKET_COUNTS:
+                if base + nb * per == size:
+                    res = (kind, l1, nb)
+                    break
+            if res:
+                break
+        if res:
+            break
+    _arch_cache[size] = res
+    return res
+
+
+def eval_binary(path):
+    """engine build that can load this net (None: no engine build for this L1)"""
+    a = quant_arch(path)
+    if not a or a[1] != ENGINE_L1[a[0]]:
+        return None
+    if a[2] == 128:
+        return ENGINE_BIN
+    return os.path.join(ROOT, "cmake-build-debug", f"MainEngine-avx512-{'vb' if a[0] == 'value' else 'pb'}{a[2]}")
 
 
 def read_json(path, default):
@@ -119,10 +158,8 @@ def history(running_logs):
 
 # ---------------- nets ----------------
 def net_kind(path):
-    try:
-        return SIZES.get(os.path.getsize(path), "other")
-    except OSError:
-        return "other"
+    a = quant_arch(path)
+    return a[0] if a else "other"
 
 
 TB_CACHE = os.path.join(TRAIN, "tb_cache2.json")  # per epoch: loss, mae, sign_acc, value_acc, value_regret, bias
@@ -219,7 +256,9 @@ def nets():
     for run, files in runs.items():
         files.sort()
         kind = net_kind(files[-1][1])
-        out.append(dict(run=run, kind=kind, mtime=max(os.path.getmtime(p) for _, p in files),
+        arch = quant_arch(files[-1][1])
+        out.append(dict(run=run, kind=kind, l1=arch[1] if arch else None, buckets=arch[2] if arch else None,
+                        mtime=max(os.path.getmtime(p) for _, p in files),
                         files=[dict(epoch=e, path=p, eval=(cache.get(p) or {}).get("metrics")) for e, p in files]))
     # value nets: validation loss per epoch from the training's TensorBoard log
     vl = val_losses([r["run"] for r in out if r["kind"] == "value"])
@@ -312,6 +351,10 @@ def pending_evals():
             c = cache.get(p)
             if now - mt < 60 or (c and abs(c.get("mtime", 0) - mt) < 1 and c.get("val") == DEFAULT_VAL and c.get("metrics")):
                 continue
+            if eval_binary(p) is None:   # L1 without an engine build: TensorBoard values only
+                continue
+            if c and c.get("error") and abs(c.get("mtime", 0) - mt) < 1 and time.time() - c.get("when", 0) < 3600:
+                continue                 # failed recently: retry after an hour, not in a loop
             out.append((not r.get("embedded"), -mt, p, r["kind"], mt))
     out.sort()
     return [(p, k, mt) for _, _, p, k, mt in out]
@@ -319,10 +362,14 @@ def pending_evals():
 
 def evaluate_file(path, kind, mtime):
     """engine int8 evaluation on the common validation set, lowest CPU priority"""
+    exe = eval_binary(path) or ENGINE_BIN
+    if not os.path.exists(exe):   # bucket-scheme build (MainEngine-avx512-vbN / -pbN): build it once
+        subprocess.run(["nice", "-n", "19", "cmake", "--build", ".", "--target", os.path.basename(exe), "-j", "8"],
+                       cwd=ROOT, capture_output=True, text=True, timeout=1800)
     if kind == "policy":
-        cmd = [ENGINE_BIN, "--policy_file", path, "--policy_scale", "2.24", "--policy_eval", DEFAULT_VAL]
+        cmd = [exe, "--policy_file", path, "--policy_scale", "2.24", "--policy_eval", DEFAULT_VAL]
     else:
-        cmd = [ENGINE_BIN, "--value_file", path, "--value_regret", DEFAULT_VAL]
+        cmd = [exe, "--value_file", path, "--value_regret", DEFAULT_VAL]
     r = subprocess.run(["nice", "-n", "19"] + cmd, capture_output=True, text=True, timeout=1800)
     m = parse_policy_eval(r.stdout) if kind == "policy" else parse_value_eval(r.stdout)
     cache = read_json(EVAL_CACHE, {})

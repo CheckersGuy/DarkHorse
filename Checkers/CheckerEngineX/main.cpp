@@ -315,12 +315,17 @@ int main(int argl, const char **argc) {
 
   mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
   //  policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
-  network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
-
   netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
-  netpack::load_packed(network, gnetworkData, gnetworkSize);
-  policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
-  netpack::load_packed(policy, gpolicyData, gpolicySize);
+  // the embedded nets have 128 buckets: a build with another bucket scheme needs
+  // --value_file / --policy_file (checked after the options are parsed)
+  if constexpr (VALUE_BUCKETS == EMBEDDED_BUCKETS) {
+    network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
+    netpack::load_packed(network, gnetworkData, gnetworkSize);
+  }
+  if constexpr (POLICY_BUCKETS == EMBEDDED_BUCKETS) {
+    policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
+    netpack::load_packed(policy, gpolicyData, gpolicySize);
+  }
 
   CmdParser parser;
   parser.parse(argl, argc);
@@ -373,8 +378,10 @@ int main(int argl, const char **argc) {
   // test option: reload the embedded value net with a neuron permutation
   // (raw size_t[2*L1], see load_permutation); the result must be bit-exact
   if (parser.has_option("value_perm")) {
-    network.load_permutation(parser.as<std::string>("value_perm"));
-    netpack::load_packed(network, gnetworkData, gnetworkSize);
+    if constexpr (VALUE_BUCKETS == EMBEDDED_BUCKETS) {
+      network.load_permutation(parser.as<std::string>("value_perm"));
+      netpack::load_packed(network, gnetworkData, gnetworkSize);
+    }
   }
   // test option: reload the embedded MLH net with a neuron permutation (bit-exact)
   if (parser.has_option("mlh_perm")) {
@@ -385,6 +392,11 @@ int main(int argl, const char **argc) {
   // e.g. for SPRTs of a newly trained net (Training/train_value.py)
   if (parser.has_option("value_file"))
     network.load_bucket(parser.as<std::string>("value_file"));
+  else if constexpr (VALUE_BUCKETS != EMBEDDED_BUCKETS) {
+    std::cerr << "this build uses " << VALUE_BUCKETS << " value-net buckets: the embedded "
+              << "value net has " << EMBEDDED_BUCKETS << ", give --value_file NET.quant" << std::endl;
+    return 1;
+  }
   // --value_dump FILE [--value_dump_n N]: prints the value net's eval (side to move)
   // of the first N samples of a POL1 file, one per line, to compare with the
   // training code (Experimental.ValueNetwork: 127 * output)
@@ -557,7 +569,14 @@ int main(int argl, const char **argc) {
     if (parser.has_option("policy_perm"))
       policy.load_permutation(parser.as<std::string>("policy_perm"));
     policy.load_bucket(parser.as<std::string>("policy_file"));
+  }  if constexpr (POLICY_BUCKETS != EMBEDDED_BUCKETS) {
+    if (!parser.has_option("policy_file")) {
+      std::cerr << "this build uses " << POLICY_BUCKETS << " policy-net buckets: the embedded "
+                << "policy net has " << EMBEDDED_BUCKETS << ", give --policy_file NET.quant" << std::endl;
+      return 1;
+    }
   }
+
   // --policy_dump FILE: prints the policy net's 128 raw outputs (white's move
   // encodings) for every sample of a POL1 file, one line per sample (training-code check)
   if (parser.has_option("policy_dump")) {

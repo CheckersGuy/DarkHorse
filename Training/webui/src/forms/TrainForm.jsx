@@ -10,10 +10,19 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { FormGrid, Field, TextF, NumF, SelF, startAtToEpoch, StartAt } from "./FormKit";
 
-const DEF = { train_limit: "", net: "policy", name: "", l1: 1024, epochs: 40, lr: "5e-3", schedule: "cosine", warmup: "0.01", label_mode: "soft", temperature: 20, start_at: "", train: "", val: "", resume: false, then: "none", then_bounds: "normal" };
-export const fromJob = (j) => ({ ...DEF, ...j, train_limit: j.train_limit ? String(j.train_limit) : "", start_at: "",
+const DEF = { train_limit: "", net: "policy", name: "", l1: 1024, epochs: 40, lr: "5e-3", schedule: "cosine", warmup: "0.01", label_mode: "soft", temperature: 20, start_at: "", train: "", val: "", resume: false, then: "none", then_bounds: "normal", buckets: "128" };
+export const fromJob = (j) => ({ ...DEF, ...j, train_limit: j.train_limit ? String(j.train_limit) : "", start_at: "", buckets: String(j.buckets || 128),
   then: j.then_sprt ? "sprt" : "none", then_bounds: j.then_sprt && j.then_sprt.elo0 < 0 ? "nr" : "normal" });
 
+// bucket schemes (Position::bucket_index / Experimental.bucket_ids), the bucket count identifies them
+export const BUCKET_SCHEMES = [
+  { value: "128", label: "B · 128 buckets", hint: "central squares (current, embedded nets)" },
+  { value: "1", label: "A · 1 bucket", hint: "no buckets" },
+  { value: "12", label: "C · 12 buckets", hint: "piece count" },
+  { value: "32", label: "D · 32 buckets", hint: "piece bands × kings" },
+  { value: "36", label: "E · 36 buckets", hint: "piece count × material" },
+];
+const schemeLabel = (n) => BUCKET_SCHEMES.find((x) => +x.value === +n)?.label || `${n} buckets`;
 const fmtPos = (p) => (p >= 1e9 ? `${(p / 1e9).toFixed(2)}B` : `${(p / 1e6).toFixed(p >= 1e8 ? 0 : 1)}M`);
 const epochsText = (r) => `${r.epochs_done}${r.epochs ? ` / ${r.epochs}` : ""} epochs`;
 
@@ -66,7 +75,7 @@ export default function TrainForm({ c, st, prefill, editId, nonce, onDone }) {
   // continue: name and settings come from the chosen run
   const pick = (r) => {
     setSel(r.run_full);
-    set({ ...v, resume: true, name: r.name, net: r.net, l1: r.l1, epochs: r.epochs || v.epochs, lr: r.lr != null ? String(r.lr) : v.lr,
+    set({ ...v, resume: true, name: r.name, net: r.net, l1: r.l1, buckets: String(r.buckets || 128), epochs: r.epochs || v.epochs, lr: r.lr != null ? String(r.lr) : v.lr,
           schedule: r.schedule || v.schedule, warmup: r.warmup != null ? String(r.warmup) : v.warmup, train: r.train || v.train,
           train_limit: r.train_limit ? String(r.train_limit) : "", label_mode: r.label_mode || v.label_mode, temperature: r.temperature ?? v.temperature });
   };
@@ -81,7 +90,7 @@ export default function TrainForm({ c, st, prefill, editId, nonce, onDone }) {
     if (lim && !m) return toast.error("positions: a number, e.g. 250M or 250000000");
     const train_limit = m ? Math.round(parseFloat(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1)) : 0;
     const then_sprt = v.then === "sprt" ? { elo0: v.then_bounds === "normal" ? 0 : -3, elo1: v.then_bounds === "normal" ? 3 : 1, book: "mixed_70_150.book" } : undefined;
-    const d = { ...v, resume: mode === "continue", train_limit, not_before: startAtToEpoch(v.start_at), replace: editId || undefined, then_sprt };
+    const d = { ...v, buckets: +v.buckets, resume: mode === "continue", train_limit, not_before: startAtToEpoch(v.start_at), replace: editId || undefined, then_sprt };
     if ((await post("/api/queue/train", d)).ok) onDone();
   };
   const cont = mode === "continue";
@@ -124,6 +133,10 @@ export default function TrainForm({ c, st, prefill, editId, nonce, onDone }) {
           <Field label="run name">
             {cont ? <Fixed>{chosen?.name}</Fixed>
               : <TextF v={v} set={set} k="name" pattern="[A-Za-z0-9_]{1,40}" placeholder={`automatic (e.g. ${v.net}${v.l1}_1130_0145)`} />}
+          </Field>
+          <Field label="network architecture" wide tip="bucket scheme of the output layers (selected by the position). Other schemes than B need the matching engine build (MainEngine-avx512-vbN / -pbN; the automatic evaluation builds it) and --value_file / --policy_file; the embedded nets use B">
+            {cont ? <Fixed>{chosen && `${schemeLabel(chosen.buckets || 128)}`}</Fixed>
+              : <Choice value={v.buckets} onChange={(x) => set({ ...v, buckets: x })} options={BUCKET_SCHEMES} />}
           </Field>
           {cont ? <>
             <Field label="L1 (accumulator half)"><Fixed>{chosen?.l1}</Fixed></Field>

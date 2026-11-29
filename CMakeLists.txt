@@ -79,6 +79,23 @@ add_executable(MainEngine-avx512 ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEng
 target_compile_options(MainEngine-avx512 PRIVATE ${AVX512_FLAGS})
 target_compile_definitions(MainEngine-avx512 PUBLIC "USEDB")
 set_target_properties(MainEngine-avx512 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
+# Bucket-scheme experiments (compile time, see Position::bucket_index): AVX-512 builds
+# whose value net (-vbN) or policy net (-pbN) has N buckets: 1 (none), 12 (piece count),
+# 32 (piece bands x kings), 36 (piece count x material). They need --value_file /
+# --policy_file with a net of that scheme (the embedded nets have 128 buckets).
+foreach(nb 1 12 32 36)
+  foreach(kind vb pb)
+    set(tgt MainEngine-avx512-${kind}${nb})
+    add_executable(${tgt} ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
+    target_compile_options(${tgt} PRIVATE ${AVX512_FLAGS})
+    if (kind STREQUAL "vb")
+      target_compile_definitions(${tgt} PUBLIC "USEDB" "DH_VALUE_BUCKETS=${nb}")
+    else()
+      target_compile_definitions(${tgt} PUBLIC "USEDB" "DH_POLICY_BUCKETS=${nb}")
+    endif()
+    set_target_properties(${tgt} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
+  endforeach()
+endforeach()
 add_executable(generator ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
 target_compile_definitions(generator PUBLIC "GENERATOR")
 if (UNIX)

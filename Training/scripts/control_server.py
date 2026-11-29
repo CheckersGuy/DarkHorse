@@ -350,7 +350,7 @@ def new_train(f, q):
         r = next((x for x in resumable_runs() if x["name"] == name), None)
         if r:
             f = dict(f)
-            for k in ("net", "l1", "epochs", "lr", "schedule", "warmup", "train", "label_mode", "temperature"):
+            for k in ("net", "l1", "epochs", "lr", "schedule", "warmup", "train", "label_mode", "temperature", "buckets"):
                 if r.get(k) is not None:
                     f[k] = r[k]
             f["train_limit"] = r.get("train_limit") or 0
@@ -389,7 +389,10 @@ def new_train(f, q):
              epochs=num(f.get("epochs", 8), 1, 1000, "epochs"),
              lr=num(f.get("lr", 5e-3), 1e-6, 1.0, "learning rate", float), schedule=sched,
              warmup=num(f.get("warmup", 0.01), 0, 0.5, "warm-up", float),
-             train_limit=num(f.get("train_limit") or 0, 0, 10**12, "positions"))
+             train_limit=num(f.get("train_limit") or 0, 0, 10**12, "positions"),
+             buckets=int(f.get("buckets") or 128))
+    if j["buckets"] not in (1, 12, 32, 36, 128):
+        raise Bad("network architecture: unknown bucket scheme")
     ts = f.get("then_sprt")
     if ts:  # after the training: SPRT of the best epoch against the embedded net
         lo, hi = num(ts.get("elo0", 0), -20, 20, "elo0", float), num(ts.get("elo1", 3), -20, 20, "elo1", float)
@@ -682,6 +685,7 @@ def resumable_runs():
             hp = info["hp"]
             if hp.get("l1"):
                 r["l1"] = int(hp["l1"])
+            r["buckets"] = int(hp.get("num_buckets") or 128)
             if net == "policy":
                 r["label_mode"] = hp.get("label_mode", "hard")
                 r["temperature"] = float(hp.get("temperature", 20))
@@ -706,7 +710,8 @@ def train_from_argv(argv):
     return dict(name=a.get("run", ""), net=a["net"], train=a.get("train"), val=a.get("val"),
                 l1=a.get("l1"), epochs=a.get("max_epochs"), lr=a.get("lr", 5e-3), schedule=a.get("schedule", "cosine"),
                 warmup=a.get("warmup", 0), label_mode=a.get("label_mode", "hard"),
-                temperature=a.get("temperature", 20), train_limit=a.get("train_limit", 0), resume=True)
+                temperature=a.get("temperature", 20), train_limit=a.get("train_limit", 0), resume=True,
+                buckets=int(a.get("buckets") or 128))
 
 
 def command(j):
@@ -731,6 +736,8 @@ def command(j):
             cmd += ["--label-mode", j["label_mode"], "--temperature", f"{j['temperature']:g}"]
         if j.get("train_limit"):
             cmd += ["--train-limit", str(j["train_limit"])]
+        if j.get("buckets", 128) != 128:
+            cmd += ["--buckets", str(j["buckets"])]
         if j["resume"]:
             cmd += ["--resume"]
         return cmd, TRAIN
@@ -903,6 +910,10 @@ def chain_sprt(j, q):
     best epoch (policy: lowest regret, value: lowest loss) against the embedded net"""
     if not (j.get("result") or "").startswith("finished"):
         j.update(then_state="skipped", then_note="no SPRT: the training did not finish")
+        return True
+    if j.get("buckets", 128) != 128:
+        j.update(then_state="skipped", then_note=f"no SPRT: SPRTs of {j['buckets']}-bucket nets need two different "
+                                                 "engine builds (not supported yet); compare on the validation set")
         return True
     files = sorted(glob.glob(os.path.join(TRAIN, "Networks", glob.escape(j["name"]) + "_*M_[0-9]*.quant")),
                    key=lambda p: int(re.search(r"_(\d+)\.quant$", p).group(1)))

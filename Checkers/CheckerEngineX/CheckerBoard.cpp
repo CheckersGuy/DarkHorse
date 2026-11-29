@@ -112,6 +112,8 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
     }
     mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
     netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
+    static_assert(VALUE_BUCKETS == EMBEDDED_BUCKETS && POLICY_BUCKETS == EMBEDDED_BUCKETS,
+                  "the CheckerBoard DLL uses the embedded nets (128 buckets)");
     network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
     netpack::load_packed(network, gnetworkData, gnetworkSize);
     policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);

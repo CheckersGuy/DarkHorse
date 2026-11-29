@@ -276,7 +276,7 @@ def train_args(argv):
     """the training options of a train_policy.py / train_value.py command line"""
     script = next((os.path.basename(a) for a in argv if os.path.basename(a) in TRAIN_SCRIPTS), "")
     a = dict(net="policy" if script == "train_policy.py" else "value", resume="--resume" in argv)
-    for k in ("--train", "--train-limit", "--val", "--l1", "--max-epochs", "--run", "--lr", "--schedule", "--warmup",
+    for k in ("--train", "--train-limit", "--buckets", "--val", "--l1", "--max-epochs", "--run", "--lr", "--schedule", "--warmup",
               "--label-mode", "--temperature", "--batch-size", "--optimizer"):
         v = opt(argv, k)
         if v is not None:
