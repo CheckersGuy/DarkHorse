@@ -26,7 +26,7 @@ export const Confirm = ({ open, onOpenChange, title, text, confirmLabel = "OK", 
       <A.Overlay className={overlay} />
       <A.Content className={content}>
         <A.Title className="text-base font-bold">{title}</A.Title>
-        {text && <A.Description className="mt-2 text-sm text-muted-foreground">{text}</A.Description>}
+        {text && <A.Description asChild><div className="mt-2 text-sm text-muted-foreground">{text}</div></A.Description>}
         <div className="mt-5 flex justify-end gap-2">
           <A.Cancel className={buttonVariants({ variant: "outline" })}>Cancel</A.Cancel>
           <A.Action className={buttonVariants({ variant: danger ? "danger" : "default" })} onClick={onConfirm}>{confirmLabel}</A.Action>

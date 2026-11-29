@@ -1,6 +1,9 @@
 // past runs per job kind (SPRT / tuning / training): replaces the old History tab
 import { useMemo, useState } from "react";
-import { useCatalog } from "@/lib/api";
+import { useCatalog, useStatus, post } from "@/lib/api";
+import { useUI } from "@/lib/store";
+import { Button } from "@/components/ui/button";
+import { GitMerge } from "lucide-react";
 import { n, shortDate, signed, boundsName } from "@/lib/format";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -18,8 +21,37 @@ const limitText = (x) => {
 };
 const muted = { className: "text-muted-foreground" };
 
+// merge a passed SPRT into the engine: new defaults / embedded net, rebuild, bench, git commit
+function MergeCell({ r, merged, busy }) {
+  const ui = useUI();
+  if (merged) return <Tip content={`${merged.change} · ${shortDate(merged.when)}`}><span><Pill tone="good">merged {merged.commit}</Pill></span></Tip>;
+  if (r.result !== "H1") return null;
+  if (busy) return <Pill tone="info">{busy}</Pill>;
+  const go = async () => {
+    const ok = await ui.confirm({
+      title: `Merge ${r.name} into the engine?`,
+      text: <div className="space-y-2 text-sm">
+        <div>Engine-1 options: <Chips items={r.opts1} max={8} /></div>
+        <ol className="list-decimal space-y-0.5 pl-5 text-muted-foreground">
+          <li>Parameters become the new defaults in types.h; a net is embedded (permutation, NetPack, INCBIN).</li>
+          <li>MainEngine, -vnni and -avx512 are rebuilt; every bench must equal the bench of the current engine with these options.</li>
+          <li>The bench reference is updated and one git commit is made (no push).</li>
+        </ol>
+        <div className="text-muted-foreground">Needs: no uncommitted changes in the engine sources. Anything unexpected restores the files and nothing is committed.</div>
+      </div>,
+      confirmLabel: "Merge and commit",
+    });
+    if (ok) post("/api/queue/merge", { log: r.log });
+  };
+  return <Button size="sm" variant="outline" onClick={go}><GitMerge className="h-3.5 w-3.5" /> merge</Button>;
+}
+
 export function PastSprts() {
   const { data } = useCatalog("history", 30000);
+  const st = useStatus();
+  const mergeJobs = (st?.control?.queue || []).filter((j) => j.kind === "merge");
+  const busyFor = (log) => { const j = mergeJobs.find((x) => x.sprt_log === log && (x.state === "queued" || x.state === "running")); return j ? (j.state === "running" ? "merging…" : "merge queued") : null; };
+  const lastFail = (log) => mergeJobs.filter((x) => x.sprt_log === log && x.state === "done" && /^not merged|failed/.test(x.result || "")).pop();
   const [q, setQ] = useState(""), [res, setRes] = useState("");
   const all = useMemo(() => (data?.sprt || []).map((x) => ({
     name: x.name.replace(/_sprt(_[a-z0-9]+)?$/i, ""), result: x.result, ended: x.ended, elo: x.last.elo, err: x.last.err, llr: x.last.llr,
@@ -37,6 +69,9 @@ export function PastSprts() {
     { id: "opts", header: "engine 1 options", enableSorting: false, meta: { align: "left", wrap: true, className: "min-w-[150px] max-w-[300px]" },
       cell: (c) => { const r = c.row.original; return <><Chips items={r.opts1} max={4} />{r.opts2?.length ? <div className="mt-1 text-xs text-muted-foreground">engine 2: <Chips items={r.opts2} max={3} /></div> : null}</>; } },
     { accessorKey: "ended", header: "ended", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
+    { id: "merge", header: "merge", enableSorting: false, cell: (c) => { const r = c.row.original, f = lastFail(r.log); return <>
+        <MergeCell r={r} merged={data?.merged?.[r.log]} busy={busyFor(r.log)} />
+        {f && !data?.merged?.[r.log] && !busyFor(r.log) && <div className="mt-1 max-w-[220px] whitespace-normal text-xs text-bad">{f.result}</div>}</>; } },
   ];
   const results = [...new Set(all.map((r) => r.result))];
   return (

@@ -439,6 +439,35 @@ def new_suite(f, q):
                 log=tool_log("suite", label))
 
 
+def new_merge(f, q):
+    """merge a passed SPRT (from the history, by its log) into the engine and commit it"""
+    log = f.get("log") or ""
+    h = cat.history(set())
+    x = next((x for x in h["sprt"] if x.get("log") == log), None)
+    if not x:
+        raise Bad("SPRT not found")
+    if x.get("result") != "H1":
+        raise Bad("only a passed SPRT (H1) can be merged")
+    if log in cat.read_json(MERGED, {}):
+        raise Bad(f"{x['name']} is already merged")
+    for j in q:
+        if j["kind"] in ("merge", "build") and j["state"] in ("queued", "running"):
+            raise Bad(f"a {j['kind']} job is already queued or running")
+    t = str(x.get("time") or "")
+    nodes = next((o.split("=", 1)[1] for o in x.get("opts1") or [] if o.startswith("nodes=")), None)
+    spec = dict(kind="sprt", name=x["name"], log=log, result="H1", opts1=x.get("opts1") or [], opts2=x.get("opts2") or [],
+                book=x.get("book"), elo0=x.get("elo0"), elo1=x.get("elo1"), final=x.get("last") or {},
+                mode="nodes" if nodes else "time", nodes=int(nodes) if nodes else None,
+                time=(t.split() or ["?"])[0])
+    os.makedirs(TOOL_LOGS, exist_ok=True)
+    spec_path = os.path.join(TOOL_LOGS, f"merge_{int(time.time())}.json")
+    json.dump(spec, open(spec_path, "w"))
+    return dict(kind="merge", name=x["name"], spec=spec_path, sprt_log=log, log=tool_log("merge", x["name"]))
+
+
+MERGED = os.path.join(TRAIN, "merged_sprts.json")
+
+
 def new_build(f, q):
     for j in q:
         if j["kind"] == "build" and j["state"] in ("queued", "running"):
@@ -601,6 +630,8 @@ def command(j):
                 + j["options"] + ["--engine", os.path.join(BUILD, j["binary"]), "--budgets", j["budgets"]], ROOT)
     if j["kind"] == "build":
         return ["bash", "-c", BUILD_SCRIPT], ROOT
+    if j["kind"] == "merge":
+        return [sys.executable, os.path.join(TRAIN, "scripts", "merge_sprt.py"), j["spec"]], ROOT
     if j["kind"] == "train":
         cmd = [PYTHON, "train_policy.py" if j["net"] == "policy" else "train_value.py",
                "--train", j["train"], "--val", j["val"], "--l1", str(j["l1"]), "--run", j["name"],
@@ -784,6 +815,14 @@ def scheduler():
                             r = rs.sprt_info(j["pid"], [], "", j["log"], j.get("started"))
                             j["result"] = r["result"] or "stopped"
                             j["final"] = r["last"]
+                        elif j["kind"] == "merge":
+                            try:
+                                text = open(j["log"], errors="ignore").read()
+                            except OSError:
+                                text = ""
+                            m = re.findall(r"^(MERGED|NOT MERGED): (.*)$", text, re.M)
+                            j["result"] = (f"merged {m[-1][1].split()[0]}" if m and m[-1][0] == "MERGED"
+                                           else "not merged: " + m[-1][1][:160] if m else "failed")
                         elif j["kind"] in ("eval", "suite", "build"):
                             try:
                                 text = open(j["log"], errors="ignore").read()
@@ -923,6 +962,7 @@ def catalog_part(part, run_dir):
         for x in h["spsa"]:
             x["running"] = os.path.basename(x["state"]) in live
         h["jobs"] = [j for j in read_archive() + load_queue() if j["state"] in ("done", "cancelled")]
+        h["merged"] = cat.read_json(MERGED, {})
         return h
     if part == "nets":
         return dict(nets=cat.nets(), suites=cat.suite_results(), auto_eval=dict(cat.auto_state))
@@ -1087,11 +1127,13 @@ class Handler(BaseHTTPRequestHandler):
             with lock:
                 q = load_queue()
                 if path in ("/api/queue/sprt", "/api/queue/spsa", "/api/queue/train", "/api/queue/resume",
-                            "/api/queue/eval", "/api/queue/suite", "/api/queue/build"):
+                            "/api/queue/eval", "/api/queue/suite", "/api/queue/build", "/api/queue/merge"):
                     if path.endswith("eval"):
                         j = new_eval(f, q)
                     elif path.endswith("suite"):
                         j = new_suite(f, q)
+                    elif path.endswith("merge"):
+                        j = new_merge(f, q)
                     elif path.endswith("build"):
                         j = new_build(f, q)
                     elif path.endswith("sprt"):

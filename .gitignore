@@ -1028,3 +1028,4 @@ Training/sprt_queue_*.txt
 Training/testsuite/mining/
 Permutation
 *:Zone.Identifier
+Training/merged_sprts.json
