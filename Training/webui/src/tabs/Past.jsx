@@ -26,8 +26,9 @@ function RemoveCell({ r }) {
   const ui = useUI();
   const rj = r.rjob, p = r.rplan || {};
   if (rj && (rj.state === "queued" || rj.state === "running" || rj.review === "pending"))
-    return <Button size="sm" variant={rj.review === "pending" ? "default" : "outline"} onClick={() => ui.openRemoval(rj.id)}>
+    return <Button size="sm" variant={rj.review === "pending" ? "default" : "outline"} title={rj.state === "queued" ? (rj.note || "waits for its turn in the tools lane") : undefined} onClick={() => ui.openRemoval(rj.id)}>
         {rj.review === "pending" ? "review" : rj.state === "queued" ? "removal queued" : <><span className="animate-pulse">●</span> Claude working</>}</Button>;
+  // (a queued removal shows why it waits, e.g. "waits for the review of …", as the button's tooltip)
   if (rj?.review === "committed") return <Pill tone="good">removed {rj.commit}</Pill>;
   if (p.state === "removed") return <Tip content={p.reason}><span className="cursor-help"><Pill>removed</Pill></span></Tip>;
   if (p.state !== "removable") return null;

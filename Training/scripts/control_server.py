@@ -451,11 +451,9 @@ def new_merge(f, q):
         raise Bad("only a passed SPRT (H1) can be merged")
     if log in cat.read_json(MERGED, {}):
         raise Bad(f"{x['name']} is already merged")
-    if review_pending(q):
-        raise Bad("a Claude removal waits for its review (commit or discard it first)")
     for j in q:
-        if j["kind"] in ("merge", "build") and j["state"] in ("queued", "running"):
-            raise Bad(f"a {j['kind']} job is already queued or running")
+        if j["kind"] == "merge" and j.get("sprt_log") == log and j["state"] in ("queued", "running"):
+            raise Bad(f"{x['name']} is already queued for merging")
     t = str(x.get("time") or "")
     nodes = next((o.split("=", 1)[1] for o in x.get("opts1") or [] if o.startswith("nodes=")), None)
     spec = dict(kind="sprt", name=x["name"], log=log, result="H1", ended=x.get("ended"), opts1=x.get("opts1") or [], opts2=x.get("opts2") or [],
@@ -472,11 +470,25 @@ MERGED = os.path.join(TRAIN, "merged_sprts.json")
 
 
 def review_pending(q):
-    """a Claude removal waiting for the owner's commit / discard (blocks builds and merges)"""
+    """a finished Claude removal waiting for the owner's commit / discard"""
     for j in q:
-        if j["kind"] == "remove" and (j["state"] in ("queued", "running") or
-                                      cat.read_json(j.get("review") or "", {}).get("state") == "pending"):
+        if j["kind"] == "remove" and j["state"] == "done" and \
+                cat.read_json(j.get("review") or "", {}).get("state") == "pending":
             return j
+    return None
+
+
+# jobs that change or rebuild the engine sources: they wait (queued) while a removal runs
+# or its review is open, so a diff under review is never mixed with other changes
+SOURCE_JOBS = ("remove", "merge", "build")
+
+
+def source_job_blocked(j, q):
+    if j["kind"] not in SOURCE_JOBS or j.get("after_review"):
+        return None
+    r = review_pending(q)
+    if r:
+        return f"waits for the review of {r['name']}"
     return None
 
 
@@ -489,12 +501,10 @@ def new_remove(f, q):
     plan = cj.remove_plan(x.get("opts1"), x.get("opts2"))
     if plan["state"] != "removable":
         raise Bad(plan["reason"])
-    r = review_pending(q)
-    if r:
-        raise Bad(f"the removal of {r['name']} still waits for its review (commit or discard it first)")
-    for j in q:
-        if j["kind"] in ("merge", "build") and j["state"] in ("queued", "running"):
-            raise Bad(f"a {j['kind']} job is queued or running")
+    for j in q:  # the same SPRT only once (queued, running or waiting for its review)
+        if j["kind"] == "remove" and j.get("sprt_log") == log and (
+                j["state"] in ("queued", "running") or cat.read_json(j.get("review") or "", {}).get("state") == "pending"):
+            raise Bad(f"the removal of {x['name']} is already queued or waits for its review")
     tid = f"r{int(time.time() * 1000)}"
     os.makedirs(TOOL_LOGS, exist_ok=True)
     spec = os.path.join(TOOL_LOGS, f"remove_{tid}.json")
@@ -515,8 +525,8 @@ def review_action(f, q, action):
             subprocess.run(["git", "checkout", "--", *files], cwd=ROOT, check=True)
         rv["state"] = "discarded"
         cat.write_json(j["review"], rv)
-        nb = new_build({"_after_review": True}, q)
-        nb.update(id=f"q{int(time.time() * 1000)}", state="queued", created=time.time(), git=cat.git_state())
+        nb = new_build({}, q)
+        nb.update(after_review=True, id=f"q{int(time.time() * 1000)}", state="queued", created=time.time(), git=cat.git_state())
         q.append(nb)
         return "discarded: the files are restored, a rebuild is queued"
     # only the files of this removal must be as reviewed (other commits in between are fine)
@@ -540,8 +550,6 @@ def review_action(f, q, action):
 
 
 def new_build(f, q):
-    if review_pending(q) and not f.get("_after_review"):
-        raise Bad("a Claude removal waits for its review (commit or discard it first)")
     for j in q:
         if j["kind"] == "build" and j["state"] in ("queued", "running"):
             raise Bad("a build is already queued")
@@ -939,6 +947,13 @@ def scheduler():
                     nxt = None
                     for j in q:
                         if j["state"] == "queued" and lane(j) == ln and (j.get("not_before") or 0) <= now:
+                            why = source_job_blocked(j, q)
+                            if why:
+                                if j.get("note") != why:
+                                    j["note"], changed = why, True
+                                continue
+                            if j.get("note", "").startswith("waits for the review"):
+                                j.pop("note")
                             if resolve_from_spsa(j, q):
                                 nxt = j
                                 break
@@ -1061,7 +1076,7 @@ def catalog_part(part, run_dir):
                 if rj:
                     last = max(rj, key=lambda j: j.get("created") or 0)
                     rv = cat.read_json(last.get("review") or "", {})
-                    x["remove_job"] = dict(id=last["id"], state=last["state"], tid=last.get("tid"),
+                    x["remove_job"] = dict(id=last["id"], state=last["state"], tid=last.get("tid"), note=last.get("note"),
                                            result=last.get("result"), review=rv.get("state"), commit=rv.get("commit"))
         for x in h["sprt"]:
             if x.get("result") == "H1" and x.get("log") not in h["merged"]:
