@@ -83,6 +83,7 @@ export default function QueueTab({ st }) {
 const IconBtn = ({ tip, onClick, children, danger }) => <Tip content={tip}><Button size="icon" variant={danger ? "danger" : "ghost"} className="h-7 w-7" onClick={onClick}>{children}</Button></Tip>;
 
 function QueueTable({ q, tl, stop, edit, canResume, emptyText = "empty" }) {
+  const ui = useUI();
   return (
     !q.length ? <div className="text-sm text-muted-foreground">{emptyText}</div> : (
         <div className="overflow-x-auto rounded-lg border">
@@ -122,7 +123,7 @@ function QueueTable({ q, tl, stop, edit, canResume, emptyText = "empty" }) {
                     {j.state === "running" && <IconBtn tip="stop" danger onClick={() => stop(j)}><Square /></IconBtn>}
                     {canResume?.(j) && <IconBtn tip="resume (queue with --resume)" onClick={() => post("/api/queue/resume", { id: j.id })}><RotateCcw /></IconBtn>}
                     {FROM[j.kind] && <IconBtn tip="duplicate" onClick={() => edit(j, false)}><Copy /></IconBtn>}
-                    {j.state === "done" && /^(failed|not merged|BUILD FAILED|bench MISMATCH|stopped|review ready, warning)/.test(j.result || "") && <ExplainButton job={j} />}
+                    {j.state === "done" && /^(failed|not merged|BUILD FAILED|bench MISMATCH|stopped|review ready, warning)/.test(j.result || "") && <ExplainButton job={j} onOpen={ui.openExplain} />}
                   </div></td>
                 </tr>
               ))}

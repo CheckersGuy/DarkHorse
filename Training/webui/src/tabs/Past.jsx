@@ -4,7 +4,6 @@ import { useCatalog, useStatus, post } from "@/lib/api";
 import { useUI } from "@/lib/store";
 import { Button } from "@/components/ui/button";
 import { GitMerge, Eraser } from "lucide-react";
-import { RemovalDialog } from "@/components/ClaudePanel";
 import { n, shortDate, signed, boundsName } from "@/lib/format";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -25,14 +24,10 @@ const muted = { className: "text-muted-foreground" };
 // H0: remove the rejected switches with Claude (review before commit)
 function RemoveCell({ r }) {
   const ui = useUI();
-  const [open, setOpen] = useState(false);
   const rj = r.rjob, p = r.rplan || {};
   if (rj && (rj.state === "queued" || rj.state === "running" || rj.review === "pending"))
-    return <>
-      <Button size="sm" variant={rj.review === "pending" ? "default" : "outline"} onClick={() => setOpen(true)}>
-        {rj.review === "pending" ? "review" : rj.state === "queued" ? "removal queued" : <><span className="animate-pulse">●</span> Claude working</>}</Button>
-      <RemovalDialog open={open} onOpenChange={setOpen} rj={rj} />
-    </>;
+    return <Button size="sm" variant={rj.review === "pending" ? "default" : "outline"} onClick={() => ui.openRemoval(rj.id)}>
+        {rj.review === "pending" ? "review" : rj.state === "queued" ? "removal queued" : <><span className="animate-pulse">●</span> Claude working</>}</Button>;
   if (rj?.review === "committed") return <Pill tone="good">removed {rj.commit}</Pill>;
   if (p.state === "removed") return <Tip content={p.reason}><span className="cursor-help"><Pill>removed</Pill></span></Tip>;
   if (p.state !== "removable") return null;

@@ -1,0 +1,32 @@
+import { createContext, useContext, useRef, useState } from "react";
+import { Confirm } from "@/components/ui/dialog";
+import { RemovalDialog, ExplainDialog } from "@/components/ClaudePanel";
+
+// app-wide UI state: open "create new" forms with their prefill, confirmation dialogs
+const Ctx = createContext(null);
+export function UIProvider({ children }) {
+  const [forms, setForms] = useState({});      // kind -> {open, prefill, editId, nonce}
+  const [dlg, setDlg] = useState(null);
+  // Claude windows at app level: tables re-render with every live update and would close them
+  const [removalJob, setRemovalJob] = useState(null), [explainJob, setExplainJob] = useState(null);
+  const resolver = useRef(null);
+  const openForm = (kind, prefill = null, editId = null) => {
+    setForms((f) => ({ ...f, [kind]: { open: true, prefill, editId, nonce: Date.now() } }));
+    if (location.hash.slice(1) !== kind) location.hash = "#" + kind;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+  const closeForm = (kind) => setForms((f) => ({ ...f, [kind]: { ...(f[kind] || {}), open: false, editId: null } }));
+  const closeAll = () => setForms((f) => Object.fromEntries(Object.entries(f).map(([k, v]) => [k, { ...v, open: false, editId: null }])));
+  const confirm = (opts) => new Promise((res) => { resolver.current = res; setDlg(opts); });
+  const done = (v) => { setDlg(null); resolver.current?.(v); };
+  return (
+    <Ctx.Provider value={{ forms, openForm, closeForm, closeAll, confirm, openRemoval: setRemovalJob, openExplain: setExplainJob }}>
+      {children}
+      <Confirm open={!!dlg} onOpenChange={(o) => !o && done(false)} title={dlg?.title} text={dlg?.text} danger={dlg?.danger}
+        confirmLabel={dlg?.confirmLabel} onConfirm={() => done(true)} />
+      <RemovalDialog jobId={removalJob} onClose={() => setRemovalJob(null)} />
+      <ExplainDialog job={explainJob} onClose={() => setExplainJob(null)} />
+    </Ctx.Provider>
+  );
+}
+export const useUI = () => useContext(Ctx);
