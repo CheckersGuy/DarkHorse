@@ -183,6 +183,8 @@ void Interface::process() {
   move = engines[first_mover].search();
 
   if (!move.is_empty() && Interface::is_legal_move(move)) {
+    moves.emplace_back(std::to_string(move.get_from_index() + 1) + "-" +
+                       std::to_string(move.get_to_index() + 1));
     pos.make_move(move);
     history.emplace_back(pos);
     engines[second_mover].new_move(move);
@@ -347,6 +349,11 @@ void Match::start() {
     }
   }
 
+  std::ofstream games_file;
+  if (!games_out.empty()) {
+    games_file.open(games_out, std::ios::app);
+    std::cout << "Games: " << games_out << std::endl;
+  }
   pid_t pid;
   int finished_games = 0;
   int sprt_result = 0; // -1: H0 accepted, 1: H1 accepted
@@ -408,6 +415,8 @@ void Match::start() {
             inter.first_game = true;
           }
           inter.pos = inter.start_pos;
+          inter.game_first_mover = inter.first_mover;
+          inter.moves.clear();
         }
 
         if (inter.is_terminal_state()) {
@@ -447,8 +456,19 @@ void Match::start() {
             }
           }
 
+          // game record: start FEN; engine that moved first (1/2); moves; result
+          // from engine 1's view (1 win, 1/2 draw, 0 loss)
+          if (games_file.is_open()) {
+            games_file << inter.start_pos.get_fen_string() << ";e"
+                       << inter.game_first_mover + 1 << ";";
+            for (size_t m = 0; m < inter.moves.size(); ++m)
+              games_file << (m ? " " : "") << inter.moves[m];
+            games_file << ";" << (result == 2 ? "1" : result == 1 ? "1/2" : "0") << "\n";
+            games_file.flush();
+          }
           inter.reset_engines();
           inter.history.clear();
+          inter.moves.clear();
           continue;
         }
         inter.process();

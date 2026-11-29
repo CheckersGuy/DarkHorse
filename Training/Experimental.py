@@ -714,6 +714,7 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
                 "top2": hit[:, :2].any(dim=1).float().mean(),
                 "top3": hit.any(dim=1).float().mean(),
                 "top1_tie_aware": (regret <= self.tie_tol).float().mean(),
+                "top1_tie5": (regret <= 5.0).float().mean(),   # stricter tie margin (5 cp)
                 "top2_tie_aware": tie_hit[:, :2].any(dim=1).float().mean(),
                 "top3_tie_aware": tie_hit.any(dim=1).float().mean(),
                 "regret_mean": regret.mean(),
@@ -1042,7 +1043,7 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
     Use it for validation so every validation epoch sees the same samples."""
 
     def __init__(self, batch_size, buffer_size, file_path, shuffle=True, one_pass=False,
-                 rotate=False):
+                 rotate=False, limit=0):
         super().__init__()
         # rotate: every pass over the file starts at a random record, so the shuffle
         # buffers (blocks of buffer_size consecutive samples) differ between epochs
@@ -1059,9 +1060,16 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
         with open(file_path, "rb") as f:          # POL1 header: u32 magic, u64 count
             magic, self.num_samples = struct.unpack("<IQ", f.read(12))
         assert magic == 0x504F4C31, f"{file_path} is not a policy-sample file"
+        # limit > 0: train only on the first `limit` records (a subset of a shuffled file)
+        self.limit = int(limit or 0)
+        if self.limit:
+            self.num_samples = min(self.num_samples, self.limit)
         self._served = 0
 
     def _make_loader(self):
+        if self.limit:  # needs the loader with the limit option (2026-11-29)
+            return string_sum.PolicyBatchProvider(
+                self.file_path, self.buffer_size, self.batch_size, self.shuffle, self.rotate, self.limit)
         if self.rotate:
             try:
                 return string_sum.PolicyBatchProvider(
@@ -1376,11 +1384,11 @@ class PolicyLitDataModule(pl.LightningDataModule):
     """kind="value": the same POL1 files for the value net (root value as target)"""
 
     def __init__(self, train_data, val_data, buffer_size=5_000_000, batch_size=8192,
-                 kind="policy", rotate=True):
+                 kind="policy", rotate=True, train_limit=0):
         super().__init__()
         self.kind = kind
         self.train_set = PolicyBatchDataSet(
-            batch_size, buffer_size, train_data, True, rotate=rotate)
+            batch_size, buffer_size, train_data, True, rotate=rotate, limit=train_limit)
         self.val_set = PolicyBatchDataSet(
             batch_size, 10**9, val_data, False, one_pass=True)
 

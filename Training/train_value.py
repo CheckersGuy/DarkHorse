@@ -34,6 +34,8 @@ BATCH_SIZE = 8192
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--train", default=TRAIN_DATA, help="training file (POL1)")
+    ap.add_argument("--train-limit", type=int, default=0,
+                    help="train only on the first N positions of the training file (0 = all)")
     ap.add_argument("--val", default=VAL_DATA, help="validation file (POL1)")
     ap.add_argument("--l1", type=int, default=2048, help="accumulator half size")
     ap.add_argument("--max-epochs", type=int, default=15)
@@ -66,6 +68,8 @@ if __name__ == "__main__":
     torch.set_float32_matmul_precision("highest" if args.precision == "fp32" else "high")
 
     positions = sample_count(args.train)
+    if args.train_limit:
+        positions = min(positions, args.train_limit)
     prefix = args.run or f"value{args.l1}"
     run = f"{prefix}_{positions / 1e6:.1f}M" + ("_fastdev" if args.fast_dev else "")
     ckpt_dir = os.path.join("Networks", run + "_ckpt")
@@ -85,7 +89,7 @@ if __name__ == "__main__":
     model.gamma = 0.93 ** (29 / max(1, args.max_epochs - 1))
     print(f"lr schedule: {args.schedule}, {args.max_epochs} epochs, peak lr {args.lr:.1e}, "
           f"final lr {args.lr * 0.93 ** 29:.2e}" + (f", gamma {model.gamma:.4f}" if args.schedule == "step" else ""))
-    data = Experimental.PolicyLitDataModule(train_data=args.train, val_data=args.val,
+    data = Experimental.PolicyLitDataModule(train_data=args.train, train_limit=args.train_limit, val_data=args.val,
                                             batch_size=args.batch_size,
                                             buffer_size=args.buffer_size, kind="value",
                                             rotate=args.rotate_epochs)

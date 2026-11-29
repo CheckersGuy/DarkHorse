@@ -42,6 +42,8 @@ OPTIONS
   --hash_size MB            hash size per engine (default 21)
   --book FILE               opening book, one FEN per line
                             (default ../Training/Positions/drawbook.book)
+  --games_out FILE          append every finished game: start FEN;e1|e2 (engine
+                            that moved first);moves (from-to);engine 1's result
   --book_seed S             random start offsets in the book (e.g. per SPSA
                             iteration)
   --num_games N             stop after N games (default 1000000)
@@ -97,6 +99,8 @@ int main(int argl, const char **argc) {
       }
 
       // Random start offsets in the book (e.g. per SPSA iteration)
+      if (parser.has_option("games_out"))
+        engine_match.set_games_out(parser.as<std::string>("games_out"));
       if (parser.has_option("book_seed")) {
         engine_match.set_book_seed(
             std::stoull(parser.as<std::string>("book_seed")));

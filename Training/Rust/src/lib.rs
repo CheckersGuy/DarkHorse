@@ -20,10 +20,10 @@ struct PolicyBatchProvider {
 #[pymethods]
 impl PolicyBatchProvider {
     #[new]
-    #[pyo3(signature = (path, size, bsize, shuffle, rotate=false))]
-    fn new(path: String, size: usize, bsize: usize, shuffle: bool, rotate: bool) -> Self {
+    #[pyo3(signature = (path, size, bsize, shuffle, rotate=false, limit=0))]
+    fn new(path: String, size: usize, bsize: usize, shuffle: bool, rotate: bool, limit: u64) -> Self {
         PolicyBatchProvider {
-            loader: PolicyDataLoader::new(path, size, shuffle, rotate).expect("Error could not load"),
+            loader: PolicyDataLoader::new(path, size, shuffle, rotate, limit).expect("Error could not load"),
             batch_size: bsize,
         }
     }
@@ -122,31 +122,34 @@ impl PolicyBatchProvider {
         let loader = &mut self.loader;
         let cap = row_a.len().min(enc_a.len()).min(score_a.len());
         let n = py.allow_threads(move || -> Result<usize, String> {
+            // raw records straight from the loader's buffer (no per-sample allocation)
             let mut n = 0usize;
-            for i in 0..batch_size {
-                let ps = loader.get_next().map_err(|e| e.to_string())?;
-                let mut sample = ps.sample;
-                if sample.position.color == -1 {
-                    sample.position = sample.position.get_color_flip();
+            let r = loader.visit(batch_size, |i, r| {
+                let mut p = dataloader::rec::position(r);
+                if p.color == -1 {
+                    p = p.get_color_flip();
                 }
-                pos_a[3 * i] = sample.position.wp as i64;
-                pos_a[3 * i + 1] = sample.position.bp as i64;
-                pos_a[3 * i + 2] = sample.position.k as i64;
-                eval_a[i] = sample.value.clamp(-500, 500) as f32;
-                bucket_a[i] = sample.position.bucket_index();
-                for c in ps.children.iter() {
-                    if c.capture {
+                pos_a[3 * i] = p.wp as i64;
+                pos_a[3 * i + 1] = p.bp as i64;
+                pos_a[3 * i + 2] = p.k as i64;
+                eval_a[i] = dataloader::rec::value(r).clamp(-500, 500) as f32;
+                bucket_a[i] = p.bucket_index();
+                for c in 0..dataloader::rec::n_children(r) {
+                    let (enc, capture, score) = dataloader::rec::child(r, c);
+                    if capture {
                         continue;
                     }
                     if n >= cap {
                         return Err(format!("fill_compact: more than {} children in a batch", cap));
                     }
                     row_a[n] = i as i64;
-                    enc_a[n] = c.enc as i64;
-                    score_a[n] = Sample::policy_score(c.score);
+                    enc_a[n] = enc as i64;
+                    score_a[n] = Sample::policy_score(score);
                     n += 1;
                 }
-            }
+                Ok(())
+            });
+            r.map_err(|e| e.to_string())??;
             Ok(n)
         });
         n.map_err(pyo3::exceptions::PyRuntimeError::new_err)
@@ -175,19 +178,19 @@ impl PolicyBatchProvider {
         let batch_size = self.batch_size;
         let loader = &mut self.loader;
         let r = py.allow_threads(move || -> Result<(), String> {
-            for i in 0..batch_size {
-                let ps = loader.get_next().map_err(|e| e.to_string())?;
-                let mut sample = ps.sample;
-                if sample.position.color == -1 {
-                    sample.position = sample.position.get_color_flip();
+            let r = loader.visit(batch_size, |i, r| {
+                let mut p = dataloader::rec::position(r);
+                if p.color == -1 {
+                    p = p.get_color_flip();
                 }
-                pos_a[3 * i] = sample.position.wp as i64;
-                pos_a[3 * i + 1] = sample.position.bp as i64;
-                pos_a[3 * i + 2] = sample.position.k as i64;
-                eval_a[i] = sample.value.clamp(-500, 500) as f32;
-                bucket_a[i] = sample.position.bucket_index();
-            }
-            Ok(())
+                pos_a[3 * i] = p.wp as i64;
+                pos_a[3 * i + 1] = p.bp as i64;
+                pos_a[3 * i + 2] = p.k as i64;
+                eval_a[i] = dataloader::rec::value(r).clamp(-500, 500) as f32;
+                bucket_a[i] = p.bucket_index();
+                Ok(())
+            });
+            r.map_err(|e| e.to_string())?
         });
         r.map_err(pyo3::exceptions::PyRuntimeError::new_err)
     }

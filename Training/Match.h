@@ -69,6 +69,9 @@ struct Interface {
   bool first_game = true;
   int first_mover = 0;
   std::vector<Position> history;
+  // game record for --games_out: moves in the engine's notation (from-to, 1-based)
+  std::vector<std::string> moves;
+  int game_first_mover{0}; // engine index (0 / 1) that made the first move of the game
   size_t pos_counter{0};
   // engine 1's result of the first game of the current pair, in half points
   // (0 loss, 1 draw, 2 win); -1 while no first game is pending
@@ -105,6 +108,7 @@ private:
   uint64_t book_seed{0};
   std::vector<std::string> positions;
   std::string openingBook{"../Training/Positions/drawbook.book"};
+  std::string games_out; // --games_out: one line per finished game (empty = off)
 
   // pair statistics and SPRT
   Sprt::Pentanomial penta;
@@ -123,6 +127,8 @@ public:
   void set_sprt(double elo0, double elo1, double alpha, double beta);
 
   void set_time_bank(bool enable) { time_bank = enable; }
+
+  void set_games_out(const std::string &path) { games_out = path; }
 
   // random (seeded) start offset in the book for every parallel game
   void set_book_seed(uint64_t seed) {

@@ -19,12 +19,84 @@ use std::io::SeekFrom;
 /// the NEXT buffer while the current one is consumed, so get_next() no longer
 /// stalls for seconds at every refill. Sampling is unchanged: sequential read,
 /// buffer shuffled (if `shuffle`), samples taken from the end of the buffer.
-pub struct PolicyDataLoader {
-    shuff_buf: Vec<PolicySample>,
-    pub num_samples: u64,
-    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<PolicySample>>>,
+/// One shuffle buffer: the raw records (POL1 layout) back to back in one allocation,
+/// their start offsets, and the (shuffled) order in which they are handed out.
+/// No per-record allocation: reading, shuffling and dropping a buffer are cheap.
+pub struct PolicyBlock {
+    pub data: Vec<u8>,
+    pub offsets: Vec<u64>,
+    pub order: Vec<u32>,
 }
 
+/// Raw record accessors (POL1: wp, bp, k u32; color i8; mlh i16; result i8; value i16;
+/// n u8; n x (enc u8, capture u8, score i16)).
+pub mod rec {
+    #[inline]
+    pub fn u32_at(r: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes([r[o], r[o + 1], r[o + 2], r[o + 3]])
+    }
+    #[inline]
+    pub fn position(r: &[u8]) -> crate::Pos::Position {
+        crate::Pos::Position { wp: u32_at(r, 0), bp: u32_at(r, 4), k: u32_at(r, 8), color: r[12] as i8 }
+    }
+    #[inline]
+    pub fn value(r: &[u8]) -> i16 {
+        i16::from_le_bytes([r[16], r[17]])
+    }
+    #[inline]
+    pub fn n_children(r: &[u8]) -> usize {
+        r[18] as usize
+    }
+    /// (enc, capture, score) of child c
+    #[inline]
+    pub fn child(r: &[u8], c: usize) -> (u8, bool, i16) {
+        let o = 19 + 4 * c;
+        (r[o], r[o + 1] != 0, i16::from_le_bytes([r[o + 2], r[o + 3]]))
+    }
+}
+
+/// records of `data` (bounds in `offsets`) in the order `perm`, as a new buffer
+fn gather(data: &[u8], offsets: &[u64], perm: &[u32]) -> (Vec<u8>, Vec<u64>) {
+    let mut new_off: Vec<u64> = Vec::with_capacity(perm.len() + 1);
+    let mut acc = 0u64;
+    for &i in perm {
+        new_off.push(acc);
+        acc += offsets[i as usize + 1] - offsets[i as usize];
+    }
+    new_off.push(acc);
+    let mut out = vec![0u8; acc as usize];
+    // split the output into disjoint record ranges and fill them in parallel
+    const CHUNK: usize = 1 << 15;
+    let mut parts: Vec<(usize, &mut [u8])> = Vec::new();
+    let mut rest: &mut [u8] = &mut out;
+    let mut done = 0u64;
+    let mut r = 0;
+    while r < perm.len() {
+        let e = std::cmp::min(r + CHUNK, perm.len());
+        let len = (new_off[e] - done) as usize;
+        let (head, tail) = rest.split_at_mut(len);
+        parts.push((r, head));
+        rest = tail;
+        done = new_off[e];
+        r = e;
+    }
+    parts.into_par_iter().for_each(|(start, buf)| {
+        let mut w = 0usize;
+        let end = std::cmp::min(start + CHUNK, perm.len());
+        for &i in &perm[start..end] {
+            let (s, e) = (offsets[i as usize] as usize, offsets[i as usize + 1] as usize);
+            buf[w..w + (e - s)].copy_from_slice(&data[s..e]);
+            w += e - s;
+        }
+    });
+    (out, new_off)
+}
+
+pub struct PolicyDataLoader {
+    block: Option<PolicyBlock>,
+    pub num_samples: u64,
+    rx: std::sync::mpsc::Receiver<std::io::Result<PolicyBlock>>,
+}
 
 /// Every INDEX_STRIDE-th record's byte offset is remembered during the first pass
 /// (records have variable length), so later passes can start at a random record.
@@ -35,10 +107,14 @@ impl PolicyDataLoader {
     /// pass starts at a random record (one of every INDEX_STRIDE) and wraps around,
     /// so every pass still reads every record exactly once, but the shuffle buffers
     /// (blocks of `capacity` consecutive records) differ from pass to pass.
-    pub fn new(path: String, capacity: usize, shuffle: bool, rotate: bool) -> std::io::Result<Self> {
+    /// `limit` > 0: only the first `limit` records are used (a training subset of a
+    /// shuffled file); the passes wrap around within them.
+    pub fn new(path: String, capacity: usize, shuffle: bool, rotate: bool, limit: u64) -> std::io::Result<Self> {
         let file_len = std::fs::metadata(&path)?.len();
-        let mut reader = BufReader::with_capacity(1_000_000, File::open(&path)?);
-        let num_samples = read_policy_header(&mut reader)?;
+        let mut reader = BufReader::with_capacity(8 << 20, File::open(&path)?);
+        let header_count = read_policy_header(&mut reader)?;
+        let num_samples = if limit > 0 { std::cmp::min(limit, header_count) } else { header_count };
+        let limited = num_samples < header_count;
         let capa = std::cmp::min(num_samples as usize, capacity);
         // rendezvous channel: at most one finished buffer waits besides the one in use
         let (tx, rx) = std::sync::mpsc::sync_channel(0);
@@ -49,8 +125,10 @@ impl PolicyDataLoader {
             let mut in_pass: u64 = 0; // records read in the current pass
             let mut index: Vec<(u64, u64)> = Vec::new(); // (ordinal, byte offset)
             let mut index_done = false;
+            let mut avg_len: usize = 64;
             loop {
-                let mut buf = Vec::with_capacity(capa);
+                let mut data: Vec<u8> = Vec::with_capacity(capa * (avg_len + 8));
+                let mut offsets: Vec<u64> = Vec::with_capacity(capa);
                 for _ in 0..capa {
                     if rotate && in_pass == num_samples {
                         index_done = true;
@@ -65,7 +143,7 @@ impl PolicyDataLoader {
                             pos = p;
                         }
                     }
-                    if pos >= file_len {
+                    if pos >= file_len || (limited && ordinal >= num_samples) {
                         // wrap to the first record (NOT rewind(): that is the header)
                         if let Err(e) = reader.seek(SeekFrom::Start(POLICY_HEADER_BYTES)) {
                             let _ = tx.send(Err(e));
@@ -80,42 +158,91 @@ impl PolicyDataLoader {
                     if rotate && !index_done && ordinal % INDEX_STRIDE == 0 {
                         index.push((ordinal, pos));
                     }
-                    let mut ps = PolicySample::new(Sample::Sample::default());
-                    match ps.read_into(&mut reader) {
-                        Ok(()) => {
-                            pos += 19 + 4 * ps.children.len() as u64;
-                            ordinal += 1;
-                            in_pass += 1;
-                            buf.push(ps)
-                        }
-                        Err(e) => {
+                    // raw record: 19 header bytes (incl. the child count), then 4 per child
+                    let start = data.len();
+                    data.resize(start + 19, 0);
+                    if let Err(e) = reader.read_exact(&mut data[start..]) {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                    let n = data[start + 18] as usize;
+                    if n > 0 {
+                        data.resize(start + 19 + 4 * n, 0);
+                        if let Err(e) = reader.read_exact(&mut data[start + 19..]) {
                             let _ = tx.send(Err(e));
                             return;
                         }
                     }
+                    offsets.push(start as u64);
+                    pos += (19 + 4 * n) as u64;
+                    ordinal += 1;
+                    in_pass += 1;
                 }
+                if !offsets.is_empty() {
+                    avg_len = data.len() / offsets.len() + 1;
+                }
+                offsets.push(data.len() as u64); // end of the last record
                 if shuffle {
-                    buf.par_shuffle(&mut rng);
+                    // shuffle physically: gather the records in random order into a new
+                    // buffer (parallel, in this background thread), so the batch fill reads
+                    // memory sequentially instead of one cache miss per record
+                    let mut perm: Vec<u32> = (0..capa as u32).collect();
+                    perm.par_shuffle(&mut rng);
+                    let (d2, o2) = gather(&data, &offsets, &perm);
+                    data = d2;
+                    offsets = o2;
                 }
-                if tx.send(Ok(buf)).is_err() {
+                let order: Vec<u32> = (0..capa as u32).collect();
+                if tx.send(Ok(PolicyBlock { data, offsets, order })).is_err() {
                     return; // loader dropped
                 }
             }
         });
         Ok(PolicyDataLoader {
-            shuff_buf: Vec::new(),
+            block: None,
             num_samples,
             rx,
         })
     }
 
-    pub fn get_next(&mut self) -> std::io::Result<PolicySample> {
-        if self.shuff_buf.is_empty() {
-            self.shuff_buf = self.rx.recv().map_err(|_| {
+    fn refill(&mut self) -> std::io::Result<()> {
+        if self.block.as_ref().map_or(true, |b| b.order.is_empty()) {
+            self.block = Some(self.rx.recv().map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::Other, "policy loader thread ended")
-            })??;
+            })??);
         }
-        Ok(self.shuff_buf.pop().unwrap())
+        Ok(())
+    }
+
+    /// Hands the next `n` records (raw bytes, see `rec`) to `f(i, record)`, i = 0..n,
+    /// in the same order get_next() would return them (from the end of the buffer).
+    pub fn visit<F: FnMut(usize, &[u8]) -> Result<(), String>>(&mut self, n: usize, mut f: F) -> std::io::Result<Result<(), String>> {
+        let mut i = 0;
+        while i < n {
+            self.refill()?;
+            let b = self.block.as_mut().unwrap();
+            let take = std::cmp::min(n - i, b.order.len());
+            let from = b.order.len() - take;
+            for (k, &idx) in b.order[from..].iter().rev().enumerate() {
+                let (s, e) = (b.offsets[idx as usize] as usize, b.offsets[idx as usize + 1] as usize);
+                if let Err(err) = f(i + k, &b.data[s..e]) {
+                    return Ok(Err(err));
+                }
+            }
+            b.order.truncate(from);
+            i += take;
+        }
+        Ok(Ok(()))
+    }
+
+    pub fn get_next(&mut self) -> std::io::Result<PolicySample> {
+        self.refill()?;
+        let b = self.block.as_mut().unwrap();
+        let idx = b.order.pop().unwrap() as usize;
+        let r = &b.data[b.offsets[idx] as usize..b.offsets[idx + 1] as usize];
+        let mut ps = PolicySample::new(Sample::Sample::default());
+        ps.read_into(&mut &r[..])?;
+        Ok(ps)
     }
 }
 

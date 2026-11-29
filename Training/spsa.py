@@ -118,7 +118,7 @@ def main():
     ap.add_argument("--time", type=int, default=5, help="ms per move")
     ap.add_argument("--threads", type=int, default=14,
                     help="games played in parallel")
-    ap.add_argument("--book", default="../Training/Positions/unbalanced_70_150.book",
+    ap.add_argument("--book", default="../Training/Positions/mixed_70_150.book",
                     help="opening book, relative to cmake-build-debug")
     ap.add_argument("--r-end", type=float, default=0.002)
     ap.add_argument("--alpha", type=float, default=0.602)

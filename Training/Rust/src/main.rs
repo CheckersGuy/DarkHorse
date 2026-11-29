@@ -142,6 +142,18 @@ fn main() -> anyhow::Result<()> {
                 }
                 generator.generate_games()?;
             }
+            "bookargs" => {
+                // movegen bookargs <in> <out> <workers> <max_positions|0> <seed> <engine args...>:
+                // ./MainEngine --book with the given arguments (e.g. the two stages of
+                // the unbalanced SPRT books: --book_plies N --book_search_depth D
+                // --book_abs 1 --book_min LO --book_max HI [--book_hash MB])
+                let workers: usize = args[4].parse()?;
+                let max: usize = args[5].parse()?;
+                let seed: u64 = args[6].parse()?;
+                let engine_args: Vec<&str> = args[7..].iter().map(|s| s.as_str()).collect();
+                Data::create_book(&args[2], &args[3], workers, &engine_args,
+                                  if max > 0 { Some(max) } else { None }, seed)?;
+            }
             "book" => {
                 // movegen book <in> <out> <workers> <plies> [min max] [max_positions]:
                 // every input position expanded <plies> plies deeper; keeps leaves whose
