@@ -9,6 +9,7 @@ export function UIProvider({ children }) {
   const [dlg, setDlg] = useState(null);
   // Claude windows at app level: tables re-render with every live update and would close them
   const [removalJob, setRemovalJob] = useState(null), [explainJob, setExplainJob] = useState(null);
+  const [engineReq, setEngineReq] = useState(null);   // {games: path, filter}: open in the Engine tab
   const resolver = useRef(null);
   const openForm = (kind, prefill = null, editId = null) => {
     setForms((f) => ({ ...f, [kind]: { open: true, prefill, editId, nonce: Date.now() } }));
@@ -20,7 +21,9 @@ export function UIProvider({ children }) {
   const confirm = (opts) => new Promise((res) => { resolver.current = res; setDlg(opts); });
   const done = (v) => { setDlg(null); resolver.current?.(v); };
   return (
-    <Ctx.Provider value={{ forms, openForm, closeForm, closeAll, confirm, openRemoval: setRemovalJob, openExplain: setExplainJob }}>
+    <Ctx.Provider value={{ forms, openForm, closeForm, closeAll, confirm, openRemoval: setRemovalJob, openExplain: setExplainJob,
+      engineReq, openEngineGames: (games, filter = "lost") => { setEngineReq({ games, filter, t: Date.now() }); location.hash = "#engine"; },
+      clearEngineReq: () => setEngineReq(null) }}>
       {children}
       <Confirm open={!!dlg} onOpenChange={(o) => !o && done(false)} title={dlg?.title} text={dlg?.text} danger={dlg?.danger}
         confirmLabel={dlg?.confirmLabel} onConfirm={() => done(true)} />

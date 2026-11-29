@@ -136,15 +136,17 @@ def load_games(src):
             if len(parts) != 4:
                 continue
             fen, first, moves, res = parts
-            e1_black = first == "e1"
-            games.append(dict(label=f"{'engine1' if e1_black else 'engine2'} – {'engine2' if e1_black else 'engine1'}",
-                              event=os.path.basename(src), result=f"engine1 {res}", fen=fen, moves=moves.split()))
+            e1_black = first == "e1"   # engine 1 moved first = Black
+            outcome = {"1": "won", "0": "lost", "1/2": "draw"}.get(res, "?")
+            games.append(dict(label=f"engine 1 {'Black' if e1_black else 'White'}",
+                              event=os.path.basename(src), result=f"engine 1 {outcome}", outcome=outcome,
+                              fen=fen, moves=moves.split()))
     _games_cache[src] = (mt, games)
     return games
 
 
 def list_games(src):
-    return [dict(i=i, label=g["label"], event=g["event"], result=g["result"], plies=len(g["moves"]))
+    return [dict(i=i, label=g["label"], event=g["event"], result=g["result"], outcome=g.get("outcome"), plies=len(g["moves"]))
             for i, g in enumerate(load_games(src))]
 
 
@@ -496,7 +498,118 @@ def info():
         if k in ("policy", "value"):
             nets.append(dict(file=os.path.basename(p), kind=k, mtime=os.path.getmtime(p)))
     builds = [k for k, f in BUILDS if os.path.exists(os.path.join(BUILD_DIR, f))]
-    return dict(builds=builds, nets=nets, sources=game_sources(), start=START)
+    mem = 0
+    try:  # memory available now (MB), for the perft hash sizes
+        mem = int(re.search(r"MemAvailable:\s+(\d+)", open("/proc/meminfo").read()).group(1)) // 1024
+    except (OSError, AttributeError):
+        pass
+    return dict(builds=builds, nets=nets, sources=game_sources(), start=START, mem_available_mb=mem)
+
+
+# ---------------------------------------------------------------- test suites
+SUITE_DIR = os.path.join(ROOT, "Training", "testsuite")
+SUITE_RESULTS = os.path.join(ROOT, "Training", "testsuite_results.json")
+USER_SUITE = os.path.join(SUITE_DIR, "user.suite")
+
+
+def suite_files():
+    out = []
+    for p in sorted(glob.glob(os.path.join(SUITE_DIR, "**", "*.suite"), recursive=True)):
+        n = sum(1 for l in open(p, errors="ignore") if l.strip() and not l.startswith("#"))
+        out.append(dict(path=p, name=os.path.relpath(p, SUITE_DIR), positions=n, mtime=os.path.getmtime(p)))
+    return out
+
+
+def parse_suite(path):
+    """FEN;source;played;depth;move:score,... -> positions with the reference ranking"""
+    out = []
+    for i, line in enumerate(open(path, errors="ignore")):
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.rstrip("\n").split(";")
+        if len(parts) != 5:
+            continue
+        fen, src, played, depth, moves = parts
+        ref = []
+        for t in moves.split(","):
+            if ":" in t:
+                m, v = t.rsplit(":", 1)
+                try:
+                    ref.append(dict(move=m, score=int(v)))
+                except ValueError:
+                    pass
+        ref.sort(key=lambda x: -x["score"])
+        cat_m = re.search(r"\[(\w+)\]\s*$", src)
+        out.append(dict(i=len(out), fen=fen.strip(), source=src.strip(), category=cat_m.group(1) if cat_m else "",
+                        played=played.strip(), depth=depth.strip(), ref=ref,
+                        best=ref[0]["move"] if ref else None, gap=(ref[0]["score"] - ref[1]["score"]) if len(ref) > 1 else None))
+    return out
+
+
+def suite_results_for(path):
+    """per run that tested this suite: its moves and losses per node budget, by position source"""
+    runs = []
+    for r in cat.read_json(SUITE_RESULTS, []) if os.path.exists(SUITE_RESULTS) else []:
+        text = r.get("text") or ""
+        if os.path.basename(path) not in text.splitlines()[0] if text else True:
+            continue
+        lines = text.splitlines()
+        hdr = next((l for l in lines if l.startswith("position")), "")
+        budgets = re.findall(r"(\d+k) nodes", hdr)
+        per = {}
+        for l in lines[lines.index(hdr) + 1:] if hdr else []:
+            m = re.match(r"^(.*?)\s{2,}((?:\S+\s+-?\d+\s*)+)$", l.rstrip())
+            if not m:
+                continue
+            toks = m.group(2).split()
+            per[m.group(1).strip()] = [dict(budget=b, move=toks[2 * k], loss=int(toks[2 * k + 1]))
+                                       for k, b in enumerate(budgets) if 2 * k + 1 < len(toks)]
+        runs.append(dict(name=r.get("name"), when=r.get("when"), options=r.get("options"), per=per))
+    return runs
+
+
+def suite_view(path):
+    if path not in {f["path"] for f in suite_files()}:
+        raise Bad("unknown suite file")
+    return dict(positions=parse_suite(path), runs=suite_results_for(path))
+
+
+def suite_add(f):
+    """deep reference search of a position (15 s, 8 threads, all moves) and append it to
+    user.suite in the suite format; a task with progress"""
+    fen = check_fen(f.get("fen"))
+    side, b = cp.parse_fen(fen)
+    legal = cp.legal_moves(side, b)
+    if len(legal) < 2:
+        raise Bad("the position has fewer than two legal moves: nothing to test")
+    note = re.sub(r"[;\n]", " ", (f.get("note") or "").strip())[:80] or "Engine tab"
+    played = re.sub(r"[;\s]", "", f.get("played") or "") or "-"
+    ms = num(f.get("ms"), 1000, 120000, "time (ms)", default=15000)
+    t = new_task("suite_add", dict(fen=fen, note=note))
+    t["infos"] = []
+
+    def body():
+        def line(l):
+            i = parse_info(l)
+            if i:
+                t["infos"].append(i)
+        run_proc(t, search_cmd(dict(f, ms=ms, threads=f.get("threads") or 8), fen, multipv=len(legal)), line)
+        if t["stop"]:
+            return
+        lines = last_complete(t["infos"])
+        if len(lines) < len(legal):
+            raise Bad("the reference search did not finish all moves")
+        moves = ",".join(f"{x['pv'][0]}:{x['score']}" for x in sorted(lines, key=lambda x: -x["score"]))
+        new = not os.path.exists(USER_SUITE)
+        with open(USER_SUITE, "a") as out:
+            if new:
+                out.write("# FEN;source;played;reference depth;move:score,... (added on the Engine tab, "
+                          f"{ms // 1000} s reference search)\n")
+            out.write(f"{fen};{note} [{time.strftime('%d/%m %H:%M')}];{played};{lines[0]['depth']};{moves}\n")
+        t["result"] = dict(best=lines[0]["pv"][0], score=lines[0]["score"], depth=lines[0]["depth"],
+                           file=os.path.relpath(USER_SUITE, SUITE_DIR))
+    finish(t, body)
+    return t["id"]
 
 
 # ---------------------------------------------------------------- routing
@@ -513,6 +626,10 @@ def get(path, query):
         return game_obj(g["fen"], g["moves"], label=g["label"], result=g["result"], event=g["event"])
     if path == "/api/engine/task":
         return task_view(q.get("id"))
+    if path == "/api/engine/suites":
+        return suite_files()
+    if path == "/api/engine/suite":
+        return suite_view(q.get("file"))
     return None
 
 
@@ -531,6 +648,8 @@ def post(path, f):
         return dict(id=start_perft(f))
     if path == "/api/engine/game":
         return dict(id=start_game(f))
+    if path == "/api/engine/suite_add":
+        return dict(id=suite_add(f))
     if path == "/api/engine/stop":
         return dict(message=stop(f.get("id")))
     return None

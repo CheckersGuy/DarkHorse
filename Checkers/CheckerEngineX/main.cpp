@@ -1,3 +1,4 @@
+#include <functional>
 #include <cstring>
 #include <fstream>
 #include "Bits.h"
@@ -678,7 +679,29 @@ int main(int argl, const char **argc) {
   if (parser.has_option("analyze")) {
     if (parser.has_option("policy_scale"))
       POLICY_SCALE = std::stof(parser.as<std::string>("policy_scale"));
-    auto analyze_one = [](const Position &pos) {
+    // value of a position for the side to move from the value net after resolving the
+    // mandatory captures: with a capture on the board the side must take one (the best of
+    // them, recursively); a quiet position is evaluated by the net; no moves = loss
+    constexpr int NO_MOVES = 2000;
+    std::function<int(const Position &, int)> resolved = [&](const Position &p, int d) -> int {
+      MoveListe ml;
+      Position t = p;
+      get_moves(t, ml);
+      if (ml.length() == 0)
+        return -NO_MOVES;
+      if (!ml[0].is_capture() || d >= 24) {
+        const Position w = p.color == BLACK ? p.get_color_flip() : p;
+        return network.get_raw_eval(w)[0];
+      }
+      int best = -100000;
+      for (int k = 0; k < ml.length(); ++k) {
+        Position c = p;
+        c.make_move(ml[k]);
+        best = std::max(best, -resolved(c, d + 1));
+      }
+      return best;
+    };
+    auto analyze_one = [&](const Position &pos) {
       const Position white = pos.color == BLACK ? pos.get_color_flip() : pos;
       MoveListe liste;
       Position tmp = pos;
@@ -707,6 +730,14 @@ int main(int argl, const char **argc) {
          << ",\"policy_scale\":" << POLICY_SCALE << ",\"moves\":[";
       for (int k = 0; k < liste.length(); ++k) {
         const Move &m = liste[k];
+        Position child = pos;
+        child.make_move(m);
+        const bool child_quiet = !child.has_jumps(child.get_color());
+        // value after the move for the mover: raw net eval of the child, and the value
+        // with the opponent's forced captures resolved
+        const Position cw = child.color == BLACK ? child.get_color_flip() : child;
+        const int v_raw = -network.get_raw_eval(cw)[0];
+        const int v = -resolved(child, 0);
         js << (k ? "," : "") << "{\"from\":" << m.get_from_index() + 1
            << ",\"to\":" << m.get_to_index() + 1 << ",\"captures\":[";
         uint32_t c = m.captures;
@@ -715,6 +746,9 @@ int main(int argl, const char **argc) {
         js << "]";
         if (!capture)
           js << ",\"logit\":" << logit[k] << ",\"prob\":" << prob[k];
+        js << ",\"value\":" << v << ",\"value_raw\":" << v_raw
+           << ",\"child_quiet\":" << (child_quiet ? "true" : "false")
+           << ",\"child_fen\":\"" << child.get_fen_string() << "\"";
         js << "}";
       }
       js << "]}";

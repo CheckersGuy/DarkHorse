@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { ResponsiveContainer, ComposedChart, Area, Line, XAxis, YAxis, CartesianGrid, Tooltip, ReferenceLine } from "recharts";
 import { ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, FlipVertical2, Pencil, Play, Square, ClipboardPaste, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useUI } from "@/lib/store";
 import { n, big } from "@/lib/format";
 import { Card, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -37,11 +38,15 @@ const toFen = (side, board) => {
   return `${side}:${part("W")}:${part("B")}`;
 };
 const sideName = (s) => (s === "B" ? "Black" : "White");
+// a position independent of the FEN spelling: side to move + sorted pieces (K = king)
+const posKey = (fen) => { const { side, board } = parseFen(fen);
+  return side + ":" + Object.keys(board).map(Number).sort((a, b) => a - b).map((q) => `${board[q].col}${board[q].king ? "K" : ""}${q}`).join(","); };
 const lossTone = (l) => (l == null ? "" : l >= 50 ? "text-bad font-semibold" : l >= 20 ? "text-warn font-semibold" : "");
 const Lbl = ({ children }) => <div className="lbl mb-1.5 text-muted-foreground">{children}</div>;
 
 // ---------------------------------------------------------------- page
 export default function EngineTab() {
+  const ui = useUI();
   const { data: info } = useQuery({ queryKey: ["engine-info"], queryFn: () => fetch("/api/engine/info").then((r) => r.json()), refetchInterval: 60000 });
   const [line, setLine] = useState({ fen: START, moves: [], fens: [START], label: "start position" });
   const [cur, setCur] = useState(0);
@@ -53,8 +58,18 @@ export default function EngineTab() {
   const [edit, setEdit] = useState(null);           // board being edited {side, board}
   const [nets, setNets] = useState({ policy_file: "", policy_scale: "", value_file: "", compare: "", build: "avx512" });
   const [search, setSearch] = useState(null);       // last search task view
+  const [suitePos, setSuitePos] = useState(null);   // selected test-suite position
+  const [gameReq, setGameReq] = useState(null);     // game file + filter requested from another tab
+  useEffect(() => { if (ui.engineReq) { setGameReq(ui.engineReq); setTool("game"); ui.clearEngineReq(); } }, [ui.engineReq]);
   const [game, setGame] = useState(null);           // last game-analysis task view
   const fen = line.fens[cur] || line.fen;
+  const history = useMemo(() => {
+    const h = new Map();
+    line.fens.slice(0, cur + 1).forEach((f, i) => { const k = posKey(f); h.set(k, [...(h.get(k) || []), i]); });
+    return h;
+  }, [line, cur]);
+  // plies of the line at which the position after move m occurred already (repetition)
+  const repeats = useCallback((m) => (m?.child_fen ? history.get(posKey(m.child_fen)) || [] : []), [history]);
   const [game1, setGame1] = useState({ user: "B", mode: "top", active: false, last: null, thinking: false });
   const playing = tool === "play" && game1.active;
 
@@ -105,6 +120,23 @@ export default function EngineTab() {
       else asked.current = "";
     })();
   }, [playing, edit, cur, line, fen, game1.user, game1.mode]);
+  // "Net move": policy top move (captures: best value-net value), never back to a position of
+  // the line; the analysis must belong to the shown position
+  const netMove = useCallback(() => {
+    if (!ana || posKey(ana.fen) !== posKey(fen)) return;
+    if (!ana.moves.length) return toast.info("No legal moves: the side to move has lost.");
+    const score = (m) => (ana.policy ? m.prob : m.value);
+    const order = [...ana.moves].sort((a, b) => score(b) - score(a));
+    // only the side that is ahead avoids repetitions; the side behind may repeat (a draw is its
+    // best defence). Ahead = static eval > 0 (with a capture on the board: the best
+    // capture-resolved value, the static eval of a non-quiet position is not reliable)
+    const own = ana.quiet ? ana.value : Math.max(...ana.moves.map((x) => x.value ?? -Infinity));
+    if (!(own > 0)) return play(`${order[0].from}-${order[0].to}`);
+    const m = order.find((x) => !repeats(x).length);
+    if (!m) return toast.warning("Every legal move repeats a position of this line.");
+    if (m !== order[0]) toast.message(`${order[0].move} would repeat ply ${repeats(order[0]).slice(-1)[0]}: played ${m.move} instead (ahead: ${fmtScore(own)})`);
+    play(`${m.from}-${m.to}`);
+  }, [ana, fen, repeats, play]);
   const loadGame = (g, label) => { setLine({ ...g, label: label || g.label }); setCur(0); setSel(null); setGame(null); setSearch(null); };
 
   const onSquare = (q) => {
@@ -128,22 +160,36 @@ export default function EngineTab() {
       else if (e.key === "ArrowRight") setCur((c) => Math.min(line.moves.length, c + 1));
       else if (e.key === "Home") setCur(0);
       else if (e.key === "End") setCur(line.moves.length);
+      else if (e.key === "n" || e.key === "N") netMove();
       else return;
       e.preventDefault();
     };
     addEventListener("keydown", f);
     return () => removeEventListener("keydown", f);
-  }, [line]);
+  }, [line, netMove]);
 
   // arrows on the board for the active tool
   const arrows = useMemo(() => {
     if (tool === "play") return [];
+    if (tool === "suite" && suitePos && posKey(suitePos.fen) === posKey(fen)) {
+      const a = [];
+      if (suitePos.best) a.push({ ...sq(suitePos.best), color: "rgb(var(--good))" });
+      if (suitePos.played && suitePos.played !== suitePos.best && /\d/.test(suitePos.played)) a.push({ ...sq(suitePos.played), color: "rgb(var(--bad))", opacity: 0.6, dash: true });
+      return a;
+    }
     if (tool === "search" && search?.lines?.length && search.params?.fen === fen)
       return search.lines.slice(0, 3).map((l, i) => ({ ...sq(l.pv[0]), opacity: i === 0 ? 0.9 : 0.4, color: i === 0 ? "rgb(var(--good))" : "rgb(var(--primary))" }));
     if (tool === "game" && game) { const r = game.rows?.find((x) => x.fen === fen); return r?.best ? [{ ...sq(r.best), color: "rgb(var(--good))" }] : []; }
-    if (tool === "policy" && ana?.policy) return [...ana.moves].sort((a, b) => b.prob - a.prob).slice(0, 3).filter((m) => m.prob > 0.03).map((m) => ({ from: m.from, to: m.to, opacity: 0.25 + 0.7 * m.prob, width: 6 + 8 * m.prob }));
+    if (tool === "policy" && ana?.moves?.length) {
+      const useV = !ana.policy || nets.dist === "value";
+      const vp = useV ? valueProbs(ana.moves, nets.vtemp || "20") : null;
+      const pr = (m) => (useV ? vp[`${m.from}-${m.to}`] : m.prob) ?? 0;
+      return [...ana.moves].sort((a, b) => pr(b) - pr(a)).slice(0, 3).filter((m) => pr(m) > 0.03)
+        .map((m) => ({ from: m.from, to: m.to, opacity: 0.25 + 0.7 * pr(m), width: 6 + 8 * pr(m),
+          color: repeats(m).length ? "rgb(var(--warn))" : useV ? "rgb(var(--good))" : undefined, dash: repeats(m).length > 0 }));
+    }
     return [];
-  }, [tool, search, game, ana, fen]);
+  }, [tool, search, game, ana, fen, nets.dist, nets.vtemp, repeats, suitePos]);
   const lastMove = cur > 0 ? sq(line.moves[cur - 1]) : null;
   const shownFen = edit ? toFen(edit.side, edit.board) : fen;
   const side = parseFen(shownFen).side;
@@ -153,12 +199,16 @@ export default function EngineTab() {
       {/* ---------------- board column */}
       <div className="flex min-w-0 flex-col gap-[18px]">
         <Card>
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0">
+          <div className="mb-3 flex items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
               <div className="truncate text-base font-bold tracking-tight">{edit ? "Edit position" : line.label}</div>
-              <div className="text-[13px] text-muted-foreground">{sideName(side)} to move{!edit && line.moves.length ? ` · ply ${cur} of ${line.moves.length}` : ""}{!edit && ana && tool !== "play" ? ` · static eval ${fmtScore(ana.value)} (side to move)` : ""}</div>
+              {(() => {   // one line (the board must not move): short text, the long form as tooltip
+                const short = `${sideName(side)} to move${!edit && line.moves.length ? ` · ply ${cur}/${line.moves.length}` : ""}${!edit && ana && tool !== "play" ? ` · eval ${fmtScore(ana.value)}` : ""}`;
+                const long = `${sideName(side)} to move${!edit && line.moves.length ? `, ply ${cur} of ${line.moves.length}` : ""}${!edit && ana && tool !== "play" ? `, static eval of the value net ${fmtScore(ana.value)} for the side to move` : ""}`;
+                return <div className="truncate text-[13px] text-muted-foreground" title={long}>{short}</div>;
+              })()}
             </div>
-            <div className="flex gap-1">
+            <div className="flex shrink-0 gap-1">
               <Button size="icon" variant="outline" title="flip the board" onClick={() => setFlip(!flip)}><FlipVertical2 className="h-4 w-4" /></Button>
               <Button size="icon" variant={edit ? "default" : "outline"} title="edit the position" onClick={() => setEdit(edit ? null : { ...parseFen(fen) })}><Pencil className="h-4 w-4" /></Button>
               <Button size="icon" variant="outline" title="start position" onClick={() => loadGame({ fen: START, moves: [], fens: [START] }, "start position")}><RotateCcw className="h-4 w-4" /></Button>
@@ -183,6 +233,9 @@ export default function EngineTab() {
               <Button size="icon" variant="outline" onClick={() => setCur(Math.max(0, cur - 1))} title="back (←)"><ChevronLeft className="h-4 w-4" /></Button>
               <Button size="icon" variant="outline" onClick={() => setCur(Math.min(line.moves.length, cur + 1))} title="forward (→)"><ChevronRight className="h-4 w-4" /></Button>
               <Button size="icon" variant="outline" onClick={() => setCur(line.moves.length)} title="end (End)"><ChevronLast className="h-4 w-4" /></Button>
+              <Button size="sm" className="ml-2" onClick={netMove} disabled={!ana || !ana.moves?.length}
+                title="the policy net's best move (captures: the value net's); the side that is ahead (static eval > 0) never repeats a position of this line, the side behind may (key N)">
+                <Play className="h-3.5 w-3.5" /> Net move</Button>
             </div>
           )}
           <FenBox fen={shownFen} onSet={async (f) => { const r = await api("/api/engine/replay", { fen: f, moves: [] }); if (r) loadGame(r, "position from FEN"); }} />
@@ -194,12 +247,12 @@ export default function EngineTab() {
       <div className="flex min-w-0 flex-col gap-[18px]">
         <Card>
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <Choice value={tool} onChange={setTool} options={[{ value: "policy", label: "Policy & eval" }, { value: "search", label: "Search" }, { value: "perft", label: "Perft" }, { value: "game", label: "Game analysis" }, { value: "play", label: "Play" }]} />
+            <Choice value={tool} onChange={setTool} options={[{ value: "policy", label: "Policy & eval" }, { value: "search", label: "Search" }, { value: "perft", label: "Perft" }, { value: "game", label: "Game analysis" }, { value: "suite", label: "Test suite" }, { value: "play", label: "Play" }]} />
             {info?.builds?.length > 1 && <Choice size="sm" value={nets.build} onChange={(x) => setNets({ ...nets, build: x })} options={info.builds.map((b) => ({ value: b, label: b.toUpperCase().replace("AVX512", "AVX-512") }))} />}
           </div>
-          {tool === "policy" && <PolicyPanel ana={ana} ana2={ana2} info={info} nets={nets} setNets={setNets} play={play} />}
+          {tool === "policy" && <PolicyPanel ana={ana} ana2={ana2} info={info} nets={nets} setNets={setNets} play={play} repeats={repeats} />}
           {tool === "search" && <SearchPanel fen={fen} nets={nets} task={search} setTask={setSearch} play={play} />}
-          {tool === "perft" && <PerftPanel fen={fen} build={nets.build} />}
+          {tool === "perft" && <PerftPanel fen={fen} build={nets.build} mem={info?.mem_available_mb} />}
           {tool === "play" && <PlayPanel info={info} nets={nets} setNets={setNets} g={game1} setG={setGame1} ana={ana} fen={fen} atEnd={cur === line.moves.length}
             newGame={(fromHere) => {
               const f = fromHere ? fen : START;
@@ -209,7 +262,9 @@ export default function EngineTab() {
               setFlip(game1.user === "B");
             }}
             takeBack={() => { asked.current = ""; const back = parseFen(fen).side === game1.user ? 2 : 1; setCur(Math.max(0, cur - back)); }} />}
-          {tool === "game" && <GamePanel info={info} line={line} loadGame={loadGame} nets={nets} task={game} setTask={setGame} setCur={setCur} cur={cur} />}
+          {tool === "suite" && <SuitePanel fen={fen} played={line.moves[cur]} sel={suitePos} setSel={setSuitePos} build={nets.build}
+            load={(p) => { setSuitePos(p); loadGame({ fen: p.fen, moves: [], fens: [p.fen] }, p.source); }} />}
+          {tool === "game" && <GamePanel req={gameReq} info={info} line={line} loadGame={loadGame} nets={nets} task={game} setTask={setGame} setCur={setCur} cur={cur} />}
         </Card>
       </div>
     </div>
@@ -264,18 +319,35 @@ function MoveList({ line, cur, setCur, rows }) {
 }
 
 // ---------------------------------------------------------------- policy
-function PolicyPanel({ ana, ana2, info, nets, setNets, play }) {
+// value-net distribution: softmax(value after the move / T) over the legal moves
+export function valueProbs(moves, T) {
+  if (!moves?.length || moves[0].value == null) return {};
+  const mx = Math.max(...moves.map((m) => m.value)), t = Math.max(1, +T || 20);
+  const e = moves.map((m) => Math.exp((m.value - mx) / t)), z = e.reduce((a, b) => a + b, 0);
+  return Object.fromEntries(moves.map((m, k) => [`${m.from}-${m.to}`, e[k] / z]));
+}
+
+function PolicyPanel({ ana, ana2, info, nets, setNets, play, repeats = () => [] }) {
   const pol = (info?.nets || []).filter((x) => x.kind === "policy"), val = (info?.nets || []).filter((x) => x.kind === "value");
   const opt = (l) => [{ value: "", label: "embedded net" }, ...l.map((x) => ({ value: x.file, label: x.file }))];
   const p2 = Object.fromEntries((ana2?.moves || []).map((m) => [`${m.from}-${m.to}`, m.prob]));
-  const moves = [...(ana?.moves || [])].sort((a, b) => (b.prob ?? 0) - (a.prob ?? 0));
+  const dist = ana?.policy ? nets.dist || "policy" : "value";      // captures: only the value net
+  const T = nets.vtemp || "20";
+  const vp = valueProbs(ana?.moves, T);
+  const key = (m) => `${m.from}-${m.to}`;
+  const pp = (m) => (dist === "value" ? vp[key(m)] ?? 0 : m.prob ?? 0);   // the distribution the rows are sorted by
+  const moves = [...(ana?.moves || [])].sort((a, b) => pp(b) - pp(a));
+  const pct = (x) => `${(100 * (x ?? 0)).toFixed(1)} %`;
   return (
     <div>
       <div className="mb-4 grid gap-3 sm:grid-cols-2">
         <div><Lbl>policy net</Lbl><NativeSelect value={nets.policy_file} onChange={(e) => setNets({ ...nets, policy_file: e.target.value })} options={opt(pol)} /></div>
         <div><Lbl>compare with</Lbl><NativeSelect value={nets.compare} onChange={(e) => setNets({ ...nets, compare: e.target.value })} options={[{ value: "", label: "no comparison" }, { value: "embedded", label: "embedded net" }, ...pol.map((x) => ({ value: x.file, label: x.file }))]} /></div>
         <div><Lbl>policy scale</Lbl><Input value={nets.policy_scale} placeholder={`default (${ana?.policy_scale ?? "2.24"})`} onChange={(e) => setNets({ ...nets, policy_scale: e.target.value })} /></div>
-        <div><Lbl>value net (static eval)</Lbl><NativeSelect value={nets.value_file} onChange={(e) => setNets({ ...nets, value_file: e.target.value })} options={opt(val)} /></div>
+        <div><Lbl>value net</Lbl><NativeSelect value={nets.value_file} onChange={(e) => setNets({ ...nets, value_file: e.target.value })} options={opt(val)} /></div>
+        <div><Lbl>distribution</Lbl><Choice size="sm" value={dist} onChange={(x) => setNets({ ...nets, dist: x })}
+          options={[{ value: "policy", label: "policy net" }, { value: "value", label: "value net" }, { value: "both", label: "both" }]} /></div>
+        <div><Lbl>value-net temperature T</Lbl><Choice size="sm" value={T} onChange={(x) => setNets({ ...nets, vtemp: x })} options={["5", "10", "20", "50", "100"]} /></div>
       </div>
       {!ana ? <p className="text-sm text-muted-foreground">evaluating…</p> : (
         <>
@@ -283,21 +355,40 @@ function PolicyPanel({ ana, ana2, info, nets, setNets, play }) {
             <span><span className="lbl text-muted-foreground">static eval</span> <b className="tnum">{fmtScore(ana.value)}</b> <span className="text-muted-foreground">for {sideName(ana.side)}{ana.quiet ? "" : " (not quiet: a capture is pending)"}</span></span>
             <span><span className="lbl text-muted-foreground">legal moves</span> <b>{ana.moves.length}</b></span>
           </div>
-          {!ana.policy ? <p className="text-sm text-muted-foreground">{ana.moves.length ? "A capture is mandatory here: the search does not use the policy net for captures." : "No legal moves: the side to move has lost."}
-            {ana.moves.length > 0 && <span className="mt-2 flex flex-wrap gap-1.5">{ana.moves.map((m) => <Button key={m.move} size="sm" variant="outline" onClick={() => play(`${m.from}-${m.to}`)}>{m.move}</Button>)}</span>}</p> : (
+          {!ana.moves.length ? <p className="text-sm text-muted-foreground">No legal moves: the side to move has lost.</p> : (
             <div className="space-y-1">
-              {moves.map((m) => (
-                <button key={m.move} onClick={() => play(`${m.from}-${m.to}`)} className="grid w-full grid-cols-[4.5rem_1fr_4.5rem_4rem] items-center gap-3 rounded-md px-2 py-1 text-left text-[13.5px] tnum hover:bg-muted" title="play this move">
-                  <span className="font-mono font-semibold">{m.move}</span>
-                  <span className="relative h-4">
-                    <span className="absolute inset-y-0 left-0 rounded-sm grad" style={{ width: `${Math.max(0.5, 100 * m.prob)}%` }} />
-                    {ana2 && <span className="absolute -bottom-1.5 left-0 h-1 rounded-sm bg-warn" style={{ width: `${Math.max(0.5, 100 * (p2[`${m.from}-${m.to}`] ?? 0))}%` }} />}
-                  </span>
-                  <span className="text-right font-semibold">{(100 * m.prob).toFixed(1)} %{ana2 && <span className="block text-[11px] font-normal text-warn">{(100 * (p2[`${m.from}-${m.to}`] ?? 0)).toFixed(1)} %</span>}</span>
-                  <span className="text-right text-xs text-muted-foreground">logit {m.logit.toFixed(2)}</span>
-                </button>
-              ))}
-              <p className="pt-2 text-xs text-muted-foreground">Probabilities = softmax(logit) over the legal moves, with the policy scale applied; this is the order the search tries them in. Click a move to play it.{ana2 ? " Orange: the comparison net." : ""}</p>
+              {!ana.policy && <p className="mb-2 text-[13px] text-muted-foreground">A capture is mandatory here: the search does not use the policy net for captures; the value net's view of the captures is shown.</p>}
+              {moves.map((m) => {
+                const v = vp[key(m)], showP = dist !== "value", showV = dist !== "policy";
+                return (
+                  <button key={m.move} onClick={() => play(key(m))} className="grid w-full grid-cols-[4.5rem_1fr_4.8rem_6.5rem_5.5rem] items-center gap-3 rounded-md px-2 py-1 text-left text-[13.5px] tnum hover:bg-muted" title="play this move">
+                    <span className="font-mono font-semibold">{m.move}</span>
+                    <span className="relative h-4">
+                      {showP && <span className={cn("absolute left-0 rounded-sm grad", showV ? "inset-y-0 bottom-[7px]" : "inset-y-0")} style={{ width: `${Math.max(0.5, 100 * (m.prob ?? 0))}%` }} />}
+                      {showV && <span className={cn("absolute left-0 rounded-sm bg-good", showP ? "bottom-0 h-[5px]" : "inset-y-0")} style={{ width: `${Math.max(0.5, 100 * (v ?? 0))}%` }} />}
+                      {ana2 && showP && <span className="absolute -bottom-1.5 left-0 h-1 rounded-sm bg-warn" style={{ width: `${Math.max(0.5, 100 * (p2[key(m)] ?? 0))}%` }} />}
+                    </span>
+                    <span className="text-right font-semibold">
+                      {showP && pct(m.prob)}
+                      {showV && <span className={cn("block", showP && "text-[11px] font-normal text-good")}>{pct(v)}</span>}
+                      {ana2 && showP && <span className="block text-[11px] font-normal text-warn">{pct(p2[key(m)])}</span>}
+                    </span>
+                    <span className="text-right text-xs text-muted-foreground">
+                      {showP && m.logit != null && <span className="block">logit {m.logit.toFixed(2)}</span>}
+                      {showV && <span className="block" title={m.child_quiet ? "value net after the move" : `the opponent must capture: value after the captures (plain net: ${fmtScore(m.value_raw)})`}>
+                        value {fmtScore(m.value)}{!m.child_quiet && <span className="ml-1 text-warn">⚡</span>}</span>}
+                    </span>
+                    <span className="whitespace-nowrap text-right text-[11.5px] font-semibold text-warn"
+                      title={repeats(m).length ? `the position after this move already occurred at ply ${repeats(m).join(", ")} of this line` : undefined}>
+                      {repeats(m).length > 0 && <>↺ ply {repeats(m)[repeats(m).length - 1]}{repeats(m).length > 1 ? ` (${repeats(m).length + 1}×)` : ""}</>}
+                    </span>
+                  </button>
+                );
+              })}
+              <p className="pt-2 text-xs text-muted-foreground">
+                {dist !== "value" && "Policy: softmax(logit) over the legal moves with the policy scale; the order the search tries them in. "}
+                {dist !== "policy" && `Value net (green): value after the move for the side to move, softmax(value / T) with T = ${T}; ⚡ = the opponent must capture, the captures are resolved first (best capture each time) and the quiet position is evaluated. `}
+                ↺ = the move leads back to a position of this line (repetition, dashed arrow). Click a move to play it.{ana2 ? " Orange: the comparison policy net." : ""}</p>
             </div>
           )}
         </>
@@ -379,7 +470,7 @@ function SearchPanel({ fen, nets, task, setTask, play }) {
   );
 }
 
-function PerftPanel({ fen, build }) {
+function PerftPanel({ fen, build, mem }) {
   const [p, setP] = useState({ depth: "10", threads: "8", hash: "512", divide: true, iterative: true });
   const [task, setTask] = useState(null);
   useTask(task, setTask, 300);
@@ -390,7 +481,13 @@ function PerftPanel({ fen, build }) {
       <div className="mb-4 flex flex-wrap items-end gap-x-6 gap-y-3">
         <div><Lbl>depth</Lbl><NativeSelect className="h-8 w-24" value={p.depth} onChange={(e) => setP({ ...p, depth: e.target.value })} options={Array.from({ length: 40 }, (_, i) => String(i + 1))} /></div>
         <div><Lbl>threads</Lbl><Choice size="sm" value={p.threads} onChange={(x) => setP({ ...p, threads: x })} options={["1", "4", "8", "16"]} /></div>
-        <div><Lbl>hash (MB)</Lbl><Choice size="sm" value={p.hash} onChange={(x) => setP({ ...p, hash: x })} options={["0", "128", "512", "2048"]} /></div>
+        <div><Lbl>hash (MB){mem ? <span className="ml-1 font-normal normal-case tracking-normal">· {n(mem)} MB free now</span> : null}</Lbl>
+          <Choice size="sm" value={p.hash} onChange={(x) => setP({ ...p, hash: x })}
+            options={["0", "128", "512", "1024", "2048", "4096", "8192"].map((v) => {
+              const tight = mem && +v > 0.6 * mem;   // close to the free memory: much slower (measured)
+              return { value: v, label: tight ? <span className="text-warn">{v}</span> : v,
+                title: tight ? `more than 60 % of the free memory (${n(mem)} MB): perft gets much slower or runs out of memory` : undefined };
+            })} /></div>
         <label className="flex items-center gap-2 pb-1.5 text-[13px]"><Checkbox checked={p.divide} onCheckedChange={(x) => setP({ ...p, divide: !!x })} /> count per root move</label>
         <label className="flex items-center gap-2 pb-1.5 text-[13px]" title="counts depth 1, 2, … in turn and shows each result (costs about 30–50 % more time in total)"><Checkbox checked={p.iterative} onCheckedChange={(x) => setP({ ...p, iterative: !!x })} /> depth by depth (progress)</label>
       </div>
@@ -440,18 +537,21 @@ function PerftPanel({ fen, build }) {
 }
 
 // ---------------------------------------------------------------- game analysis
-function GamePanel({ info, line, loadGame, nets, task, setTask, setCur, cur }) {
+function GamePanel({ req, info, line, loadGame, nets, task, setTask, setCur, cur }) {
   const sources = info?.sources || [];
   const [src, setSrc] = useState("");
   const [q, setQ] = useState("");
   const [paste, setPaste] = useState("");
   const [p, setP] = useState({ ms: "1000", threads: "8" });
+  const [outcome, setOutcome] = useState("");   // SPRT game files: "", "lost", "won", "draw" (engine 1)
   useEffect(() => { if (!src && sources.length) setSrc(sources[0].path); }, [sources.length]);
+  useEffect(() => { if (req?.games) { setSrc(req.games); setOutcome(req.filter || ""); } }, [req?.t]);
+  const isGames = src.endsWith(".games");
   const { data: games } = useQuery({ queryKey: ["engine-games", src], queryFn: () => fetch(`/api/engine/games?src=${encodeURIComponent(src)}`).then((r) => r.json()), enabled: !!src });
   useTask(task, setTask, 800);
   const running = task?.state === "running";
   const rows = task?.rows || [];
-  const shown = (Array.isArray(games) ? games : []).filter((g) => !q || `${g.label} ${g.result} ${g.event} ${g.i + 1}`.toLowerCase().includes(q.toLowerCase()));
+  const shown = (Array.isArray(games) ? games : []).filter((g) => !isGames || !outcome || g.outcome === outcome).filter((g) => !q || `${g.label} ${g.result} ${g.event} ${g.i + 1}`.toLowerCase().includes(q.toLowerCase()));
   const open = async (i) => { const g = await api(`/api/engine/game?src=${encodeURIComponent(src)}&i=${i}`); if (g) loadGame(g, `${g.label} · ${g.result}`); };
   const fromText = async () => { const g = await api("/api/engine/parse", { text: paste }); if (g) { loadGame(g); setPaste(""); } };
   // per side: average loss, inaccuracies (>= 20) and blunders (>= 50)
@@ -466,6 +566,9 @@ function GamePanel({ info, line, loadGame, nets, task, setTask, setCur, cur }) {
         <div><Lbl>game file</Lbl><NativeSelect value={src} onChange={(e) => setSrc(e.target.value)} options={sources.map((s) => ({ value: s.path, label: `${s.name} (${s.dir})` }))} /></div>
         <div><Lbl>search</Lbl><Input value={q} placeholder="player, result, number" onChange={(e) => setQ(e.target.value)} /></div>
       </div>
+      {isGames && <div className="mb-3"><Lbl>SPRT games (engine 1 = the tested change)</Lbl>
+        <Choice size="sm" value={outcome} onChange={setOutcome} options={[{ value: "", label: "all" }, { value: "lost", label: "engine 1 lost" },
+          { value: "won", label: "engine 1 won" }, { value: "draw", label: "draws" }]} /></div>}
       <div className="mb-4 max-h-[220px] overflow-y-auto rounded-lg border">
         <table className="w-full border-separate border-spacing-0 text-[13px] tnum">
           <tbody>
@@ -558,6 +661,94 @@ function PlayPanel({ info, nets, setNets, g, setG, ana, fen, atEnd, newGame, tak
       <div className={cn("rounded-lg border px-4 py-3 text-sm", over ? "border-primary bg-primary/10 font-semibold" : "bg-muted")}>
         {status}{g.active && g.last && !over ? <span className="text-muted-foreground"> Last net move: <b className="font-mono text-foreground">{g.last}</b></span> : null}
       </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- test suites
+function SuitePanel({ fen, played, sel, setSel, load, build }) {
+  const { data: files } = useQuery({ queryKey: ["suites"], queryFn: () => fetch("/api/engine/suites").then((r) => r.json()), refetchInterval: 30000 });
+  const [file, setFile] = useState("");
+  useEffect(() => { if (!file && files?.length) setFile(files[files.length - 1].path); }, [files?.length]);
+  const { data: suite, refetch } = useQuery({ queryKey: ["suite", file], queryFn: () => fetch(`/api/engine/suite?file=${encodeURIComponent(file)}`).then((r) => r.json()), enabled: !!file });
+  const [note, setNote] = useState("");
+  const [task, setTask] = useState(null);
+  useTask(task, setTask, 1000);
+  useEffect(() => { if (task?.state === "done") refetch(); }, [task?.state]);
+  const add = () => start("/api/engine/suite_add", { fen, note, played: played || "", build, ms: 15000, threads: 8 }, setTask);
+  const P = suite?.positions || [], runs = suite?.runs || [];
+  const cur = sel && P.find((p) => p.fen === sel.fen && p.source === sel.source);
+  const progress = task?.state === "running" ? Math.min(100, (100 * (task.elapsed || 0)) / 16) : 0;
+  return (
+    <div>
+      <div className="mb-4 rounded-lg border bg-muted px-3.5 py-3">
+        <Lbl>add the position on the board</Lbl>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input className="h-8 w-64" placeholder="note (e.g. lost endgame vs Kingsrow)" value={note} onChange={(e) => setNote(e.target.value)} />
+          <Button size="sm" onClick={add} disabled={task?.state === "running"}><Play className="h-3.5 w-3.5" /> Add with a 15 s reference search</Button>
+          {task?.state === "running" && <Button size="sm" variant="outline" onClick={() => stopTask(task)}><Square className="h-3.5 w-3.5" /> Stop</Button>}
+        </div>
+        {task?.state === "running" && <Bar value={progress} className="mt-2" thin />}
+        {task?.state === "done" && task.result && <p className="mt-2 text-[13px] text-good">Added to {task.result.file}: best {task.result.best} ({fmtScore(task.result.score)}, depth {task.result.depth}).</p>}
+        {task?.error && <p className="mt-2 text-[13px] text-bad">{task.error}</p>}
+        <p className="mt-1.5 text-xs text-muted-foreground">All legal moves are searched (8 threads) and the position is appended to user.suite with the reference scores{played ? `; the move played next in this line (${played}) is stored as the game move` : ""}.</p>
+      </div>
+      <div className="mb-3 flex flex-wrap items-end gap-3">
+        <div className="min-w-[220px] flex-1"><Lbl>suite</Lbl><NativeSelect value={file} onChange={(e) => { setFile(e.target.value); setSel(null); }}
+          options={(files || []).map((f) => ({ value: f.path, label: `${f.name} (${f.positions} positions)` }))} /></div>
+      </div>
+      <div className="mb-4 max-h-[260px] overflow-y-auto rounded-lg border">
+        <table className="w-full border-separate border-spacing-0 text-[13px] tnum">
+          <thead><tr>{["#", "position", "game move", "best", "gap"].map((h, i) => <th key={h} className={`sticky top-0 border-b bg-muted px-2.5 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground ${i > 1 ? "text-right" : "text-left"}`}>{h}</th>)}</tr></thead>
+          <tbody>
+            {P.map((p) => (
+              <tr key={p.i} onClick={() => load(p)} className={cn("cursor-pointer hover:bg-primary/[.05]", cur?.i === p.i && "bg-primary/10")}>
+                <td className="border-b px-2.5 py-1.5 text-muted-foreground">{p.i + 1}</td>
+                <td className="border-b px-2.5 py-1.5">{p.source.replace(/\s*\[\w+\]\s*$/, "")}{p.category && <span className="ml-1.5 text-xs text-muted-foreground">{p.category}</span>}</td>
+                <td className="border-b px-2.5 py-1.5 text-right font-mono text-bad">{p.played}</td>
+                <td className="border-b px-2.5 py-1.5 text-right font-mono text-good">{p.best}</td>
+                <td className="border-b px-2.5 py-1.5 text-right text-muted-foreground">{p.gap ?? "–"}</td>
+              </tr>
+            ))}
+            {!P.length && <tr><td className="px-2.5 py-3 text-muted-foreground" colSpan={5}>no positions</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      {cur && (
+        <div className="grid gap-4 md:grid-cols-2">
+          <div>
+            <Lbl>reference (depth {cur.depth}, side to move's view)</Lbl>
+            <div className="space-y-0.5 text-[13px] tnum">
+              {cur.ref.map((r) => (
+                <div key={r.move} className="flex items-center justify-between gap-2 rounded px-2 py-0.5 hover:bg-muted">
+                  <span className="font-mono font-semibold">{r.move}
+                    {r.move === cur.best && <span className="ml-2 font-sans text-[11px] font-semibold text-good">best</span>}
+                    {r.move === cur.played && <span className="ml-2 font-sans text-[11px] font-semibold text-bad">played in the game</span>}</span>
+                  <span className={cn(r.score > 0 ? "text-good" : r.score < 0 ? "text-bad" : "")}>{fmtScore(r.score)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div>
+            <Lbl>past suite runs on this position</Lbl>
+            {!runs.length ? <p className="text-[13px] text-muted-foreground">no suite run on this file yet</p> : (
+              <table className="w-full text-[12.5px] tnum">
+                <tbody>
+                  {runs.map((r) => { const per = r.per[cur.source.replace(/\s*\[\w+\]\s*$/, "")] || r.per[cur.source] || [];
+                    return (
+                      <tr key={r.name + r.when} className="border-b">
+                        <td className="py-1 pr-2 font-semibold [overflow-wrap:anywhere]">{r.name}</td>
+                        {per.map((x) => <td key={x.budget} className="py-1 pr-2 text-right"><span className="text-muted-foreground">{x.budget}</span> <span className="font-mono">{x.move}</span> <span className={x.loss > 0 ? "text-bad" : "text-good"}>{x.loss > 0 ? `-${x.loss}` : "✓"}</span></td>)}
+                        {!per.length && <td className="py-1 text-muted-foreground">–</td>}
+                      </tr>
+                    ); })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+      <p className="mt-3 text-xs text-muted-foreground">Click a position to load it. On the board: green = reference best move, red dashed = the move played in the game. Mined suites (cb_tune / cb_holdout) appear here when the reference search has finished.</p>
     </div>
   );
 }
