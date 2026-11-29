@@ -229,8 +229,6 @@ inline std::array<float, 9> LMP_MASS = {
 
 // search switches under test (0 = old behaviour; SPRT procedure: H1 -> default)
 inline int PC_EXCL_FIX = 1;   // no ProbCut TT store inside singular searches (NR-SPRT H1 +2.5, 2026-11-28)
-inline int LMP1_COUNT = 0;    // > 0: depth-1 quiet nodes without the policy net,
-                              // at most this many moves (cheap ordering)
 inline int TT_CAPTURES = 0;   // TT moves for captures (stored as move-list index)
 // second round (2026-11-28)
 inline int RAZOR_BLEND_W = 0;    // razoring returns (W*eval + (1024-W)*alpha)/1024

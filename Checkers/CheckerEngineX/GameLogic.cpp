@@ -822,11 +822,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
   int32_t *out = td.policy_state.out_buffer;
   bool computed = false;
-  // LMP1_COUNT > 0: quiet non-PV nodes at depth 1 skip the policy net; moves are
-  // ordered by a cheap rule (promotions, then moves that do not hand the opponent a
-  // capture) and at most LMP1_COUNT moves are searched
-  const bool lmp1 = LMP1_COUNT > 0 && !in_pv && depth == 1 &&
-                    !liste[0].is_capture() && excluded.is_empty();
 
   if constexpr (is_root) {
     if (!td.root_prev_best.is_empty())
@@ -874,14 +869,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   float searched_mass = 0.0f;
 
   for (auto i = 0; i < liste.length(); ++i) {
-    if (i == start_index && lmp1) {
-      const Position &p = board.get_position();
-      liste.sort(p, depth, ply, tt_move, start_index, [&](Move m) {
-        const bool shot = p.color == BLACK ? p.creates_shot<BLACK>(m.from, m.to)
-                                           : p.creates_shot<WHITE>(m.from, m.to);
-        return 2 * (int)m.is_promotion(p.K) - (int)shot;
-      });
-    } else if (i == start_index) {
+    if (i == start_index) {
       liste.sort(board.get_position(), depth, ply, tt_move, start_index,
                  oracle);
 
@@ -912,14 +900,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       const Position &p = board.get_position();
       gives_capture = p.color == BLACK ? p.creates_shot<BLACK>(move.from, move.to)
                                        : p.creates_shot<WHITE>(move.from, move.to);
-    }
-    if (lmp1 && i >= LMP1_COUNT) {
-      if (FORCING_LMP && gives_capture)
-        ; // forcing moves are not pruned
-      else if (FORCING_LMP)
-        continue;
-      else
-        break; // depth-1 LMP by move count (no policy probabilities here)
     }
 
     const auto kings = board.get_position().K;
