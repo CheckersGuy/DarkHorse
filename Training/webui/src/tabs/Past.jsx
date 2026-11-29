@@ -1,0 +1,101 @@
+// past runs per job kind (SPRT / tuning / training): replaces the old History tab
+import { useMemo, useState } from "react";
+import { useCatalog } from "@/lib/api";
+import { n, shortDate, signed, boundsName } from "@/lib/format";
+import { Card, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Choice } from "@/components/ui/choice";
+import { Tip } from "@/components/ui/tooltip";
+import { DataTable } from "@/components/DataTable";
+import { Pill, Chips, resultTone } from "@/components/common";
+
+const RANK = { H1: 0, running: 1, stopped: 2, H0: 3 };
+const limitText = (x) => {
+  const nodes = (x.opts1 || []).concat(x.opts2 || []).map((o) => o.match(/^nodes=(\d+)$/)).find(Boolean);
+  if (nodes) return `${n(+nodes[1])} nodes`;
+  const t = (x.time || "").replace(" (fixed per move)", "").replace(/^(\d+) \1$/, "$1");
+  return /fixed/.test(x.time || "") ? `${t} ms` : t;
+};
+const muted = { className: "text-muted-foreground" };
+
+export function PastSprts() {
+  const { data } = useCatalog("history", 30000);
+  const [q, setQ] = useState(""), [res, setRes] = useState("");
+  const all = useMemo(() => (data?.sprt || []).map((x) => ({
+    name: x.name.replace(/_sprt(_[a-z0-9]+)?$/i, ""), result: x.result, ended: x.ended, elo: x.last.elo, err: x.last.err, llr: x.last.llr,
+    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log })), [data]);
+  const list = all.filter((r) => (!res || r.result === res) && (!q || `${r.name} ${r.opts1.join(" ")} ${r.opts2.join(" ")} ${r.book}`.toLowerCase().includes(q.toLowerCase())));
+  const cols = [
+    { accessorKey: "name", header: "test", cell: (c) => <b>{c.getValue()}</b>, meta: { wrap: true, className: "min-w-[90px] max-w-[180px] [overflow-wrap:anywhere]" } },
+    { id: "result", header: "result", accessorFn: (r) => RANK[r.result] ?? 9, cell: (c) => <Pill tone={resultTone({ result: c.row.original.result, kind: "sprt", state: "done", stopped: c.row.original.result === "stopped" })}>{c.row.original.result}</Pill> },
+    { id: "elo", header: "Elo / LLR", accessorFn: (r) => r.elo, cell: (c) => { const r = c.row.original; return <>{signed(r.elo)} <span className="text-muted-foreground">± {r.err.toFixed(1)}</span><div className="text-muted-foreground">LLR {r.llr.toFixed(2)}</div></>; } },
+    { accessorKey: "games", header: "games", cell: (c) => n(c.getValue()) },
+    { id: "bounds", header: "bounds", enableSorting: false, meta: { align: "left" }, cell: (c) => { const b = c.row.original.bounds; return <Tip content={`[${b[0]}, ${b[1]}] Elo`}><span className="cursor-help border-b border-dotted border-muted-foreground text-[13px]">{boundsName(b[0], b[1])}</span></Tip>; } },
+    { accessorKey: "limit", header: "limit", enableSorting: false, meta: { narrow: false, align: "left", wrap: true, className: "text-muted-foreground min-w-[64px]" } },
+    { accessorKey: "book", header: "book", enableSorting: false, meta: { narrow: false, align: "left", wrap: true, className: "text-muted-foreground [overflow-wrap:anywhere] min-w-[90px] max-w-[150px]" },
+      cell: (c) => (c.getValue() || "").replace(/_/g, "_\u200b") },
+    { id: "opts", header: "engine 1 options", enableSorting: false, meta: { align: "left", wrap: true, className: "min-w-[150px] max-w-[300px]" },
+      cell: (c) => { const r = c.row.original; return <><Chips items={r.opts1} max={4} />{r.opts2?.length ? <div className="mt-1 text-xs text-muted-foreground">engine 2: <Chips items={r.opts2} max={3} /></div> : null}</>; } },
+    { accessorKey: "ended", header: "ended", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
+  ];
+  const results = [...new Set(all.map((r) => r.result))];
+  return (
+    <Card>
+      <CardTitle right={<span className="flex flex-wrap gap-2">
+        <Input className="h-9 w-56" placeholder="search name, option, book" value={q} onChange={(e) => setQ(e.target.value)} />
+        <Choice size="sm" value={res} onChange={setRes} options={[{ value: "", label: `all (${all.length})` }, ...results.map((r) => ({ value: r, label: `${r} (${all.filter((x) => x.result === r).length})` }))]} />
+      </span>}>Past SPRTs <span className="font-normal text-muted-foreground">({list.length} of {all.length})</span></CardTitle>
+      {!data ? <div className="text-sm text-muted-foreground">loading…</div> : <DataTable data={list} columns={cols} initialSort={[{ id: "ended", desc: true }]} />}
+    </Card>
+  );
+}
+
+export function PastTunings() {
+  const { data } = useCatalog("history", 30000);
+  const rows = (data?.spsa || []).filter((x) => !x.running).map((x) => ({ ...x, done: x.k >= (x.iterations || 1) }));
+  const cols = [
+    { accessorKey: "name", header: "run", cell: (c) => <b>{c.getValue()}</b> },
+    { id: "state", header: "state", accessorFn: (r) => (r.done ? 0 : 1), cell: (c) => <Pill tone={c.row.original.done ? "none" : "warn"}>{c.row.original.done ? "finished" : "stopped"}</Pill> },
+    { id: "it", header: "iterations", accessorFn: (r) => r.k, cell: (c) => `${n(c.row.original.k)} / ${n(c.row.original.iterations)}` },
+    { accessorKey: "tuned", header: "parameters" },
+    { accessorKey: "time", header: "ms / move" },
+    { accessorKey: "book", header: "book", enableSorting: false, meta: { narrow: false, align: "left", ...muted }, cell: (c) => (c.getValue() || "").replace(".book", "") },
+    { accessorKey: "engine", header: "engine", enableSorting: false, meta: { narrow: false, align: "left", ...muted } },
+    { accessorKey: "ended", header: "last update", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
+  ];
+  return (
+    <Card>
+      <CardTitle>Past tuning runs <span className="font-normal text-muted-foreground">({rows.length})</span></CardTitle>
+      {!data ? <div className="text-sm text-muted-foreground">loading…</div> : <DataTable data={rows} columns={cols} initialSort={[{ id: "ended", desc: true }]} />}
+    </Card>
+  );
+}
+
+export function PastTrainings() {
+  const { data } = useCatalog("nets", 60000);
+  const [kind, setKind] = useState("");
+  const rows = (data?.nets || []).filter((r) => !r.embedded && (r.kind === "policy" || r.kind === "value") && (!kind || r.kind === kind)).map((r) => {
+    const ev = r.files.filter((f) => f.eval);
+    const best = r.kind === "policy" ? ev.sort((a, b) => a.eval.regret - b.eval.regret)[0] : ev.sort((a, b) => a.eval.loss - b.eval.loss)[0];
+    return { run: r.run, kind: r.kind, epochs: r.files.length, mtime: r.mtime, best,
+      key: best ? (r.kind === "policy" ? best.eval.regret : best.eval.loss) : null };
+  });
+  const cols = [
+    { accessorKey: "run", header: "run", cell: (c) => <b>{c.getValue()}</b>, meta: { wrap: true, className: "break-words" } },
+    { accessorKey: "kind", header: "net", meta: { align: "left" } },
+    { accessorKey: "epochs", header: "epochs" },
+    { id: "best", header: "best (common validation set)", accessorFn: (r) => r.key ?? 1e9, sortDescFirst: false,
+      cell: (c) => { const r = c.row.original; if (!r.best) return <span className="text-muted-foreground">waiting for evaluation</span>;
+        return r.kind === "policy" ? <>regret <b>{r.best.eval.regret.toFixed(2)}</b> <span className="text-muted-foreground">(epoch {r.best.epoch})</span></>
+          : <>loss <b>{r.best.eval.loss.toFixed(5)}</b> <span className="text-muted-foreground">(epoch {r.best.epoch})</span></>; } },
+    { accessorKey: "mtime", header: "last epoch", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
+  ];
+  return (
+    <Card>
+      <CardTitle right={<Choice size="sm" value={kind} onChange={setKind} options={[{ value: "", label: "all nets" }, { value: "policy", label: "policy" }, { value: "value", label: "value" }]} />}>
+        Past training runs <span className="font-normal text-muted-foreground">({rows.length}; details in the <a className="text-primary" href="#nets">Network</a> tab)</span>
+      </CardTitle>
+      {!data ? <div className="text-sm text-muted-foreground">loading…</div> : <DataTable data={rows} columns={cols} initialSort={[{ id: "mtime", desc: true }]} />}
+    </Card>
+  );
+}

@@ -5,6 +5,6 @@ name=$1; shift
 cd /home/leaguerobin/DarkHorse/cmake-build-debug || exit 1
 cp MainEngine ../Training/Engines/$name-dev
 setsid nohup ./Train --match --engines $name-dev $name-dev --time 20 20 --threads 14 \
-  --book ../Training/Positions/unbalanced_70_150.book --sprt 0 3 --opts1 "$@" \
+  --book ../Training/Positions/mixed_70_150.book --sprt 0 3 --opts1 "$@" \
   > ../Training/${name}_sprt_20ms.log 2>&1 < /dev/null &
 sleep 3; pgrep -x Train -a

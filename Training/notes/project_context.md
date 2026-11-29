@@ -23,14 +23,19 @@ training data and nets. Detailed history, SPRT results and all decisions:
   tensor, ~105 ms single-threaded decode for all three nets, 15.75 MB -> 9.50 MB).
 - Do not kill the owner's own processes. Use they/them for the owner.
 - New search features: behind a switch/parameter (default off, bench bit-exact), SPRT
-  20 ms `unbalanced_70_150.book` `--sprt 0 3`; H0 -> remove completely, H1 -> default.
+  20 ms `mixed_70_150.book` `--sprt 0 3`; H0 -> remove completely, H1 -> default.
+  Book (since 2026-11-28): `mixed_70_150.book` = all of `unbalanced_70_150.book` (normal
+  openings, |depth-12 score| 70-150) + 25 % 11-man ballot positions selected the same way
+  (`ballot_70_150.book`: 144 11-man starts + 2 plies (the ballots) + 4 plies, depth-1
+  |score| 30-300, then depth 12 |score| 70-150; built with `movegen bookargs`). The SPRT
+  book had no ballot structures, while CheckerBoard matches are played from 11-man ballots.
 
 ## Layout and builds
 
 - Engine: `Checkers/CheckerEngineX/` (main.cpp = CLI, `MainEngine --help` lists every
   option). CMake from the repo root: `cmake . && cmake --build . --target MainEngine
   MainEngine-vnni Train` -> binaries in `cmake-build-debug/`. Bench signature:
-  `MainEngine --bench` -> `bench nodes 1291231` (must stay identical for refactors).
+  `MainEngine --bench` -> `bench nodes 1267152` (must stay identical for refactors).
 - Windows/CheckerBoard: target `Dark` builds `DarkHorse-<ver>-avx2.dll` and
   `DarkHorse-<ver>-vnni.dll` (version in CMakeLists.txt, DARKHORSE_VERSION).
 - Match/SPRT tool: `cmake-build-debug/Train --match ...` (`Train --help`); engines are
@@ -151,6 +156,18 @@ resumes correctly, no duplicates, no train/val overlap, block is a subset of tra
   print their filter size at the start.
 
 ## Current state (2026-11-25)
+
+
+- **SPSA run 6 embedded (2026-11-29):** 3000 iterations on `mixed_70_150.book` (10 ms, 61 parameters incl. the
+  finer _X4/_X8/_FP versions), verification SPRT of the tuned values vs the old defaults **H1 +3.6 +- 2.8**
+  (7632 games, 20 ms, [0,3], mixed book). Direction: more cautious pruning (RFP_SLOPE 36->41, RFP_IMPROVING_X4
+  24->19, PROBCUT_IMP_RED_FP 1021->1126, RAZOR_QUAD_X4 44->39), stronger extensions (SE_EXT_FP 1268->1357),
+  MLH_BONUS 256->240. Bench signature now 1267152. MLH net permutation embedded (sharing_mlh_25.perm, bit-exact).
+- **Policy net 1B40 (2026-11-29):** 40 epochs on the 1B cloud data; epoch 39 beats the embedded 500M net on
+  every offline metric (new val: regret 22.07 vs 22.35, tie10 0.8795 vs 0.8789, CE 1.3727 vs 1.3788). One-parameter
+  scale tune (600 it, r_end 0.02, new defaults): POLICY_SCALE_X100 224 -> 248. SPRT vs embedded (20 ms, mixed book,
+  [0,3], scale 248): **H0 -9.2 +- 6.4** (1258 games). Same calibration as the embedded net at scale 2.24
+  (pmax 0.577 vs 0.580, entropy 1.051 vs 1.047). Not embedded.
 
 
 - **New embedded value net (2026-11-28):** `value2048_1B40` (40 epochs on the 1B cloud data,

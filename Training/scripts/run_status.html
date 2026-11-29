@@ -1,0 +1,1352 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DarkHorse Data Run</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<script>
+// colour theme before the first paint (auto = follow Windows)
+try { const t = localStorage.getItem("dh-theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+</script>
+<!-- Static page, installed by run_status.py into the run directory. The data comes from
+     status.js (rewritten once a minute); this page reloads it every 60 s. -->
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f3f4f7;
+  --bg-glow: radial-gradient(1200px 500px at 10% -10%, #e4e9ff 0%, transparent 60%), radial-gradient(900px 400px at 100% 0%, #f0e9ff 0%, transparent 55%);
+  --surface: #ffffff;
+  --surface-2: #f6f7fa;
+  --border: #e4e6ec;
+  --border-strong: #d3d7e0;
+  --text: #11131a;
+  --text-2: #5d6474;
+  --accent: #4359e8;
+  --accent-2: #7a5af5;
+  --accent-soft: #eef0ff;
+  --track: #eceef3;
+  --good: #12805c;
+  --warn: #b26b00;
+  --bad: #d23c3c;
+  --shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 6px 20px rgba(16, 24, 40, .05);
+  --shadow-lift: 0 2px 4px rgba(16, 24, 40, .06), 0 12px 32px rgba(16, 24, 40, .08);
+  --header: rgba(243, 244, 247, .78);
+  --mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", "Consolas", "SF Mono", monospace;
+  --radius: 14px;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0b0d12;
+    --bg-glow: radial-gradient(1200px 500px at 10% -10%, rgba(67, 89, 232, .16) 0%, transparent 60%), radial-gradient(900px 400px at 100% 0%, rgba(122, 90, 245, .12) 0%, transparent 55%);
+    --surface: #141821;
+    --surface-2: #1a1f2a;
+    --border: #252b38;
+    --border-strong: #323a4a;
+    --text: #e9ebf1;
+    --text-2: #8c94a7;
+    --accent: #7b8cff;
+    --accent-2: #a78bfa;
+    --accent-soft: rgba(123, 140, 255, .14);
+    --track: #232937;
+    --good: #3ccf91;
+    --warn: #f5b84a;
+    --bad: #f47272;
+    --shadow: 0 1px 2px rgba(0, 0, 0, .3);
+    --shadow-lift: 0 8px 28px rgba(0, 0, 0, .45);
+    --header: rgba(11, 13, 18, .72);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0d12;
+  --bg-glow: radial-gradient(1200px 500px at 10% -10%, rgba(67, 89, 232, .16) 0%, transparent 60%), radial-gradient(900px 400px at 100% 0%, rgba(122, 90, 245, .12) 0%, transparent 55%);
+  --surface: #141821; --surface-2: #1a1f2a; --border: #252b38; --border-strong: #323a4a;
+  --text: #e9ebf1; --text-2: #8c94a7; --accent: #7b8cff; --accent-2: #a78bfa; --accent-soft: rgba(123, 140, 255, .14);
+  --track: #232937; --good: #3ccf91; --warn: #f5b84a; --bad: #f47272;
+  --shadow: 0 1px 2px rgba(0, 0, 0, .3); --shadow-lift: 0 8px 28px rgba(0, 0, 0, .45); --header: rgba(11, 13, 18, .72);
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0; background: var(--bg-glow), var(--bg); background-attachment: fixed; color: var(--text); min-height: 100vh;
+  font: 14.5px/1.55 "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-feature-settings: "cv11", "ss01"; -webkit-font-smoothing: antialiased;
+}
+::selection { background: var(--accent-soft); }
+
+/* ---------- top bar ---------- */
+.topbar { position: sticky; top: 0; z-index: 30; background: var(--header); backdrop-filter: saturate(160%) blur(14px);
+          -webkit-backdrop-filter: saturate(160%) blur(14px); border-bottom: 1px solid var(--border); }
+.topbar-in { max-width: 1360px; margin: 0 auto; padding: 12px 20px 0; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.logo { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; flex: none;
+        background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: #fff; font-weight: 800; font-size: 13px;
+        letter-spacing: .02em; box-shadow: 0 4px 14px rgba(67, 89, 232, .35); }
+h1 { font-size: 19px; font-weight: 750; margin: 0; letter-spacing: -0.02em; }
+.spacer { flex: 1; }
+.theme { display: inline-flex; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 3px; gap: 2px; }
+.theme button { background: transparent; border: 0; color: var(--text-2); padding: 4px 10px; font-size: 12.5px; font-weight: 600;
+                border-radius: 7px; box-shadow: none; }
+.theme button:hover { color: var(--text); filter: none; transform: none; box-shadow: none; }
+.theme button.on { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+nav.tabs { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; margin-top: 12px; }
+nav.tabs::-webkit-scrollbar { display: none; }
+nav.tabs a { padding: 9px 14px 11px; color: var(--text-2); text-decoration: none; font-size: 14px; font-weight: 600;
+             display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; position: relative;
+             border-radius: 9px 9px 0 0; transition: color .15s, background .15s; }
+nav.tabs a:hover { color: var(--text); background: var(--surface-2); }
+nav.tabs a.on { color: var(--text); }
+nav.tabs a.on::after { content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px; height: 2.5px; border-radius: 3px;
+                       background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--border-strong); display: inline-block; }
+.dot.live { background: var(--good); box-shadow: 0 0 0 0 var(--good); animation: pulse 2s infinite; }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--good) 55%, transparent); }
+                   70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@media (prefers-reduced-motion: reduce) { .dot.live { animation: none; } }
+
+main { max-width: 1360px; margin: 0 auto; padding: 22px 20px 48px; }
+.layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 18px; align-items: start; }
+.side { position: sticky; top: 118px; }
+.side .card { padding: 16px; }
+.vactions { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.vactions button { width: 100%; }
+.kv.small { font-size: 13px; }
+a.btnlink { display: block; text-align: center; border: 1px solid var(--border); background: var(--surface-2); border-radius: 9px;
+            padding: 8px 10px; font-size: 13.5px; font-weight: 600; text-decoration: none; color: var(--text); transition: border-color .15s, background .15s; }
+a.btnlink:hover { border-color: var(--accent); background: var(--accent-soft); }
+@media (max-width: 860px) { .layout { grid-template-columns: 1fr; } .side { position: static; } }
+
+/* ---------- type ---------- */
+h2 { font-size: 16px; font-weight: 700; letter-spacing: -0.01em; color: var(--text); margin: 0 0 14px; }
+.side h2 { font-size: 14.5px; }
+.sub { color: var(--text-2); font-size: 13px; }
+.label { color: var(--text-2); font-size: 13px; }
+.big { font-size: 30px; font-weight: 750; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; line-height: 1.2; margin-top: 2px; }
+.num { font-variant-numeric: tabular-nums; }
+a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+
+/* ---------- badges ---------- */
+.badge { display: inline-flex; align-items: center; gap: 7px; padding: 3px 11px; border-radius: 999px;
+         font-size: 12.5px; font-weight: 650; background: color-mix(in srgb, currentColor 12%, transparent);
+         border: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+.badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.s-running { color: var(--good); } .s-paused { color: var(--warn); }
+.s-stopped { color: var(--bad); } .s-finished { color: var(--accent); }
+.stale { color: var(--warn); font-weight: 600; }
+
+/* ---------- cards ---------- */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+        padding: 20px 22px; margin-bottom: 18px; box-shadow: var(--shadow); }
+.grid { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); margin-bottom: 18px; }
+.grid .card { margin: 0; transition: box-shadow .2s, transform .2s; }
+.grid .card:hover { box-shadow: var(--shadow-lift); }
+.grid2 { display: grid; gap: 18px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); margin-bottom: 8px; }
+.grid2 .card { margin: 0; }
+@media (max-width: 520px) { .grid2 { grid-template-columns: 1fr; } .card { padding: 16px; } }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+/* ---------- bars / meters ---------- */
+.bar { height: 8px; background: var(--track); border-radius: 99px; overflow: hidden; margin: 10px 0 6px; }
+.bar > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 99px; transition: width .4s; }
+.mini { height: 6px; background: var(--track); border-radius: 99px; overflow: hidden; }
+.mini > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 99px; }
+.llrbar { position: relative; height: 10px; background: linear-gradient(90deg, color-mix(in srgb, var(--bad) 22%, var(--track)), var(--track) 50%, color-mix(in srgb, var(--good) 22%, var(--track))); border-radius: 99px; margin: 14px 0 6px; }
+.llrbar .mid { position: absolute; top: -3px; bottom: -3px; width: 1px; background: var(--border-strong); left: 50%; }
+.llrbar .pos { position: absolute; top: -5px; width: 6px; height: 20px; border-radius: 3px; background: var(--accent); transform: translateX(-3px); box-shadow: 0 0 0 3px var(--surface); }
+.dev { position: relative; height: 6px; width: 110px; background: var(--track); border-radius: 99px; display: inline-block; vertical-align: middle; }
+.dev > div { position: absolute; top: 0; bottom: 0; background: var(--accent); border-radius: 99px; }
+.dev::after { content: ""; position: absolute; left: 50%; top: -3px; bottom: -3px; width: 1.5px; background: var(--text-2); border-radius: 1px; }
+
+/* ---------- tables ---------- */
+table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 9px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+th { color: var(--text-2); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em;
+     background: var(--surface-2); border-bottom: 1px solid var(--border); }
+th:first-child { border-top-left-radius: 9px; } th:last-child { border-top-right-radius: 9px; }
+th:first-child, td:first-child { text-align: left; }
+tbody tr:hover td, table tr:hover td { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+tr:last-child td { border-bottom: 0; }
+td.barcell { width: 32%; }
+tr.emb td { background: var(--accent-soft) !important; }
+tr.sub td { font-size: 12.5px; padding-top: 5px; padding-bottom: 5px; }
+td button.small { margin-left: 4px; }
+td.acts { text-align: right; }
+table.nets td.runcell { white-space: normal; text-align: left; min-width: 260px; }
+table.nets .sub2 { font-size: 12px; margin: 1px 0 0 18px; }
+table.nets .racts { margin: 7px 0 2px 18px; display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+table.nets .racts.inline { display: inline-flex; margin: 0 0 0 10px; }
+table.nets .racts button.small { margin: 0; }
+table.nets td { vertical-align: top; }
+table.nets .dlt { font-size: 11.5px; margin-top: 1px; }
+label.preset { flex-direction: row !important; align-items: center; gap: 8px !important; }
+label.preset select { font-size: 13px; padding: 5px 8px; }
+form .row > button[type=submit] { margin-left: auto; }
+.ptable-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin: 18px 0 8px; }
+.ptable-head .lt { font-size: 13px; font-weight: 600; color: var(--text-2); }
+.pbtns { display: flex; gap: 6px; align-items: center; } .pbtns input { width: 170px; padding: 5px 9px; font-size: 13px; }
+.ptable { max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 10px; }
+.ptable table th { position: sticky; top: 0; z-index: 1; border-radius: 0; }
+.ptable td, .ptable th { padding: 6px 10px; } .ptable td:first-child, .ptable th:first-child { width: 34px; }
+.ptable td:nth-child(2), .ptable th:nth-child(2) { text-align: left; }
+.card.create { padding: 12px; } .card.create button { width: 100%; padding: 11px 16px; font-size: 14.5px; }
+[hidden] { display: none !important; }
+.pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+.pills a { display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px; border-radius: 99px; border: 1px solid var(--border);
+           background: var(--surface); color: var(--text-2); text-decoration: none; font-size: 13px; font-weight: 600; }
+.pills a.on { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+table.hist { table-layout: auto; }
+table.hist td.wrap { white-space: normal; text-align: left; }
+table.hist td.opts { min-width: 220px; }
+table.hist td:first-child { min-width: 110px; max-width: 220px; overflow-wrap: anywhere; }
+table.hist th.l, table.hist td.l { text-align: left; }
+.bnd { border-bottom: 1px dotted var(--text-2); cursor: help; font-size: 13px; position: relative; }
+/* instant tooltip (the browser's own title tooltip is slow and vanishes when the page refreshes) */
+[data-tip]:hover::after { content: attr(data-tip); position: absolute; left: 50%; bottom: calc(100% + 8px); transform: translateX(-50%);
+  background: var(--text); color: var(--bg); font-size: 12px; font-weight: 600; white-space: nowrap; padding: 4px 9px;
+  border-radius: 7px; box-shadow: var(--shadow-lift); z-index: 20; pointer-events: none; }
+[data-tip]:hover::before { content: ""; position: absolute; left: 50%; bottom: calc(100% + 3px); transform: translateX(-50%);
+  border: 5px solid transparent; border-top-color: var(--text); z-index: 20; pointer-events: none; }
+th.sortable { cursor: pointer; user-select: none; transition: color .15s; }
+th.sortable:hover, th.sortable.on { color: var(--text); }
+th.sortable .arrow { margin-left: 5px; font-size: 10px; opacity: .45; }
+th.sortable.on .arrow { opacity: 1; color: var(--accent); }
+table.hist .chips span { overflow-wrap: anywhere; white-space: normal; }
+table.hist td.when { white-space: nowrap; }
+table.hist th, table.hist td { padding-left: 8px; padding-right: 8px; }
+a.tog { text-decoration: none; color: var(--text-2); display: inline-block; width: 14px; }
+a.tog:hover { color: var(--accent); }
+th.sort { cursor: pointer; }
+.scroll { overflow-x: auto; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; font-size: 14px; margin: 0; }
+.kv dt { color: var(--text-2); } .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+details summary { cursor: pointer; color: var(--text-2); font-size: 13px; margin-top: 10px; }
+
+/* ---------- code / logs / chips ---------- */
+pre { font: 12.5px/1.6 var(--mono); margin: 0; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+pre.log { max-height: 360px; overflow: auto; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; white-space: pre; }
+.chips span { display: inline-block; font: 11.5px/1.7 var(--mono); background: var(--surface-2); border: 1px solid var(--border);
+              border-radius: 6px; padding: 0 7px; margin: 2px 4px 2px 0; color: var(--text); }
+
+/* ---------- charts ---------- */
+svg.chart { width: 100%; height: auto; display: block; overflow: visible; }
+svg.chart text { fill: var(--text-2); font-size: 11px; font-family: inherit; }
+svg.chart .grid { stroke: var(--border); stroke-width: 1; }
+svg.chart .line { fill: none; stroke: var(--accent); stroke-width: 2.25; stroke-linejoin: round; stroke-linecap: round; }
+svg.chart .area { fill: var(--accent); opacity: .09; }
+svg.chart .band { fill: var(--accent); opacity: .15; }
+svg.chart .ref { stroke: var(--text-2); stroke-width: 1; stroke-dasharray: 4 4; opacity: .7; }
+svg.chart .zero { stroke: var(--border-strong); stroke-width: 1; }
+svg.chart .cross { stroke: var(--text-2); stroke-width: 1; stroke-dasharray: 3 3; }
+svg.chart .mark { fill: var(--accent); stroke: var(--surface); stroke-width: 2.5; }
+.tip { position: fixed; pointer-events: none; background: var(--surface); border: 1px solid var(--border);
+       border-radius: 10px; padding: 7px 11px; font-size: 12.5px; box-shadow: var(--shadow-lift); display: none;
+       font-variant-numeric: tabular-nums; z-index: 40; }
+.spark { width: 120px; height: 26px; display: block; }
+.spark .line { fill: none; stroke: var(--accent); stroke-width: 1.6; stroke-linecap: round; }
+.spark .ref { stroke: var(--text-2); stroke-width: 1; stroke-dasharray: 2 3; opacity: .7; }
+
+/* ---------- forms / buttons ---------- */
+.fg { display: grid; gap: 12px 16px; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+/* form layout: label | field | label | field (two pairs per row), long fields across the row */
+.fg.lf { grid-template-columns: minmax(120px, max-content) minmax(0, 1fr) minmax(120px, max-content) minmax(0, 1fr);
+         gap: 12px 18px; align-items: center; }
+.fg.lf > label { display: contents; }
+.fg.lf > label > .lt { font-size: 13px; font-weight: 550; color: var(--text-2); }
+.fg.lf > label.wide > .lt { grid-column: 1; }
+.fg.lf > label.wide > input, .fg.lf > label.wide > select { grid-column: 2 / -1; }
+.fg.lf > label[hidden], .fg.lf > label.m-hide { display: none; }
+@media (max-width: 900px) {
+  .fg.lf { grid-template-columns: minmax(110px, max-content) minmax(0, 1fr); }
+  .fg.lf > label.wide > input, .fg.lf > label.wide > select { grid-column: 2; }
+}
+form label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; font-weight: 550; color: var(--text-2); }
+form label.wide { margin-top: 12px; }
+input, select { font: inherit; font-size: 14px; color: var(--text); background: var(--surface-2); border: 1px solid var(--border);
+                border-radius: 9px; padding: 8px 10px; min-width: 0; transition: border-color .15s, box-shadow .15s, background .15s; }
+input:hover, select:hover { border-color: var(--border-strong); }
+input:focus, select:focus { outline: none; border-color: var(--accent); background: var(--surface);
+                            box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent) 22%, transparent); }
+input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); padding: 0; }
+form[data-mode="time"] .m-nodes, form[data-mode="nodes"] .m-time, form[data-net="value"] .p-only { display: none !important; }
+form[data-linked="1"] label.b-build { display: none !important; }
+.linknote { background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent); border-radius: 10px;
+            padding: 10px 13px; font-size: 13px; margin: 0 0 14px; line-height: 1.5; }
+button { font: inherit; font-size: 14px; font-weight: 650; border: 1px solid transparent; color: #fff; cursor: pointer;
+         background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 70%, var(--accent-2)));
+         border-radius: 9px; padding: 8px 16px; box-shadow: 0 1px 2px rgba(0,0,0,.1), 0 4px 12px color-mix(in srgb, var(--accent) 28%, transparent);
+         transition: transform .12s, box-shadow .15s, filter .15s, background .15s; }
+button:hover { filter: brightness(1.07); transform: translateY(-1px); }
+button:active { transform: translateY(0); }
+button:focus-visible { outline: none; box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent) 30%, transparent); }
+button.small { font-size: 12px; padding: 4px 10px; border-radius: 7px; box-shadow: none; }
+button.ghost { background: var(--surface-2); color: var(--text); border-color: var(--border); box-shadow: none; }
+button.ghost:hover { border-color: var(--accent); background: var(--accent-soft); filter: none; }
+button.danger { background: color-mix(in srgb, var(--bad) 8%, transparent); color: var(--bad);
+                border-color: color-mix(in srgb, var(--bad) 40%, transparent); box-shadow: none; }
+button.danger:hover { background: color-mix(in srgb, var(--bad) 15%, transparent); filter: none; }
+.actions { display: flex; gap: 8px; margin-top: 12px; }
+.editnote { background: var(--accent-soft); border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent); border-radius: 10px;
+            padding: 9px 12px; font-size: 13px; margin: 0 0 14px; }
+
+/* ---------- states ---------- */
+.st { font-size: 11.5px; font-weight: 650; padding: 2px 8px; border-radius: 99px; background: color-mix(in srgb, currentColor 12%, transparent); }
+.st-running { color: var(--good); } .st-queued { color: var(--accent); } .st-done { color: var(--text-2); }
+.st-cancelled { color: var(--text-2); text-decoration: line-through; }
+.res { font-weight: 650; font-size: 12px; padding: 2px 8px; border-radius: 99px; background: color-mix(in srgb, currentColor 12%, transparent); }
+.res-H1 { color: var(--good); } .res-H0 { color: var(--bad); } .res-running { color: var(--accent); } .res-stopped { color: var(--text-2); }
+.better { color: var(--good); } .worse { color: var(--bad); }
+.rp { display: inline-block; font-size: 12px; font-weight: 650; padding: 2px 9px; border-radius: 99px; white-space: nowrap;
+      background: color-mix(in srgb, currentColor 13%, transparent); border: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
+.rp-good { color: var(--good); } .rp-bad { color: var(--bad); } .rp-warn { color: var(--warn); }
+.rp-info { color: var(--accent); } .rp-none { color: var(--text-2); }
+.err { color: var(--bad); }
+.toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); background: var(--text); color: var(--bg);
+         padding: 10px 18px; border-radius: 12px; font-size: 14px; font-weight: 550; display: none; z-index: 50; max-width: 90vw;
+         box-shadow: var(--shadow-lift); }
+.toast.bad { background: var(--bad); color: #fff; }
+footer { color: var(--text-2); font-size: 12px; margin-top: 28px; padding-top: 16px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<div class="topbar"><div class="topbar-in">
+  <header>
+    <div class="logo">DH</div>
+    <h1>DarkHorse</h1>
+    <span id="badge" class="badge">loading</span>
+    <span id="updated" class="sub"></span>
+    <span class="spacer"></span>
+    <div class="theme" id="theme" role="group" aria-label="colour theme">
+      <button data-theme-set="auto">Auto</button><button data-theme-set="light">Light</button><button data-theme-set="dark">Dark</button>
+    </div>
+  </header>
+  <nav id="tabs" class="tabs"></nav>
+</div></div>
+<main>
+  <div id="hint" class="label" style="margin:0 0 14px"></div>
+  <div id="app"><div class="card">Loading status.js ...</div></div>
+  <div id="tip" class="tip"></div>
+  <footer>Data: status.js, written once a minute by run_status.py (the same data as STATUS.txt). Running SPRTs, tuning
+    runs and trainings are found from their processes (ended ones stay listed for 12 h). Opened through control_server.py
+    (http://localhost:8765) the page refreshes every 15 s and can start jobs; opened as a file it is read-only and refreshes every 60 s.</footer>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const n = (x) => Math.round(x || 0).toLocaleString("en-US");
+const big = (x) => x >= 1e9 ? (x / 1e9).toFixed(2) + "B" : x >= 1e6 ? (x / 1e6).toFixed(1) + "M" : n(x);
+const pct = (a, b) => b ? Math.min(100, 100 * a / b) : 0;
+const date = (t) => t ? new Date(t * 1000).toLocaleString("en-GB", {weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"}) : "–";
+const hours = (h) => h == null ? "–" : h < 1 ? Math.round(h * 60) + " min" : h < 48 ? h.toFixed(1) + " h" : (h / 24).toFixed(1) + " days";
+const dur = (m) => m == null ? "–" : m < 60 ? Math.round(m) + " min" : Math.floor(m / 60) + " h " + String(Math.round(m % 60)).padStart(2, "0") + " min";
+
+function renderRun(st) {
+  const thr = st.throttle || {};
+  const total = st.total || 1;
+  const genTarget = (st.pieces_target * st.piece_size) || total;
+  const phaseText = st.phase === "generation"
+    ? `1/2 generation, piece ${Math.min(st.pieces_done + 1, Math.max(1, st.pieces_target))} of ${st.pieces_target}`
+    : st.phase === "rescoring" ? `2/2 rescoring, chunk ${st.chunks_done + 1} of ${st.chunks}` : "finished";
+  let h = "";
+
+  // progress
+  h += `<div class="card"><h2>Progress</h2>
+    <div class="row"><div><div class="label">generated (phase 1 of 2)</div>
+      <div class="big">${n(st.generated)}</div></div>
+      <div style="text-align:right"><div class="label">target</div><div class="big">${n(st.total)}</div></div></div>
+    <div class="bar" title="${pct(st.generated, genTarget).toFixed(2)} %"><div style="width:${pct(st.generated, genTarget)}%"></div></div>
+    <div class="row label"><span>${pct(st.generated, genTarget).toFixed(1)} % · ${esc(phaseText)}</span>
+      <span>${st.unique ? n(st.unique) + " unique after the last dedup" : "value-only, " + st.workers + " workers"}</span></div>
+    <div class="row" style="margin-top:16px"><div><div class="label">rescored (phase 2 of 2)</div>
+      <div class="big" style="font-size:22px">${n(st.rescored)}</div></div></div>
+    <div class="bar"><div style="width:${pct(st.rescored, total)}%"></div></div>
+    <div class="label">${st.phase === "generation" ? "starts after the generation" : pct(st.rescored, total).toFixed(1) + " %"}</div>
+  </div>`;
+
+  // tiles
+  const speed = st.phase === "rescoring" ? st.rate_rescore : st.rate_gen;
+  const last3 = (st.pieces || []).slice(-3).filter((p) => p.minutes);
+  const pieceRate = last3.length ? last3.length * st.piece_size / last3.reduce((a, p) => a + p.minutes, 0) : 0;
+  h += `<div class="grid">
+    <div class="card"><div class="label">speed (last ${Math.max(1, Math.round(st.hist_minutes))} min)</div>
+      <div class="big">${speed > 0 ? (speed >= 1e6 ? (speed / 1e6).toFixed(2) + "M" : Math.round(speed / 1e3) + "k") : "–"}</div>
+      <div class="label">positions per minute${pieceRate ? " · last 3 pieces: " + (pieceRate / 1e6).toFixed(2) + "M/min (wall time)" : ""}</div></div>
+    <div class="card"><div class="label">generation done</div><div class="big" style="font-size:22px">${date(st.gen_done_at)}</div>
+      <div class="label">${st.eta_gen_h != null ? "in ~" + hours(st.eta_gen_h) + " of running time" : "no estimate (no progress in the last hour)"}</div></div>
+    <div class="card"><div class="label">run finished</div><div class="big" style="font-size:22px">${date(st.finish_at)}</div>
+      <div class="label">${st.eta_rescore_h != null ? "incl. dedup + rescoring ~" + hours(st.eta_rescore_h) : "no estimate (no progress in the last hour)"}</div></div>
+    <div class="card"><div class="label">engines active</div>
+      <div class="big">${thr.active ?? "–"}<span class="label" style="font-size:16px"> / ${thr.max ?? st.workers}</span></div>
+      <div class="bar"><div style="width:${pct(thr.active || 0, thr.max || st.workers)}%"></div></div>
+      <div class="label">${esc(thr.reason || "")}</div></div>
+  </div>`;
+  if (st.finish_at) h += `<p class="label" style="margin:-6px 0 16px">Estimates assume the run keeps the speed of the last hour; pauses (SPRT/SPSA, games) push them back.</p>`;
+
+  // segments
+  if (st.segments && st.segments.length) {
+    h += `<div class="card"><h2>Extensions</h2><table><tr><th>segment</th><th>positions</th><th>state</th></tr>` +
+      st.segments.map((g) => `<tr><td>${esc(g.name)}</td><td>+${n(g.add)}</td><td>${esc(g.state)}</td></tr>`).join("") + `</table></div>`;
+  }
+
+  // machine
+  h += `<div class="card"><h2>Machine &amp; throttle</h2><dl class="kv">
+    <dt>Windows CPU</dt><dd>${thr.windows ?? "–"} %</dd>
+    <dt>WSL CPU</dt><dd>${thr.wsl ?? "–"} %</dd>
+    <dt>other programs</dt><dd>${thr.other ?? "–"} %</dd>
+    <dt>GPU 3D (games)</dt><dd>${thr.gpu3d ?? "–"} %</dd>
+    <dt>engines</dt><dd>${thr.active ?? "–"} of ${thr.max ?? "–"} running${thr.reason ? " (" + esc(thr.reason) + ")" : ""}</dd></dl>
+    ${thr.events && thr.events.length ? `<details><summary>recent throttle changes</summary><pre>${thr.events.map(esc).join("\n")}</pre></details>` : ""}
+  </div>`;
+
+  // pieces
+  const P = st.pieces || [];
+  if (P.length) {
+    const maxM = Math.max(...P.map((p) => p.minutes || 0), 1);
+    const sumT = P.reduce((a, p) => a + p.total, 0), sumS = P.reduce((a, p) => a + p.skipped, 0);
+    h += `<div class="card"><h2>Finished pieces (${P.length} of ${st.pieces_target}, ${n(st.piece_size)} positions each)</h2>
+      <p class="label" style="margin:-6px 0 10px">Wall time includes pauses. Duplicates = positions dropped by the dedup filter during generation
+      (overall ${pct(sumS, sumT).toFixed(1)} %).</p><div class="scroll"><table>
+      <tr><th>piece</th><th>finished</th><th>wall time</th><th></th><th>sampled</th><th>duplicates</th></tr>` +
+      P.slice().reverse().map((p) => `<tr title="started ${esc(date(p.start))}"><td>${p.piece}</td><td>${esc(date(p.end))}</td>
+        <td>${dur(p.minutes)}</td><td class="barcell"><div class="mini"><div style="width:${pct(p.minutes || 0, maxM)}%"></div></div></td>
+        <td>${n(p.total)}</td><td>${p.dup_pct.toFixed(1)} %</td></tr>`).join("") + `</table></div></div>`;
+  }
+
+  // raw status + log
+  h += `<div class="card"><h2>STATUS.txt</h2><pre>${esc(st.text)}</pre></div>`;
+  h += `<div class="card"><h2>Pipeline log (last lines)</h2><pre>${(st.log_tail || []).map(esc).join("\n")}</pre>
+    <div class="label" style="margin-top:8px">${esc(st.log)}</div></div>`;
+  return h;
+}
+
+// ---------- charts ----------
+const charts = {};  // id -> {pts, xs, ys, fmt, x0, x1, ...} for the hover layer
+let chartSeq = 0;
+function niceTicks(lo, hi, n = 5) {
+  const span = hi - lo || 1, raw = span / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => span / s <= n) || 10 * mag;
+  const t = [];
+  for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) t.push(+v.toFixed(10));
+  return t;
+}
+// pts: [[x, y, lo?, hi?]], opts: {refs: [[y, label]], xlabel, fmt(y, p) -> tooltip html, h}
+function lineChart(pts, opts = {}) {
+  if (!pts.length) return `<div class="label">no data yet</div>`;
+  const id = "c" + (++chartSeq), W = 900, H = opts.h || 240, L = 46, R = 12, T = 10, B = 28;
+  let ylo = Math.min(...pts.map((p) => p[2] ?? p[1])), yhi = Math.max(...pts.map((p) => p[3] ?? p[1]));
+  for (const [y] of opts.refs || []) { ylo = Math.min(ylo, y); yhi = Math.max(yhi, y); }
+  const pad = (yhi - ylo) * 0.06 || 1; ylo -= pad; yhi += pad;
+  const x0 = Math.min(...pts.map((p) => p[0])), x1 = Math.max(...pts.map((p) => p[0])) || 1;
+  const X = (x) => L + (W - L - R) * (x - x0) / ((x1 - x0) || 1), Y = (y) => T + (H - T - B) * (1 - (y - ylo) / (yhi - ylo));
+  let g = "";
+  for (const t of niceTicks(ylo, yhi)) g += `<line class="grid" x1="${L}" x2="${W - R}" y1="${Y(t)}" y2="${Y(t)}"/><text x="${L - 6}" y="${Y(t) + 4}" text-anchor="end">${t}</text>`;
+  for (const t of niceTicks(x0, x1, 6)) g += `<text x="${X(t)}" y="${H - 8}" text-anchor="middle">${t.toLocaleString("en-US")}</text>`;
+  if (ylo < 0 && yhi > 0) g += `<line class="zero" x1="${L}" x2="${W - R}" y1="${Y(0)}" y2="${Y(0)}"/>`;
+  for (const [y, lab] of opts.refs || []) g += `<line class="ref" x1="${L}" x2="${W - R}" y1="${Y(y)}" y2="${Y(y)}"/><text x="${W - R}" y="${Y(y) - 4}" text-anchor="end">${esc(lab)}</text>`;
+  if (pts[0].length > 2) g += `<path class="band" d="M${pts.map((p) => X(p[0]) + "," + Y(p[3])).join("L")}L${pts.slice().reverse().map((p) => X(p[0]) + "," + Y(p[2])).join("L")}Z"/>`;
+  if (pts[0].length <= 2) g += `<path class="area" d="M${X(pts[0][0])},${H - B}L${pts.map((p) => X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("L")}L${X(pts[pts.length - 1][0])},${H - B}Z"/>`;
+  g += `<path class="line" d="M${pts.map((p) => X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("L")}"/>`;
+  const last = pts[pts.length - 1];
+  g += `<circle class="mark" r="4" cx="${X(last[0])}" cy="${Y(last[1])}"/>`;
+  g += `<line class="cross" id="${id}x" y1="${T}" y2="${H - B}" style="display:none"/><circle class="mark" id="${id}m" r="4" style="display:none"/>`;
+  if (opts.xlabel) g += `<text x="${L}" y="${H - 8}" text-anchor="start" dx="-40">${esc(opts.xlabel)}</text>`;
+  charts[id] = {pts, X, Y, W, L, R, fmt: opts.fmt || ((p) => p[1])};
+  return `<svg class="chart" id="${id}" viewBox="0 0 ${W} ${H}" data-chart="${id}">${g}<rect x="${L}" y="${T}" width="${W - L - R}" height="${H - T - B}" fill="transparent"/></svg>`;
+}
+function spark(hist, ref) {
+  if (!hist || hist.length < 2) return "";
+  const W = 120, H = 26, ys = hist.map((p) => p[1]).concat([ref]);
+  const lo = Math.min(...ys), hi = Math.max(...ys), x0 = hist[0][0], x1 = hist[hist.length - 1][0] || 1;
+  const X = (x) => 1 + (W - 2) * (x - x0) / ((x1 - x0) || 1), Y = (y) => 2 + (H - 4) * (1 - (y - lo) / ((hi - lo) || 1));
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}"><line class="ref" x1="0" x2="${W}" y1="${Y(ref)}" y2="${Y(ref)}"/>` +
+    `<path class="line" d="M${hist.map((p) => X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join("L")}"/></svg>`;
+}
+document.addEventListener("mousemove", (e) => {
+  const svg = e.target.closest && e.target.closest("svg.chart"), tip = $("tip");
+  document.querySelectorAll("svg.chart [id$=x], svg.chart [id$=m]").forEach((el) => { if (!svg || !el.id.startsWith(svg.id)) el.style.display = "none"; });
+  if (!svg || !charts[svg.id]) { tip.style.display = "none"; return; }
+  const c = charts[svg.id], r = svg.getBoundingClientRect(), vx = (e.clientX - r.left) * c.W / r.width;
+  let best = c.pts[0];
+  for (const p of c.pts) if (Math.abs(c.X(p[0]) - vx) < Math.abs(c.X(best[0]) - vx)) best = p;
+  const cx = c.X(best[0]), cy = c.Y(best[1]), xl = $(svg.id + "x"), mk = $(svg.id + "m");
+  xl.setAttribute("x1", cx); xl.setAttribute("x2", cx); xl.style.display = "";
+  mk.setAttribute("cx", cx); mk.setAttribute("cy", cy); mk.style.display = "";
+  tip.innerHTML = c.fmt(best); tip.style.display = "block";
+  tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + "px"; tip.style.top = (e.clientY + 14) + "px";
+});
+
+// ---------- SPRT tab ----------
+function renderSprt(j) {
+  const s = j.last, b = j.bounds || [];
+  let h = `<div class="card"><h2>${esc(j.name)}</h2><div class="row"><div>
+      <span class="badge ${j.running ? "s-running" : j.result === "H1" ? "s-finished" : "s-stopped"}">${j.running ? "running" : esc(j.result || "ended")}</span>
+      <span class="sub">&nbsp; started ${esc(date(j.started))}${j.ended ? " · ended " + esc(date(j.ended)) : ""}</span></div></div></div>`;
+  if (!s) return h + `<div class="card">No games finished yet.</div>` + sprtSettings(j);
+  const span = s.hi - s.lo, posPct = Math.max(0, Math.min(100, 100 * (s.llr - s.lo) / span));
+  h += `<div class="grid">
+    <div class="card"><div class="label">Elo</div><div class="big">${s.elo > 0 ? "+" : ""}${s.elo.toFixed(1)} <span class="label" style="font-size:16px">± ${s.err.toFixed(1)}</span></div>
+      <div class="label">hypotheses [${esc(b.join(", "))}]</div></div>
+    <div class="card"><div class="label">LLR</div><div class="big">${s.llr.toFixed(2)}</div>
+      <div class="llrbar" title="H0 at ${s.lo}, H1 at ${s.hi}"><div class="mid"></div><div class="pos" style="left:${posPct}%"></div></div>
+      <div class="row label"><span>H0 ${s.lo}</span><span>H1 ${s.hi}</span></div></div>
+    <div class="card"><div class="label">games</div><div class="big">${n(s.games)}</div>
+      <div class="label">W-L-D ${n(s.w)} - ${n(s.l)} - ${n(s.d)}${j.games_per_hour ? `<br>${n(j.games_per_hour)} games per hour` : ""}</div>
+      ${j.eta_min != null && j.running ? `<div class="label" title="LLR drift per game since the start, extrapolated: very rough">rough guess: ${esc(j.eta_towards)} in ~${dur(j.eta_min)} (${n(j.eta_games)} games)</div>` : ""}</div>
+    <div class="card"><div class="label">pentanomial (game pairs)</div>
+      <table style="margin-top:6px"><tr><th>0</th><th>½</th><th>1</th><th>1½</th><th>2</th></tr>
+      <tr>${s.penta.map((x) => `<td>${n(x)}</td>`).join("")}</tr></table></div>
+  </div>`;
+  const H = j.history || [];
+  h += `<div class="card"><h2>LLR over games</h2>${lineChart(H.map((p) => [p[0], p[3]]), {refs: [[s.lo, "H0 " + s.lo], [s.hi, "H1 " + s.hi]],
+      fmt: (p) => `games ${n(p[0])}<br>LLR <b>${p[1].toFixed(2)}</b>`})}</div>`;
+  h += `<div class="card"><h2>Elo over games (band = ± error)</h2>${lineChart(H.map((p) => [p[0], p[1], p[1] - p[2], p[1] + p[2]]), {
+      fmt: (p) => `games ${n(p[0])}<br>Elo <b>${p[1].toFixed(1)}</b> ± ${(p[3] - p[1]).toFixed(1)}`})}</div>`;
+  return h + sprtSettings(j) + logCard(j.log_tail, j.log);
+}
+function sprtSettings(j) {
+  const chips = (a) => a && a.length ? `<span class="chips">${a.map((x) => `<span>${esc(x)}</span>`).join("")}</span>` : "–";
+  return `<div class="card"><h2>Settings</h2><dl class="kv">
+    <dt>engines</dt><dd>${esc((j.engines || []).join(" vs "))}</dd>
+    <dt>time per move</dt><dd>${esc((j.time || []).join(" / "))} ms</dd>
+    <dt>parallel games</dt><dd>${esc(j.threads || "–")}</dd>
+    <dt>book</dt><dd>${esc(j.book || "–")}</dd>
+    <dt>SPRT bounds</dt><dd>[${esc((j.bounds || []).join(", "))}] Elo</dd>
+    <dt>engine 1 options</dt><dd>${chips(j.opts1)}</dd>
+    <dt>engine 2 options</dt><dd>${chips(j.opts2)}</dd>
+    <dt>log</dt><dd>${esc(j.log || "–")}</dd></dl></div>`;
+}
+
+// ---------- SPSA tab ----------
+let spsaSort = "move";
+const spsaTh = (k, label, tip) => `<th class="sortable${spsaSort === k ? " on" : ""}" data-sort="${k}"${tip ? ` title="${tip}"` : ""}>${label}<span class="arrow">${spsaSort === k ? "▼" : "↕"}</span></th>`;
+function renderSpsa(j) {
+  const t = j.totals || {}, games = (t.w || 0) + (t.l || 0) + (t.d || 0);
+  const fin = j.eta_min != null && j.running ? Date.now() / 1000 + j.eta_min * 60 : null;
+  let h = `<div class="card"><h2>${esc(j.name)}</h2><div class="row"><div>
+      <span class="badge ${j.running ? "s-running" : "s-finished"}">${j.running ? "running" : j.finished ? "finished" : "ended"}</span>
+      <span class="sub">&nbsp; engine ${esc(j.engine)} · started ${esc(date(j.started))}${j.ended ? " · ended " + esc(date(j.ended)) : ""}</span></div></div></div>`;
+  h += `<div class="grid">
+    <div class="card"><div class="label">iteration</div><div class="big">${n(j.k)} <span class="label" style="font-size:16px">/ ${n(j.iterations)}</span></div>
+      <div class="bar"><div style="width:${pct(j.k, j.iterations)}%"></div></div><div class="label">${pct(j.k, j.iterations).toFixed(1)} %</div></div>
+    <div class="card"><div class="label">games</div><div class="big">${n(games)}</div>
+      <div class="label">W-L-D ${n(t.w)} - ${n(t.l)} - ${n(t.d)} (θ+ vs θ−)</div></div>
+    <div class="card"><div class="label">expected end</div><div class="big" style="font-size:22px">${fin ? esc(date(fin)) : "–"}</div>
+      <div class="label">${j.eta_min != null ? "in ~" + dur(j.eta_min) + " · running for " + dur(j.elapsed_min) : ""}</div></div>
+    <div class="card"><div class="label">settings</div><div style="font-size:14px;margin-top:4px">${esc(j.time)} ms per move · ${esc(j.threads)} parallel games<br>${esc(j.book || "")}</div>
+      ${j.extra && j.extra.length ? `<div class="chips" style="margin-top:6px">${j.extra.map((x) => `<span>${esc(x)}</span>`).join("")}</div>` : ""}</div>
+  </div>`;
+  const P = (j.params || []).map((p) => ({...p, z: (p.value - p.default) / p.c_end}));
+  const order = {move: (a, b) => Math.abs(b.z) - Math.abs(a.z), name: (a, b) => a.name.localeCompare(b.name)}[spsaSort];
+  P.sort(order);
+  const Pf = UI.spsaq ? P.filter((p) => p.name.toLowerCase().includes(UI.spsaq.toLowerCase())) : P;
+  const zmax = Math.max(2, ...P.map((p) => Math.abs(p.z)));
+  h += `<div class="card"><div class="row"><h2>Parameters (${UI.spsaq ? Pf.length + " of " : ""}${P.length} tuned)</h2>
+    <input id="spsaq" placeholder="filter, e.g. RFP or SE_" value="${esc(UI.spsaq)}" style="width:200px"></div>
+    <div class="scroll"><table><tr>${spsaTh("name", "parameter")}<th>start</th><th>current</th><th>rounded</th>${spsaTh("move", "movement", "(current − start) / final step size")}<th></th><th>range</th><th title="θ over the iterations, dashed = start value">trend</th></tr>` +
+    Pf.map((p) => {
+      const w = 50 * Math.min(1, Math.abs(p.z) / zmax);
+      return `<tr><td>${esc(p.name)}</td><td>${p.default}</td><td>${p.value.toFixed(2)}</td><td>${Math.round(p.value)}</td>
+        <td>${p.z >= 0 ? "+" : ""}${p.z.toFixed(2)}</td>
+        <td><span class="dev"><div style="${p.z >= 0 ? "left:50%" : "right:50%"};width:${w}%"></div></span></td>
+        <td class="label">${p.min} – ${p.max}</td><td>${spark(p.hist, p.default)}</td></tr>`;
+    }).join("") + `</table></div></div>`;
+  if (j.tuned_text) h += `<div class="card"><h2>Tuned values (final)</h2><pre class="log">${esc(j.tuned_text)}</pre></div>`;
+  h += `<div class="card"><h2>Files</h2><dl class="kv"><dt>state</dt><dd>${esc(j.state)}</dd><dt>log</dt><dd>${esc(j.logfile)}</dd><dt>output</dt><dd>${esc(j.out)}</dd></dl></div>`;
+  return h + logCard(j.log_tail, null);
+}
+
+// ---------- training tab ----------
+function renderTrain(j) {
+  const E = j.epochs || [], a = j.args || {}, s = j.step;
+  const doneEp = E.length ? E[E.length - 1][0] + 1 : 0;
+  const frac = (doneEp + (s ? s[1] / s[2] : 0)) / (j.max_epochs || 1);
+  const fin = j.eta_min != null && j.running ? Date.now() / 1000 + j.eta_min * 60 : null;
+  let h = `<div class="card"><h2>${esc(j.name)} <span class="label" style="text-transform:none">(${esc(j.net)} net${j.run_full ? " · " + esc(j.run_full) : ""})</span></h2>
+    <span class="badge ${j.running ? "s-running" : "s-finished"}">${j.running ? "training" : "ended"}</span>
+    <span class="sub">&nbsp; started ${esc(date(j.started))}${j.ended ? " · ended " + esc(date(j.ended)) : ""}${a.resume ? " · resumed from checkpoint" : ""}</span></div>`;
+  h += `<div class="grid">
+    <div class="card"><div class="label">epoch</div><div class="big">${s ? s[0] : doneEp} <span class="label" style="font-size:16px">/ ${j.max_epochs} (0-based)</span></div>
+      <div class="bar"><div style="width:${100 * Math.min(1, frac)}%"></div></div>
+      <div class="label">${(100 * frac).toFixed(1)} %${s ? ` · step ${n(s[1])} / ${n(s[2])}` : ""}</div></div>
+    <div class="card"><div class="label">speed</div><div class="big">${s ? s[3].toFixed(1) : E.length ? E[E.length - 1][3].toFixed(1) : "–"}</div>
+      <div class="label">batches per second${s ? " (now)" : " (last epoch)"}</div></div>
+    <div class="card"><div class="label">validation loss</div><div class="big">${E.length ? E[E.length - 1][4].toFixed(4) : "–"}</div>
+      <div class="label">${E.length > 1 ? "best " + Math.min(...E.map((e) => e[4])).toFixed(4) + " (epoch " + E.reduce((b, e) => e[4] < b[4] ? e : b)[0] + ")" : "after epoch " + (doneEp - 1)}</div></div>
+    <div class="card"><div class="label">expected end</div><div class="big" style="font-size:22px">${fin ? esc(date(fin)) : "–"}</div>
+      <div class="label">${j.eta_min != null && j.running ? "in ~" + dur(j.eta_min) : ""}</div></div>
+  </div>`;
+  if (E.length > 1) {
+    h += `<div class="card"><h2>Validation loss per epoch</h2>${lineChart(E.map((e) => [e[0], e[4]]), {fmt: (p) => `epoch ${p[0]}<br>val loss <b>${p[1].toFixed(4)}</b>`})}</div>`;
+    h += `<div class="card"><h2>Speed per epoch (batches per second)</h2>${lineChart(E.map((e) => [e[0], e[3]]), {h: 180, fmt: (p) => `epoch ${p[0]}<br><b>${p[1].toFixed(1)}</b> it/s`})}</div>`;
+  }
+  h += `<div class="card"><h2>Settings</h2><dl class="kv">
+    <dt>training data</dt><dd>${esc(a.train || "–")}${j.positions ? " (" + n(j.positions) + " positions)" : ""}</dd>
+    <dt>validation data</dt><dd>${esc(a.val || "–")}</dd>
+    <dt>L1</dt><dd>${esc(a.l1 || "default")}</dd>
+    <dt>learning rate</dt><dd>${esc(a.lr || "default")} · ${esc(a.schedule || "")}${a.warmup ? " · warm-up " + esc(a.warmup) : ""}</dd>
+    ${j.net === "policy" ? `<dt>labels</dt><dd>${esc(a.label_mode || "hard")}${a.label_mode === "soft" ? ", T = " + esc(a.temperature || 20) : ""}</dd>` : ""}
+    <dt>exported nets</dt><dd>${j.quants} .quant files${j.last_quant ? "<br>latest: " + esc(j.last_quant) : ""}</dd>
+    <dt>log</dt><dd>${esc(j.log || "–")}</dd></dl></div>`;
+  return h + logCard(j.log_tail, null);
+}
+function trainForm(c) {
+  const files = c.data_files || [];
+  const def = (pat) => files.find((f) => f.includes(pat)) || files[0];
+  return `<form class="card" id="f-train" data-net="policy"><h2>New training run</h2>
+    <div class="fg"><label>net<select name="net" onchange="this.form.dataset.net=this.value; this.form.elements.l1.value = this.value === 'policy' ? 1024 : 2048"><option>policy</option><option>value</option></select></label>
+    <label>run name<input name="name" required pattern="[A-Za-z0-9_]{1,40}" placeholder="e.g. policy_8B40" list="runs"></label>
+    <label>L1 (accumulator half)<input name="l1" type="number" value="1024" min="32"></label>
+    <label>epochs<input name="epochs" type="number" value="40" min="1"></label>
+    <label>peak learning rate<input name="lr" value="5e-3"></label>
+    <label>schedule<select name="schedule"><option>cosine</option><option>step</option></select></label>
+    <label>warm-up (fraction)<input name="warmup" value="0.01"></label>
+    <label class="p-only">labels<select name="label_mode"><option>soft</option><option>hard</option></select></label>
+    <label class="p-only">temperature<input name="temperature" value="20"></label>${startAt()}</div>
+    <datalist id="runs">${(c.train_runs || []).map((r) => `<option value="${esc(r)}">`).join("")}</datalist>
+    <label class="wide">training data${sel("train", files, def("train.children"))}</label>
+    <label class="wide">validation data${sel("val", files, def("new.val"))}</label>
+    <div class="row" style="margin-top:12px"><label style="flex-direction:row;align-items:center;gap:6px;font-size:13px">
+      <input type="checkbox" name="resume"> resume (continue the last checkpoint of this run name, same settings)</label>
+      <button type="submit">Add to queue</button></div>
+    <p class="label" style="margin:10px 0 0">Trainings have their own queue lane: one training at a time on the GPU, independent of SPRT/SPSA.
+    Output: Networks/&lt;run&gt;_&lt;size&gt;M_&lt;epoch&gt;.quant, log exp_logs/&lt;run&gt;.log.</p>
+  </form>`;
+}
+
+// ---------- control (only when served by control_server.py) ----------
+async function api(path, body, confirmText) {
+  if (confirmText && !confirm(confirmText)) return null;
+  try {
+    const r = await fetch(path, {method: "POST", headers: {"Content-Type": "application/json", "X-DH": "1"}, body: JSON.stringify(body || {})});
+    const d = await r.json();
+    toast(d.ok ? (d.message || "ok") : "Error: " + d.error, !d.ok);
+    load();
+    return d;
+  } catch (e) { toast("Error: " + e, true); return null; }
+}
+function toast(msg, bad) {
+  let t = $("toast");
+  if (!t) { t = document.createElement("div"); t.id = "toast"; document.body.appendChild(t); }
+  t.className = "toast" + (bad ? " bad" : ""); t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = "none"), bad ? 9000 : 4000);
+}
+function formData(form) {
+  const o = {};
+  for (const el of form.elements) if (el.name) o[el.name] = el.type === "checkbox" ? el.checked : el.value;
+  return o;
+}
+const sel = (name, items, def) => `<select name="${name}">${items.map((x) => `<option${x === def ? " selected" : ""}>${esc(x)}</option>`).join("")}</select>`;
+function binNote(c) {
+  return `<p class="label" style="margin:10px 0 0">${(c.binaries || []).map((b) => `${esc(b.name)}: built ${esc(date(b.mtime))}`).join(" · ")}.
+    Check the bench (Machine tab) after a rebuild before queueing.</p>`;
+}
+function sprtForm(c) {
+  const books = c.books || [], bins = (c.binaries || []).map((b) => b.name);
+  return `<form class="card" id="f-sprt"><h2>New SPRT</h2><p class="label" style="margin:-6px 0 14px">Goes to the queue; it starts when no other SPRT or tuning run is using the CPU.</p>
+    <input type="hidden" name="from_spsa" value=""><div class="linknote" hidden></div>
+    <div class="fg"><label>name<input name="name" required pattern="[A-Za-z0-9_]{1,40}" placeholder="e.g. qsblend420"></label>
+    <label class="b-build">engine build${sel("binary", bins, "MainEngine-avx512")}</label>
+    <label>limit<select name="mode" onchange="this.form.dataset.mode=this.value"><option value="time">time per move</option><option value="nodes">nodes per move</option></select></label>
+    <label class="m-time">ms per move<input name="time" type="number" value="20" min="1"></label>
+    <label class="m-nodes">nodes per move<input name="nodes" type="number" value="6000" min="100"></label>
+    <label>elo0<input name="elo0" type="number" step="0.5" value="0"></label>
+    <label>elo1<input name="elo1" type="number" step="0.5" value="3"></label>
+    <label>parallel games<input name="threads" type="number" value="14" min="1"></label>
+    <label>book${sel("book", books, "mixed_70_150.book")}</label>${startAt()}</div>
+    <label class="wide">engine 1 options<input name="opts1" placeholder="the change under test, e.g. SE_MARGIN_X16=16 FORCING_LMP=1"></label>
+    <label class="wide">engine 2 options<input name="opts2" placeholder="usually empty = defaults"></label>
+    <div class="row" style="margin-top:14px"><label class="preset">preset
+      <select id="sprt-preset"><option value="normal" selected>normal [0, 3], 20 ms</option>
+        <option value="nonreg">non-regression [−3, 1], 20 ms</option><option value="stage2">stage 2 [0, 2], 20 ms</option>
+        <option value="nodes">value net [0, 3], 6000 nodes</option></select></label>
+      <button type="submit">Add to queue</button></div>
+  </form>${binNote(c)}`;
+}
+// tunable parameters as a table with check boxes; default selection = what a normal run tunes
+// (everything with a step, except the net-specific scale parameters)
+function paramTable(c) {
+  const P = (c.spsa_params || []).filter((p) => p.c_end > 0);
+  if (!P.length) return `<p class="label">Parameter list not available (engine build missing?).</p>`;
+  return `<div class="ptable-head"><span class="lt">parameters to tune <span class="label" id="pcount"></span></span>
+      <span class="pbtns"><input id="pfilter" placeholder="filter, e.g. LMR"><button type="button" class="small ghost" data-psel="default">default</button>
+      <button type="button" class="small ghost" data-psel="all">all</button><button type="button" class="small ghost" data-psel="none">none</button></span></div>
+    <div class="ptable"><table><tr><th></th><th>parameter</th><th>default</th><th>range</th><th>step (end)</th></tr>` +
+    P.map((p) => `<tr data-pname="${esc(p.name)}"><td><input type="checkbox" class="pchk" value="${esc(p.name)}" data-def="${p.scale ? 0 : 1}"${p.scale ? "" : " checked"}></td>
+      <td>${esc(p.name)}${p.scale ? ` <span class="label">(net scale)</span>` : ""}</td><td>${p.default}</td><td class="label">${p.min} – ${p.max}</td><td class="label">${p.c_end}</td></tr>`).join("") +
+    `</table></div><p class="label" style="margin:6px 0 0">Unticked parameters stay at their default. The net scales are normally tuned on their own (one-parameter run).
+     The engine build is copied when you queue the job.</p>`;
+}
+function syncParams(f) {
+  const boxes = [...f.querySelectorAll(".pchk")];
+  if (!boxes.length) return;
+  const on = boxes.filter((b) => b.checked), isDef = boxes.every((b) => b.checked === (b.dataset.def === "1"));
+  f.elements.only.value = isDef ? "" : on.map((b) => b.value).join(",");
+  const pc = f.querySelector("#pcount");
+  if (pc) pc.textContent = `${on.length} of ${boxes.length} selected${isDef ? " (default)" : ""}`;
+}
+function setParams(f, list) {
+  const want = list && list.length ? new Set(list) : null;
+  for (const b of f.querySelectorAll(".pchk")) b.checked = want ? want.has(b.value) : b.dataset.def === "1";
+  syncParams(f);
+}
+document.addEventListener("change", (e) => { if (e.target.classList && e.target.classList.contains("pchk")) syncParams(e.target.form); });
+document.addEventListener("input", (e) => {
+  if (e.target.id !== "pfilter") return;
+  const q = e.target.value.toLowerCase();
+  for (const tr of e.target.form.querySelectorAll("tr[data-pname]")) tr.hidden = q && !tr.dataset.pname.toLowerCase().includes(q);
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("[data-psel]");
+  if (!b) return;
+  const f = b.form, m = b.dataset.psel;
+  const vis = [...f.querySelectorAll("tr[data-pname]")].filter((tr) => !tr.hidden).map((tr) => tr.querySelector(".pchk"));
+  for (const x of (m === "default" ? f.querySelectorAll(".pchk") : vis)) x.checked = m === "all" ? true : m === "none" ? false : x.dataset.def === "1";
+  syncParams(f);
+});
+function spsaForm(c) {
+  const books = c.books || [], bins = (c.binaries || []).map((b) => b.name);
+  return `<form class="card" id="f-spsa"><h2>New tuning run (SPSA)</h2><p class="label" style="margin:-6px 0 14px">Goes to the queue; it starts when no SPRT or other tuning run is using the CPU.</p>
+    <div class="fg"><label>name<input name="name" required pattern="[A-Za-z0-9_]{1,40}" placeholder="e.g. run7"></label>
+    <label>engine build${sel("binary", bins, "MainEngine-avx512")}</label>
+    <label>iterations<input name="iterations" type="number" value="3000" min="10"></label>
+    <label>ms per move<input name="time" type="number" value="10" min="1"></label>
+    <label>parallel games<input name="threads" type="number" value="14" min="1"></label>
+    <label>book${sel("book", books, "mixed_70_150.book")}</label>
+    <label>start from${sel("start_from", [""].concat(c.spsa_states || []), "")}</label>${startAt()}</div>
+    <label class="wide">fixed options<input name="extra" placeholder="both sides, e.g. POLICY_SCALE_X100=224"></label>
+    <input type="hidden" name="only" value="">
+    ${paramTable(c)}
+    <div class="row" style="margin-top:14px"><span></span><button type="submit">Add to queue</button></div>
+  </form>${binNote(c)}`;
+}
+// colour of a queue result: green = ok / accepted, red = failed / rejected, orange = stopped,
+// blue = informational (test suite scores), grey = finished without a verdict
+function resultPill(j) {
+  if (j.state === "cancelled") return j.result ? `<span class="rp rp-warn">${esc(j.result)}</span>` : `<span class="rp rp-none">cancelled</span>`;
+  if (j.state === "queued" || j.state === "running") return "";
+  const r = j.result || (j.stopped ? "stopped" : j.state === "done" ? "finished" : "");
+  if (!r) return "";
+  let c = "none";
+  if (/^(ok|H1|bench OK)$/.test(r)) c = "good";
+  else if (/^(failed|H0|BUILD FAILED|bench MISMATCH)$/.test(r)) c = "bad";
+  else if (r === "stopped" || j.stopped) c = "warn";
+  else if (j.kind === "suite") {  // solved share at the largest budget
+    const m = r.match(/(\d+)\/(\d+)\s*$/);
+    c = m ? (+m[1] === +m[2] ? "good" : +m[1] / +m[2] >= 0.5 ? "info" : "bad") : "bad";
+  }
+  const extra = j.final ? ` <span class="label">${j.final.elo > 0 ? "+" : ""}${j.final.elo.toFixed(1)} ± ${j.final.err.toFixed(1)} · ${n(j.final.games)} games</span>` : "";
+  return `<span class="rp rp-${c}">${esc(r)}</span>${extra}`;
+}
+function queueHtml(st) {
+  const c = st.control, q = (c.queue || []).slice().reverse();
+  let h = `<div class="card"><div class="row"><h2>Queue</h2><span class="pbtns"><button class="small ${c.paused ? "" : "ghost"}" data-act="pausequeue" data-paused="${c.paused ? 0 : 1}">${c.paused ? "resume queue" : "pause queue"}</button>
+    <button class="small ghost" data-act="clear">clear finished</button>
+    ${"Notification" in window && Notification.permission !== "granted" ? `<button class="small ghost" data-act="notify">notify me when jobs end</button>` : ""}</span></div>
+    ${c.paused ? `<p class="worse" style="margin:0 0 8px">Queue paused: running jobs continue, no new job starts.</p>` : ""}`;
+  if (!q.length) return h + `<div class="label">empty</div></div>`;
+  h += `<div class="scroll"><table><tr><th>job</th><th>state</th><th>settings</th><th>queued</th><th>started / ended</th><th>result</th><th></th></tr>`;
+  for (const j of q) {
+    const set = j.kind === "eval" ? `policy eval · ${esc(j.path.split("/").pop())}`
+      : j.kind === "suite" ? `${esc(j.suite)} · ${esc(j.budgets)}<br>${chips((j.options || []).map((o) => o.replace(/=\/.*\//, "=…/")))}`
+      : j.kind === "build" ? "build 3 engines + bench"
+      : j.kind === "train" ? `${esc(j.net)} · L1 ${j.l1} · ${j.epochs} epochs · lr ${j.lr} ${esc(j.schedule)}${j.resume ? " · resume" : ""}<br><span class="label">${esc((j.train || "").split("/").pop())}</span>`
+      : j.kind === "sprt" && j.from_spsa ? `${j.mode === "nodes" ? n(j.nodes) + " nodes" : j.time + " ms"} [${j.elo0}, ${j.elo1}] ${esc(j.book)}<br>
+          <span class="label">engine 1: ${j.resolved ? `tuned values of ${esc(j.spsa_name)} (${j.tuned_count} parameters, iteration ${n(j.spsa_k)})` : `tuned values of ${esc(j.spsa_name)}, filled in when the run has finished`}</span>`
+      : j.kind === "sprt" ? `${j.mode === "nodes" ? n(j.nodes) + " nodes" : j.time + " ms"} [${j.elo0}, ${j.elo1}] ${esc(j.book)}<br><span class="chips">${(j.opts1 || []).filter((o) => !o.startsWith("nodes=")).map((o) => `<span>${esc(o)}</span>`).join("")}</span>`
+      : `${n(j.iterations)} it · ${j.time} ms · ${esc(j.book)}${j.only && j.only.length ? "<br>only " + esc(j.only.join(", ")) : ""}`;
+    const res = resultPill(j);
+    const acts = j.state === "queued" ? `<button class="small ghost" data-act="up" data-id="${j.id}">↑</button><button class="small ghost" data-act="down" data-id="${j.id}">↓</button><button class="small ghost" data-act="cancel" data-id="${j.id}">cancel</button>`
+      : j.state === "running" ? `<button class="small danger" data-act="stop" data-pid="${j.pid}" data-name="${esc(j.name)}">stop</button>`
+      : j.kind === "train" ? `<button class="small ghost" data-act="resume-q" data-id="${j.id}">resume</button>` : "";
+    const more = ["sprt", "spsa", "train"].includes(j.kind) ? `<button class="small ghost" data-act="dup" data-id="${j.id}">duplicate</button>` +
+      (j.state === "queued" ? `<button class="small ghost" data-act="edit" data-id="${j.id}">edit</button>` : "") : "";
+    const when = (j.state === "queued" && j.not_before && j.not_before * 1000 > Date.now() ? `<br><span class="label">starts ${esc(date(j.not_before))}</span>` : "")
+      + (j.state === "queued" && j.from_spsa && !j.resolved ? `<br><span class="label">waits for ${esc(j.spsa_name)}</span>` : "")
+      + (j.note ? `<br><span class="label">${esc(j.note)}</span>` : "");
+    h += `<tr><td>${j.kind.toUpperCase()} <b>${esc(j.name)}</b><br>${gitChip(j.git)}</td><td><span class="st st-${j.state}">${j.state}</span>${when}</td><td style="white-space:normal;text-align:left">${set}</td>
+      <td>${esc(date(j.created))}</td><td>${esc(date(j.started))}${j.ended ? "<br>" + esc(date(j.ended)) : ""}</td><td style="white-space:normal">${res}</td><td>${acts}${more}</td></tr>`;
+  }
+  return h + `</table></div></div>`;
+}
+const PRESETS = {normal: {mode: "time", time: 20, elo0: 0, elo1: 3}, nonreg: {mode: "time", time: 20, elo0: -3, elo1: 1},
+                 stage2: {mode: "time", time: 20, elo0: 0, elo1: 2}, nodes: {mode: "nodes", nodes: 6000, elo0: 0, elo1: 3}};
+document.addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("[data-act]");
+  if (!b) return;
+  e.preventDefault();
+  const a = b.dataset.act;
+  if (a === "cancel") api("/api/queue/cancel", {id: b.dataset.id});
+  else if (a === "up" || a === "down") api("/api/queue/move", {id: b.dataset.id, dir: a});
+  else if (a === "clear") api("/api/queue/clear", {});
+  else if (a === "resume-q") api("/api/queue/resume", {id: b.dataset.id}, "Queue this training again with --resume (continues from its last checkpoint)?");
+  else if (a === "resume-p") api("/api/queue/resume", {pid: +b.dataset.pid}, "Queue this training again with --resume (continues from its last checkpoint)?");
+  else if (a === "stop") api("/api/stop", {pid: +b.dataset.pid}, `Stop ${b.dataset.name || "this job"} (pid ${b.dataset.pid}) and its engines?`);
+  else if (a === "pause" || a === "resume") api("/api/datarun", {action: a}, a === "pause" ? "Pause the data generation?" : null);
+  else if (a === "dup" || a === "edit") { const j = (DATA.control.queue || []).find((x) => x.id === b.dataset.id); if (j) fillForm(j, a === "edit"); }
+  else if (a === "canceledit") resetForm($(b.dataset.form));
+  else if (a === "unlink") linkSpsa($("f-sprt"), "", "", false);
+  else if (a === "sprtfromspsa") {
+    const nm = b.dataset.name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 32) + "_verify";
+    fillForm({kind: "sprt", name: nm, mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_70_150.book",
+              opts1: [], opts2: [], from_spsa: b.dataset.state, spsa_name: b.dataset.name, spsa_done: b.dataset.done === "1"}, false);
+    setTimeout(() => { const f = $("f-sprt"); if (f) f.elements.name.value = nm; }, 80);
+  }
+  else if (a === "openform") { UI.form[b.dataset.kind] = true; render(DATA); window.scrollTo({top: 0, behavior: "smooth"}); }
+  else if (a === "closeform") { UI.form[b.dataset.kind] = false; const f = $("f-" + b.dataset.kind); if (f) resetForm(f); render(DATA); }
+  else if (a === "opensuite") { UI.suiteOpen = !UI.suiteOpen; render(DATA); }
+  else if (a === "pausequeue") api("/api/queue/pause", {paused: b.dataset.paused === "1"});
+  else if (a === "notify") Notification.requestPermission().then(() => render(DATA));
+  else if (a === "build") api("/api/queue/build", {});
+  else if (a === "setbench") api("/api/bench_expected", {value: +$("bexp").value}, `Set the expected bench signature to ${$("bexp").value}? (only after an intended search change)`);
+  else if (a === "eval") api("/api/queue/eval", {path: b.dataset.path});
+  else if (a === "netsuite") api("/api/queue/suite", {name: b.dataset.name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 40), net: b.dataset.path}, `Queue the test suite with ${b.dataset.path.split("/").pop()}?`);
+  else if (a === "netsprt") {
+    const pol = b.dataset.kind === "policy";
+    fillForm({kind: "sprt", name: b.dataset.name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 36), binary: "MainEngine-avx512",
+      mode: pol ? "time" : "nodes", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_70_150.book",
+      opts1: pol ? [`policy_file=${b.dataset.path}`, "POLICY_SCALE_X100=224"] : [`value_file=${b.dataset.path}`], opts2: []}, false);
+  }
+});
+
+// ---------- shared helpers for the extra tabs ----------
+const shortOpt = (o) => o.replace(/=(\/[^ ]*\/)([^/]+)$/, "=…/$2");
+const chips = (a, max = 0) => {
+  if (!a || !a.length) return "";
+  const show = max && a.length > max ? a.slice(0, max) : a;
+  return `<span class="chips">${show.map((x) => `<span title="${esc(x)}">${esc(shortOpt(x))}</span>`).join("")}` +
+    (show.length < a.length ? `<span title="${esc(a.slice(max).join("\n"))}">+${a.length - max} more</span>` : "") + `</span>`;
+};
+const gitChip = (g) => g ? `<span class="label" title="${esc((g.changed || []).join("\n"))}">${esc(g.commit)}${g.dirty ? " + uncommitted changes" : ""}</span>` : "";
+const logCard = (lines, path) => lines && lines.length ? `<div class="card"><h2>Log (last lines)</h2><pre class="log">${lines.map(esc).join("\n")}</pre>
+  ${path ? `<div class="label" style="margin-top:8px">${esc(path)}</div>` : ""}</div>` : "";
+const bytes = (b) => b >= 1e12 ? (b / 1e12).toFixed(2) + " TB" : (b / 1e9).toFixed(0) + " GB";
+const UI = {open: new Set(), histq: "", histr: "", netq: "", netk: "policy", spsaq: "", hsort: {key: "ended", dir: -1}};
+
+// ---------- History tab ----------
+// SPRT bounds by name (the numbers show on hover)
+function boundsName(lo, hi) {
+  const k = `${+lo},${+hi}`;
+  return {"0,3": "normal", "-3,1": "non-regression", "0,2": "stage 2"}[k] || "custom";
+}
+function limitText(x) {
+  const nodes = (x.opts1 || []).concat(x.opts2 || []).map((o) => o.match(/^nodes=(\d+)$/)).find(Boolean);
+  if (nodes) return `${n(+nodes[1])} nodes`;
+  const t = x.time.replace(" (fixed per move)", "").replace(/^(\d+) \1$/, "$1");
+  return /fixed/.test(x.time) ? t + " ms" : t;
+}
+function renderHistory(st) {
+  const H = st.catalog.history, q = UI.histq.toLowerCase(), r = UI.histr;
+  const rows = H.sprt.filter((x) => (!r || x.result === r) &&
+    (!q || (x.name + " " + x.opts1.join(" ") + " " + x.opts2.join(" ") + " " + x.book).toLowerCase().includes(q)));
+  const cnt = (k) => H.sprt.filter((x) => x.result === k).length;
+  // sortable columns: click a header, click again to reverse
+  const rank = {H1: 0, running: 1, stopped: 2, H0: 3};
+  const keyf = {name: (x) => x.name.toLowerCase(), result: (x) => rank[x.result] ?? 9, elo: (x) => x.last.elo,
+                games: (x) => x.last.games, ended: (x) => x.ended}[UI.hsort.key];
+  rows.sort((a, b) => { const A = keyf(a), B = keyf(b); return (A < B ? -1 : A > B ? 1 : b.ended - a.ended) * UI.hsort.dir; });
+  const sh = (k, label, cls = "") => { const on = UI.hsort.key === k;
+    return `<th class="sortable${on ? " on" : ""} ${cls}" data-hsort="${k}" title="sort by ${label}">${label}<span class="arrow">${on ? (UI.hsort.dir > 0 ? "▲" : "▼") : "↕"}</span></th>`; };
+  let h = `<div class="card"><div class="row"><h2>SPRT history (${rows.length} of ${H.sprt.length})</h2>
+    <span><input id="histq" placeholder="search name, option, book" value="${esc(UI.histq)}" style="width:220px">
+    <select id="histr"><option value="">all results</option>${["H1", "H0", "stopped", "running"].map((k) => `<option value="${k}"${r === k ? " selected" : ""}>${k} (${cnt(k)})</option>`).join("")}</select></span></div>
+    <div class="scroll"><table class="hist"><tr>${sh("name", "test")}${sh("result", "result")}${sh("elo", "Elo / LLR")}${sh("games", "games")}<th class="l">bounds</th><th class="l">limit</th><th class="l">book</th><th class="l">engine 1 options</th>${sh("ended", "ended")}</tr>` +
+    rows.map((x) => `<tr><td class="wrap" title="${esc(x.log)}"><b>${esc(x.name.replace(/_sprt(_[a-z0-9]+)?$/i, ""))}</b></td>
+      <td><span class="res res-${esc(x.result)}">${esc(x.result)}</span></td>
+      <td>${x.last.elo > 0 ? "+" : ""}${x.last.elo.toFixed(1)} <span class="label">± ${x.last.err.toFixed(1)}</span><br><span class="label">LLR ${x.last.llr.toFixed(2)}</span></td>
+      <td>${n(x.last.games)}</td>
+      <td class="l"><span class="bnd" data-tip="[${x.elo0 ?? "?"}, ${x.elo1 ?? "?"}] Elo">${esc(boundsName(x.elo0, x.elo1))}</span></td>
+      <td class="l label">${esc(limitText(x))}</td>
+      <td class="l label">${esc(x.book.replace(".book", ""))}</td>
+      <td class="wrap opts">${chips(x.opts1, 4)}${x.opts2.length ? "<br><span class='label'>engine 2:</span> " + chips(x.opts2, 3) : ""}</td>
+      <td class="label when">${esc(new Date(x.ended * 1000).toLocaleString("en-GB", {day: "2-digit", month: "2-digit"}))}<br>${esc(new Date(x.ended * 1000).toLocaleTimeString("en-GB", {hour: "2-digit", minute: "2-digit"}))}</td></tr>`).join("") + `</table></div></div>`;
+  h += `<div class="card"><h2>SPSA runs</h2><div class="scroll"><table><tr><th>run</th><th>iterations</th><th>tuned</th><th>ms/move</th><th>book</th><th>engine</th><th>last update</th></tr>` +
+    H.spsa.map((x) => `<tr><td>${esc(x.name)}</td><td>${n(x.k)} / ${n(x.iterations)}</td><td>${x.tuned}</td><td>${esc(x.time)}</td>
+      <td class="label">${esc(x.book)}</td><td class="label">${esc(x.engine)}</td><td>${esc(date(x.ended))}</td></tr>`).join("") + `</table></div></div>`;
+  return h;
+}
+
+// ---------- Nets tab ----------
+// metric cell: value with its difference to the embedded net below (keeps the table narrow)
+function metric(v, digits, ref, better, dd) {
+  if (v == null) return `<td><span class="label" title="evaluated before this metric existed: re-evaluate">–</span></td>`;
+  let d = "";
+  if (ref != null) {
+    const x = v - ref, good = better === "low" ? x < 0 : x > 0;
+    d = `<div class="dlt ${Math.abs(x) < 1e-9 ? "label" : good ? "better" : "worse"}">${Math.abs(x) < 1e-9 ? "±0" : (x > 0 ? "+" : "") + x.toFixed(dd)}</div>`;
+  }
+  return `<td>${v.toFixed(digits)}${d}</td>`;
+}
+function evalCells(e, ref) {
+  if (!e) return `<td colspan="5" class="label">not evaluated</td>`;
+  const r = ref && e !== ref ? ref : null;
+  return metric(e.regret, 2, r && r.regret, "low", 2) + metric(e.top1_tie10, 4, r && r.top1_tie10, "high", 4) +
+    metric(e.top1_tie5, 4, r && r.top1_tie5, "high", 4) + metric(e.blunder50, 4, null) + metric(e.ce_hard, 4, null);
+}
+function valueCells(f, ref) {
+  if (!f || f.val_loss == null) return `<td colspan="2" class="label">no training log</td>`;
+  const r = ref && f !== ref ? ref : null;
+  return metric(f.val_loss, 5, r && r.val_loss, "low", 5) + metric(f.mae_cp, 1, null);
+}
+function renderNets(st) {
+  const N = st.catalog.nets, q = UI.netq.toLowerCase(), k = UI.netk;
+  const emb = N.find((r) => r.embedded && r.kind === "policy"), ref = emb && emb.files[0].eval;
+  const vemb = N.find((r) => r.embedded && r.kind === "value"), vref = vemb && vemb.files[0];
+  const rows = N.filter((r) => (!k || r.kind === k) && (!q || r.run.toLowerCase().includes(q)));
+  const queued = new Set((st.control.queue || []).filter((j) => j.kind === "eval" && (j.state === "queued" || j.state === "running")).map((j) => j.path));
+  let h = `<div class="card"><div class="row"><h2>Networks (${rows.length} runs)</h2><span class="pbtns">
+    <input id="netq" placeholder="search run" value="${esc(UI.netq)}" style="width:200px">
+    <select id="netk">${[["policy", "policy nets"], ["value", "value nets"], ["other", "other sizes"], ["", "all"]].map(([v, l]) => `<option value="${v}"${k === v ? " selected" : ""}>${l}</option>`).join("")}</select></span></div>
+    <p class="label" style="margin:-4px 0 12px">${k === "value"
+      ? "Validation loss and MAE (cp) per epoch from the training's TensorBoard log; the coloured difference is against the embedded value net. Only runs with the same validation set are directly comparable (the 1B run used the new one, the 100M/200M runs the old one); the final judge is the node SPRT."
+      : "Engine int8 evaluation on the new validation set (2.49M positions, scale 2.24). Lower regret and higher tie-aware top-1 are better (tie 10 / 5: the first-ranked move is at most 10 / 5 worse than the best move); the coloured difference is against the embedded policy net. Evaluations and test suites run one at a time in the tools lane of the queue."}</p>
+    <table class="nets"><tr><th>run</th>${k === "value" ? "<th>val loss</th><th>MAE (cp)</th>" : "<th>regret</th><th>top-1 tie 10</th><th>top-1 tie 5</th><th>blunder</th><th>CE</th>"}</tr>`;
+  for (const r of rows) {
+    const last = r.files[r.files.length - 1];
+    const best = r.kind === "value" ? r.files.filter((f) => f.val_loss != null).sort((a, b) => a.val_loss - b.val_loss)[0]
+      : r.files.filter((f) => f.eval).sort((a, b) => a.eval.regret - b.eval.regret)[0];
+    const show = best || last, isOpen = UI.open.has(r.run);
+    const acts = (f) => (r.kind === "policy" ? (queued.has(f.path) ? `<span class="label">evaluation queued</span>` : `<button class="small ghost" data-act="eval" data-path="${esc(f.path)}">${f.eval ? "re-evaluate" : "evaluate"}</button>`) : "") +
+      (r.kind === "policy" || r.kind === "value" ? `<button class="small ghost" data-act="netsuite" data-path="${esc(f.path)}" data-name="${esc(r.run)}">test suite</button><button class="small ghost" data-act="netsprt" data-path="${esc(f.path)}" data-kind="${r.kind}" data-name="${esc(r.run)}">SPRT…</button>` : "");
+    const info = [];
+    if (r.embedded && show.same_as) info.push("= " + show.same_as);
+    else if (r.kind === "policy" || r.kind === "value") info.push(best ? `best: epoch ${best.epoch}` : `latest: epoch ${last.epoch}`);
+    if (!r.embedded) info.push(`${r.files.length} epoch${r.files.length === 1 ? "" : "s"}`);
+    info.push(date(r.mtime));
+    const latestBtn = r.kind === "policy" && best && last !== best && !last.eval
+      ? (queued.has(last.path) ? `<span class="label">epoch ${last.epoch} queued</span>` : `<button class="small" data-act="eval" data-path="${esc(last.path)}">evaluate latest (epoch ${last.epoch})</button>`) : "";
+    h += `<tr class="${r.embedded ? "emb" : ""}"><td class="runcell"><div><a href="#" class="tog" data-toggle="${esc(r.run)}">${isOpen ? "▾" : "▸"}</a> <b>${esc(r.run)}</b></div>
+      <div class="label sub2">${esc(info.join(" · "))}</div><div class="racts">${latestBtn}${acts(show)}</div></td>
+      ${k === "value" ? valueCells(show, vref) : r.kind === "policy" ? evalCells(show.eval, ref) : `<td colspan="5" class="label">${esc(r.kind)}</td>`}</tr>`;
+    if (isOpen) for (const f of r.files.slice().reverse())
+      h += `<tr class="sub"><td class="runcell" style="padding-left:30px"><span class="label">${f.epoch >= 0 ? "epoch " + f.epoch : esc(f.path.split("/").pop())}</span>
+        <span class="racts inline">${acts(f)}</span></td>
+        ${k === "value" ? valueCells(f, vref) : r.kind === "policy" ? evalCells(f.eval, ref) : "<td colspan='5'></td>"}</tr>`;
+  }
+  h += `</table></div></div>`;
+  const S = st.catalog.suites || [];
+  h += `<div class="card"><h2>Test suite results</h2>${S.length ? `<div class="scroll"><table><tr><th>run</th><th>options</th><th>build</th>` +
+    (S[0].summary || []).map((x) => `<th>${x.budget / 1000}k nodes</th>`).join("") + `<th>when</th></tr>` +
+    S.map((x) => `<tr><td>${esc(x.name)}</td><td style="white-space:normal;text-align:left;max-width:360px">${chips(x.options.map((o) => o.replace(/=\/.*\//, "=…/")))}</td>
+      <td class="label">${esc(x.binary || "")}<br>${gitChip(x.git)}</td>` +
+      (x.summary || []).map((y) => `<td>${y.solved}/${y.total}<br><span class="label">loss ${y.mean_loss.toFixed(0)}</span></td>`).join("") +
+      `<td>${esc(date(x.when))}</td></tr>`).join("") + `</table></div>` : `<div class="label">no results yet (Control tab or the test suite buttons above)</div>`}</div>`;
+  return h;
+}
+
+// ---------- Machine tab ----------
+function meter(v, max, label) {
+  return `<div class="row label"><span>${label}</span><span>${v == null ? "–" : Math.round(100 * v / max) + " %"}</span></div>
+    <div class="bar" style="margin-top:4px"><div style="width:${v == null ? 0 : Math.min(100, 100 * v / max)}%"></div></div>`;
+}
+function renderMachine(st) {
+  const m = st.catalog.machine || {}, thr = st.throttle || {}, g = m.gpu;
+  if (!m.updated) return `<div class="card">Collecting the first samples (5 s)…</div>`;
+  const nc = m.ncpu || 1;
+  let h = `<div class="grid">
+    <div class="card"><h2>CPU</h2>${meter(thr.windows, 100, "Windows total")}${meter(m.wsl_cpu, 100, "WSL (all jobs)")}${meter(thr.other, 100, "other Windows programs")}
+      <div class="label" style="margin-top:6px">${nc} logical CPUs in WSL</div></div>
+    <div class="card"><h2>GPU</h2>${g ? `${meter(g.util, 100, "load")}${meter(g.mem_used, g.mem_total, `memory ${(g.mem_used / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(1)} GB`)}
+      <div class="kv small" style="margin-top:10px;display:grid"><dt>temperature</dt><dd>${g.temp ?? "–"} °C</dd><dt>power</dt><dd>${g.power != null ? Math.round(g.power) : "–"} / ${g.power_limit != null ? Math.round(g.power_limit) : "–"} W</dd><dt>model</dt><dd>${esc(g.name)}</dd></div>` : `<div class="label">nvidia-smi not available</div>`}</div>
+    <div class="card"><h2>Memory (WSL)</h2>${meter((m.mem.total - m.mem.available) / 1e9, m.mem.total / 1e9, `used ${((m.mem.total - m.mem.available) / 1e9).toFixed(1)} / ${(m.mem.total / 1e9).toFixed(1)} GB`)}
+      <div class="label" style="margin-top:6px">swap used ${(m.mem.swap_used / 1e9).toFixed(1)} GB</div></div>
+    <div class="card"><h2>Disks</h2>${(m.disks || []).map((d) => `${meter(d.used / 1e9, d.total / 1e9, `${esc(d.label)}: ${bytes(d.free)} free of ${bytes(d.total)}`)}`).join("")}
+      ${(m.disks || []).some((d) => d.path === "/mnt/c" && d.free < 200e9) ? `<div class="worse" style="margin-top:6px">less than 200 GB free on C: (the 8B run needs ~150 GB at the end)</div>` : ""}</div>
+  </div>`;
+  const G = m.groups || [];
+  const maxc = Math.max(100, ...G.map((x) => x.cpu));
+  h += `<div class="card"><h2>CPU per job (last 5 s, 100 % = one core)</h2><table><tr><th>job</th><th>CPU</th><th></th><th>cores</th></tr>` +
+    G.map((x) => `<tr><td>${esc(x.name)}</td><td>${Math.round(x.cpu)} %</td><td class="barcell"><div class="mini"><div style="width:${100 * x.cpu / maxc}%"></div></div></td><td>${(x.cpu / 100).toFixed(1)}</td></tr>`).join("") +
+    `</table></div>`;
+  const Hm = m.history || [];
+  if (Hm.length > 1) {
+    const t0 = Hm[0][0];
+    const pts = (i) => Hm.filter((x) => x[i] != null).map((x) => [Math.round((x[0] - t0) / 60), x[i]]);
+    const tip = (lab, u) => (p) => `${esc(new Date((t0 + p[0] * 60) * 1000).toLocaleTimeString("en-GB", {hour: "2-digit", minute: "2-digit"}))}<br>${lab} <b>${Math.round(p[1])}${u}</b>`;
+    h += `<div class="card"><h2>WSL CPU over the last ${Math.round((Hm[Hm.length - 1][0] - t0) / 60)} min (%)</h2>${lineChart(pts(1), {h: 170, fmt: tip("CPU", " %")})}</div>`;
+    h += `<div class="card"><h2>GPU load over the last ${Math.round((Hm[Hm.length - 1][0] - t0) / 60)} min (%)</h2>${lineChart(pts(2), {h: 170, fmt: tip("GPU", " %")})}</div>`;
+  } else h += `<p class="label">The CPU and GPU history charts appear after two minutes.</p>`;
+  return h;
+}
+
+// ---------- Control tab extras: build, test suite, queue pause ----------
+function buildCard(c) {
+  const b = c.build || {}, L = b.last;
+  const state = !L ? `<span class="label">no build from this page yet</span>`
+    : !L.build_ok ? `<span class="worse">build failed</span>` : L.bench_ok ? `<span class="better">bench OK (${n(L.expected)})</span>` : `<span class="worse">bench MISMATCH</span>`;
+  return `<div class="card"><div class="row"><h2>Build &amp; bench</h2>${state}</div>
+    ${L ? `<dl class="kv small"><dt>last build</dt><dd>${esc(date(L.when))} · ${gitChip(L.git)}</dd>
+      ${Object.entries(L.benches || {}).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${n(v)} ${v === L.expected ? "✓" : "<span class='worse'>≠ " + n(L.expected) + "</span>"}</dd>`).join("")}</dl>` : ""}
+    ${b.stale ? `<p class="worse" style="margin:8px 0 0">The binaries are newer than the last bench check (rebuilt outside the page).</p>` : ""}
+    <p class="label" style="margin:8px 0 0">Builds MainEngine, -vnni and -avx512 and runs the bench of each (tools lane). Working tree: ${gitChip(c.git)}.</p>
+    <div class="row" style="margin-top:10px"><span class="label">expected <input id="bexp" type="number" value="${b.expected}" style="width:120px">
+      <button class="small ghost" data-act="setbench">set</button></span><button data-act="build">Build &amp; bench</button></div></div>`;
+}
+function suiteForm(c) {
+  const bins = (c.binaries || []).map((b) => b.name);
+  return `<form class="card" id="f-suite"><h2>Test suite</h2>
+    <div class="fg"><label>label<input name="name" required pattern="[A-Za-z0-9_]{1,40}" placeholder="e.g. se16_forcing"></label>
+    <label>suite${sel("suite", c.suites || [], "cb_losses.suite")}</label>
+    <label>engine build${sel("binary", bins, "MainEngine-avx512")}</label>
+    <label>node budgets<input name="budgets" value="25000,75000,150000"></label></div>
+    <label class="wide">engine options<input name="options" placeholder="empty = embedded nets and defaults, e.g. SE_MARGIN_X16=16"></label>
+    <input type="hidden" name="net" value="">
+    <div class="row" style="margin-top:12px"><span class="label">Deterministic (node budgets, 1 thread); results in the table below.</span><button type="submit">Add to queue</button></div>
+  </form>`;
+}
+const startAt = () => `<label>start at (optional)<input name="start_at" type="datetime-local"></label>`;
+
+// fill a form from a queued job: duplicate (new job) or edit (replace the waiting job)
+const FORM_FIELDS = {sprt: ["name", "binary", "mode", "time", "nodes", "elo0", "elo1", "threads", "book"],
+  spsa: ["name", "binary", "iterations", "time", "threads", "book", "start_from"],
+  train: ["net", "name", "l1", "epochs", "lr", "schedule", "warmup", "label_mode", "temperature", "train", "val"]};
+function linkSpsa(f, state, name, done) {
+  const note = f.querySelector(".linknote");
+  f.elements.from_spsa.value = state || "";
+  f.dataset.linked = state ? "1" : "";
+  note.hidden = !state;
+  if (state) note.innerHTML = `<b>Linked to the tuning run ${esc(name)}.</b> Engine 1 plays with its tuned values (rounded) against the
+    defaults, using the run's own engine copy. ${done ? "The run has finished: the SPRT starts as soon as the CPU is free."
+    : "The SPRT waits in the queue until the run has completed all its iterations; if the run ends early, the SPRT is cancelled."}
+    Engine 1 options below are added on top (usually empty). <a href="#" data-act="unlink">remove link</a>`;
+  f.elements.opts1.placeholder = state ? "optional extra options on top of the tuned values" : "the change under test, e.g. SE_MARGIN_X16=16 FORCING_LMP=1";
+}
+function fillForm(j, edit) {
+  UI.form[j.kind] = true;
+  location.hash = "#" + j.kind;
+  if (DATA) render(DATA);
+  setTimeout(() => {
+    const f = $("f-" + j.kind);
+    if (!f) return toast("this job type has no form", true);
+    for (const k of FORM_FIELDS[j.kind]) if (f.elements[k] && j[k] != null) f.elements[k].value = j[k];
+    if (j.kind === "sprt") {
+      f.elements.opts1.value = (j.opts1 || []).filter((o) => !o.startsWith("nodes=")).join(" ");
+      f.elements.opts2.value = (j.opts2 || []).filter((o) => !o.startsWith("nodes=")).join(" ");
+      f.dataset.mode = j.mode;
+    } else if (j.kind === "spsa") {
+      f.elements.extra.value = (j.extra || []).join(" "); setParams(f, j.only || []);
+    } else { f.elements.epochs.value = j.epochs; f.elements.resume.checked = !!j.resume; f.dataset.net = j.net; }
+    if (!edit) f.elements.name.value = j.name + "_2";
+    if (j.kind === "sprt") { syncPreset(); linkSpsa(f, j.from_spsa ? j.from_spsa.split("/").pop() : "", j.spsa_name || "", !!j.spsa_done); }
+    f.dataset.replace = edit ? j.id : "";
+    f.querySelector("button[type=submit]").textContent = edit ? "Save changes" : "Add to queue";
+    let note = f.querySelector(".editnote");
+    if (!note) { note = document.createElement("div"); note.className = "editnote"; f.insertBefore(note, f.children[1]); }
+    note.innerHTML = edit ? `Editing the waiting job <b>${esc(j.name)}</b> (the engine build is copied again on save). <a href="#" data-act="canceledit" data-form="${f.id}">cancel edit</a>`
+      : `Copy of <b>${esc(j.name)}</b>: change what you need and add it to the queue.`;
+    f.scrollIntoView({behavior: "smooth", block: "center"});
+  }, 50);
+}
+function resetForm(f) {
+  f.dataset.replace = "";
+  if (f.id === "f-sprt" && f.elements.from_spsa) linkSpsa(f, "", "", false);
+  const note = f.querySelector(".editnote"); if (note) note.remove();
+  f.querySelector("button[type=submit]").textContent = "Add to queue";
+}
+async function submitForm(f, path) {
+  const d = formData(f);
+  if (d.start_at) d.not_before = new Date(d.start_at).getTime() / 1000;
+  delete d.start_at;
+  if (f.dataset.replace) d.replace = f.dataset.replace;
+  const r = await api(path, d);
+  if (r && r.ok) {
+    if (f.elements.name) f.elements.name.value = "";
+    if (f.elements.resume) f.elements.resume.checked = false;
+    if (f.id === "f-spsa") setParams(f, []);
+    resetForm(f);
+    const k = f.id.replace("f-", "");
+    if (k === "suite") UI.suiteOpen = false; else UI.form[k] = false;
+    render(DATA);
+  }
+}
+
+// browser notification when a job ends
+let notifyPrev = null;
+function notifyJobs(st) {
+  const run = new Map();
+  for (const j of st.jobs || []) if (j.running) run.set(j.id, j);
+  for (const j of (st.control && st.control.queue) || []) if (j.state === "running") run.set(j.id, j);
+  if (notifyPrev && "Notification" in window && Notification.permission === "granted") {
+    for (const [id, j] of notifyPrev) if (!run.has(id)) {
+      const done = (st.jobs || []).find((x) => x.id === id) || ((st.control && st.control.queue) || []).find((x) => x.id === id) || j;
+      const res = done.result ? " · " + done.result : "";
+      const elo = done.last ? ` · Elo ${done.last.elo.toFixed(1)} ± ${done.last.err.toFixed(1)}` : done.final ? ` · Elo ${done.final.elo.toFixed(1)}` : "";
+      new Notification(`DarkHorse: ${(done.kind || "job").toUpperCase()} ${done.name} ended`, {body: `${res}${elo}`.replace(/^ · /, "") || "finished"});
+    }
+  }
+  notifyPrev = run;
+}
+
+// ---------- tabs ----------
+let DATA = null;
+const KINDS = {sprt: "SPRT", spsa: "Tuning", train: "Training"};
+UI.sel = {};
+UI.form = {};  // kind -> the "new job" form is open
+// build a tab's static part (forms) once; later refreshes only update the dynamic parts
+function skeleton(key, html, bind) {
+  const app = $("app");
+  if (app.dataset.key === key) return false;
+  app.dataset.key = key;
+  app.innerHTML = html;
+  if (bind) bind();
+  return true;
+}
+function lfForm(f) {
+  if (!f || f.dataset.lf) return;
+  f.dataset.lf = "1";
+  const grid = f.querySelector(".fg");
+  if (!grid) return;
+  grid.classList.add("lf");
+  // long fields (outside the grid) move into it, each on its own row
+  for (const w of [...f.querySelectorAll(":scope > label.wide")]) grid.appendChild(w);
+  for (const lab of grid.querySelectorAll(":scope > label")) {
+    const t = [...lab.childNodes].find((x) => x.nodeType === 3 && x.textContent.trim());
+    if (t) { const sp = document.createElement("span"); sp.className = "lt"; sp.textContent = t.textContent.trim(); lab.replaceChild(sp, t); }
+  }
+  const pre = f.querySelector("label.preset");
+  if (pre) {
+    pre.classList.remove("preset");
+    const nameLab = f.elements.name && f.elements.name.closest("label");
+    if (nameLab && nameLab.parentNode === grid) nameLab.after(pre); else grid.prepend(pre);
+    const t = [...pre.childNodes].find((x) => x.nodeType === 3 && x.textContent.trim());
+    if (t) { const sp = document.createElement("span"); sp.className = "lt"; sp.textContent = t.textContent.trim(); pre.replaceChild(sp, t); }
+  }
+  // wide rows must start at column 1: put the normal fields first, then the wide ones
+  const normal = [...grid.querySelectorAll(":scope > label:not(.wide)")];
+  const wide = [...grid.querySelectorAll(":scope > label.wide")];
+  for (const x of normal.concat(wide)) grid.appendChild(x);
+}
+function full(html) { $("app").dataset.key = ""; $("app").innerHTML = html; }
+function jobControl(st, j) {
+  if (!st.control || !j) return "";
+  const what = {sprt: "the match tool and its engines", spsa: "the tuning run and its current match",
+                train: "the training; the last finished epoch is saved, resume continues from it"}[j.kind];
+  if (j.running && j.kind !== "spsa")
+    return `<div class="card"><h2>${esc(j.name)}</h2><div class="label">Stops ${what}. The queue then starts the next job of this lane.</div>
+      <div class="vactions"><button class="danger" data-act="stop" data-pid="${j.pid}" data-name="${esc(j.name)}">Stop ${esc(j.name)}</button></div></div>`;
+  if (j.kind === "spsa") {
+    // the state file name; the variable "st" (status data) is shadowed here on purpose
+    const stf = (j.state || "").split("/").pop(), done = !j.running && j.finished;
+    const linked = ((stf && DATA.control.queue) || []).filter((x) => x.kind === "sprt" && x.from_spsa && x.from_spsa.endsWith("/" + stf) && x.state === "queued");
+    const verify = `<div class="card"><h2>Verify</h2><div class="label">${j.running
+        ? "Queue an SPRT of the tuned values against the defaults; it starts automatically when this run has finished."
+        : "SPRT of the tuned values against the defaults."}${linked.length ? `<br>Waiting: ${linked.map((x) => esc(x.name)).join(", ")}` : ""}</div>
+      <div class="vactions"><button class="ghost" data-act="sprtfromspsa" data-state="${esc(stf)}" data-name="${esc(j.name)}" data-done="${done ? 1 : 0}">Create SPRT from this run</button></div></div>`;
+    if (j.running)
+      return `<div class="card"><h2>${esc(j.name)}</h2><div class="label">Stops ${what}. The queue then starts the next job of this lane.</div>
+        <div class="vactions"><button class="danger" data-act="stop" data-pid="${j.pid}" data-name="${esc(j.name)}">Stop ${esc(j.name)}</button></div></div>` + verify;
+    return verify;
+  }
+  if (j.kind === "train")
+    return `<div class="card"><h2>${esc(j.name)}</h2><div class="label">Training ended. Resume queues it again with --resume.</div>
+      <div class="vactions"><button data-act="resume-p" data-pid="${j.pid}">Resume training</button></div></div>`;
+  return `<div class="card"><h2>${esc(j.name)}</h2><div class="label">This job has ended.</div></div>`;
+}
+function noneCard(st, kind) {
+  const q = ((st.control && st.control.queue) || []).filter((x) => x.kind === kind && x.state === "queued");
+  let h = `<div class="card"><h2>No ${{sprt: "SPRT", spsa: "tuning run", train: "training"}[kind]} running</h2>`;
+  if (kind === "sprt" && st.catalog) {
+    const last = (st.catalog.history.sprt || []).find((x) => x.result !== "running");
+    if (last) h += `<div class="label">Last SPRT: <b>${esc(last.name.replace(/_sprt(_[a-z0-9]+)?$/i, ""))}</b>
+      <span class="res res-${esc(last.result)}">${esc(last.result)}</span> ${last.last.elo > 0 ? "+" : ""}${last.last.elo.toFixed(1)} ± ${last.last.err.toFixed(1)},
+      ${n(last.last.games)} games, ended ${esc(date(last.ended))} (all results: <a href="#history">History</a>)</div>`;
+  } else if (kind === "spsa" && st.catalog) {
+    const last = (st.catalog.history.spsa || [])[0];
+    if (last) h += `<div class="label">Last tuning run: <b>${esc(last.name)}</b>, ${n(last.k)} / ${n(last.iterations)} iterations, ${esc(date(last.ended))}</div>`;
+  }
+  if (q.length) h += `<div class="label" style="margin-top:8px">${q.length} waiting in the queue: ${q.map((x) => esc(x.name)).join(", ")}</div>`;
+  return h + `</div>`;
+}
+function renderKind(st, kind) {
+  const jobs = (st.jobs || []).filter((x) => x.kind === kind);
+  let j = jobs.find((x) => x.id === UI.sel[kind]) || jobs[0];
+  const ctl = !!st.control;
+  const form = ctl ? {sprt: sprtForm, spsa: spsaForm, train: trainForm}[kind](st.control) : "";
+  skeleton("kind:" + kind + (ctl ? "" : ":ro"), ctl
+    ? `<div class="layout"><aside class="side" id="kside"></aside><div class="maincol"><div id="kview"></div><div id="kform" hidden>${form}</div></div></div>`
+    : `<div id="kview"></div>`, () => {
+      if (!ctl) return;
+      const f = $("kform").querySelector("form");
+      lfForm(f);
+      if (kind === "spsa") syncParams(f);
+      if (kind === "sprt") f.dataset.mode = "time";
+      f.addEventListener("submit", (e) => { e.preventDefault(); submitForm(e.target, "/api/queue/" + kind); });
+    });
+  let v = "";
+  if (jobs.length > 1)
+    v += `<div class="pills">${jobs.map((x) => `<a href="#" data-sel="${kind}:${x.id}" class="${x === j ? "on" : ""}"><span class="dot ${x.running ? "live" : ""}"></span>${esc(x.name)}</a>`).join("")}</div>`;
+  v += j ? ({sprt: renderSprt, spsa: renderSpsa, train: renderTrain})[kind](j) : noneCard(st, kind);
+  const open = ctl && UI.form[kind];
+  $("kview").innerHTML = v;
+  $("kview").hidden = open;
+  if (ctl) {
+    $("kform").hidden = !open;
+    const word = {sprt: "SPRT", spsa: "tuning run", train: "training run"}[kind];
+    const create = open
+      ? `<div class="card"><h2>New ${word}</h2><div class="label">Fill in the options on the right and add it to the queue.</div>
+          <div class="vactions"><button class="ghost" data-act="closeform" data-kind="${kind}">← Back to the overview</button></div></div>`
+      : `<div class="card create"><button data-act="openform" data-kind="${kind}">+ Create new ${word}</button></div>`;
+    $("kside").innerHTML = create + (open ? "" : jobControl(st, j));
+  }
+  document.title = (j ? (kind === "sprt" ? `${j.last ? "LLR " + j.last.llr.toFixed(2) : "SPRT"} · ${j.name}` : kind === "spsa" ? `Tuning ${j.k}/${j.iterations}` : `Training ${j.name}`) : KINDS[kind]) + " · DarkHorse";
+}
+function renderQueueTab(st) {
+  full(queueHtml(st));
+  document.title = "Queue · DarkHorse";
+}
+function renderNetsTab(st) {
+  skeleton("nets", `<div class="row" style="margin-bottom:14px"><span></span><button id="suitebtn" data-act="opensuite">+ Run the test suite</button></div>
+    <div id="nform" hidden><div style="margin-bottom:18px">${suiteForm(st.control)}</div></div><div id="nview"></div>`, () => {
+    $("f-suite").addEventListener("submit", (e) => { e.preventDefault(); submitForm(e.target, "/api/queue/suite"); });
+    lfForm($("f-suite"));
+  });
+  $("nform").hidden = !UI.suiteOpen;
+  $("suitebtn").textContent = UI.suiteOpen ? "Close the test suite form" : "+ Run the test suite";
+  $("suitebtn").className = UI.suiteOpen ? "ghost" : "";
+  $("nview").innerHTML = renderNets(st);
+}
+function renderMachineTab(st) {
+  skeleton("machine", `<div id="mview"></div><div class="grid2"><div id="mbuild"></div><div></div></div>`);
+  $("mview").innerHTML = renderMachine(st);
+  if (!$("mbuild").contains(document.activeElement)) $("mbuild").innerHTML = buildCard(st.control);
+}
+function render(st) {
+  DATA = st;
+  for (const k in charts) delete charts[k];
+  const jobs = st.jobs || [], ctl = !!st.control;
+  const live = (k) => jobs.some((x) => x.kind === k && x.running);
+  const tabs = [{id: "run", label: "Data run", live: st.state === "running"}];
+  for (const k of Object.keys(KINDS))
+    if (ctl || jobs.some((x) => x.kind === k)) tabs.push({id: k, label: KINDS[k], live: live(k)});
+  if (ctl) {
+    const nq = (st.control.queue || []).filter((x) => x.state === "queued").length;
+    tabs.push({id: "queue", label: "Queue" + (nq ? ` (${nq})` : "")});
+  }
+  if (st.catalog) tabs.push({id: "history", label: "History"}, {id: "nets", label: "Network"}, {id: "machine", label: "Machine"});
+  notifyJobs(st);
+  let cur = location.hash.slice(1) || "run";
+  const m = cur.match(/^(sprt|spsa|train)-(\d+)$/);  // old links to a single job
+  if (m) { UI.sel[m[1]] = cur; cur = m[1]; }
+  if (cur === "control") cur = "queue";
+  const nm = cur.match(/^(sprt|spsa|train)\/new$/);  // direct link to the form
+  if (nm && ctl) { UI.form[nm[1]] = true; cur = nm[1]; history.replaceState(null, "", "#" + cur); }
+  if (!tabs.some((t) => t.id === cur)) cur = "run";
+  $("tabs").innerHTML = tabs.map((t) => `<a href="#${t.id}" class="${t.id === cur ? "on" : ""}">${t.live != null ? `<span class="dot ${t.live ? "live" : ""}"></span>` : ""}${esc(t.label)}</a>`).join("");
+  // keep focus + caret of a search field across the refresh
+  const fe = document.activeElement, fid = fe && fe.id && $("app").contains(fe) ? fe.id : null, fsel = fid && fe.selectionStart;
+  const age = Date.now() / 1000 - st.updated;
+  $("updated").innerHTML = "updated " + esc(new Date(st.updated * 1000).toLocaleString("en-GB")) +
+    (age > 180 && st.running ? ` <span class="stale">(${Math.round(age / 60)} min old: status writer not running?)</span>` : "");
+  // opened from disk: no controls; point to the control page
+  $("hint").innerHTML = ctl ? "" : `Read-only view (opened as a file). Buttons, forms and the job queue:
+    <a href="http://localhost:8765/${location.hash}">http://localhost:8765</a>`;
+  if (cur !== "run") $("badge").style.display = "none";
+  if (KINDS[cur]) renderKind(st, cur);
+  else if (cur === "queue") renderQueueTab(st);
+  else if (cur === "nets") renderNetsTab(st);
+  else if (cur === "machine") renderMachineTab(st);
+  else if (cur === "history") { full(renderHistory(st)); document.title = "History · DarkHorse"; }
+  else {
+    const thr0 = st.throttle || {};
+    const idle = st.state === "running" && thr0.active === 0;  // throttle runs no engine (match tool / games)
+    const shown = idle ? "idle" : st.state;
+    const cls = idle ? "s-paused" : {running: "s-running", PAUSED: "s-paused", FINISHED: "s-finished"}[st.state] || "s-stopped";
+    $("badge").className = "badge " + cls; $("badge").textContent = shown; $("badge").style.display = "";
+    document.title = `${shown} · ${big(st.generated)} / ${big(st.total)} · DarkHorse`;
+    const paused = st.state === "PAUSED";
+    let c;
+    if (paused)
+      c = `<div class="label">Generation is paused by hand (CPU free).</div>
+        <div class="vactions"><button data-act="resume">Resume generation</button></div>`;
+    else if (idle)
+      c = `<div class="label">No positions are generated right now: the throttle runs 0 of ${thr0.max ?? 16} engines
+        (${esc(thr0.reason || "CPU busy")}). It starts again by itself when the CPU is free.</div>
+        <div class="vactions"><button class="ghost small" data-act="pause">Keep it off afterwards (pause)</button></div>`;
+    else
+      c = `<div class="label">Generating with ${thr0.active ?? "?"} of ${thr0.max ?? 16} engines. Pause frees the CPU; the throttle keeps running.</div>
+        <div class="vactions"><button class="ghost" data-act="pause">Pause generation</button></div>`;
+    if (ctl) full(`<div class="layout"><aside class="side"><div class="card"><h2>Data run</h2>${c}</div></aside><div class="maincol">${renderRun(st)}</div></div>`);
+    else full(renderRun(st));
+  }
+  if (fid && $(fid)) { const el = $(fid); el.focus(); try { el.setSelectionRange(fsel, fsel); } catch (e) {} }
+}
+// SPRT presets: fill time/nodes and bounds; the menu follows manual changes ("custom" if none matches)
+function syncPreset() {
+  const f = $("f-sprt"), sel = $("sprt-preset");
+  if (!f || !sel) return;
+  const match = Object.entries(PRESETS).find(([k, v]) => Object.entries(v).every(([kk, vv]) => String(f.elements[kk].value) === String(vv)));
+  let opt = sel.querySelector('option[value="custom"]');
+  if (!match && !opt) { opt = document.createElement("option"); opt.value = "custom"; opt.textContent = "custom"; sel.appendChild(opt); }
+  sel.value = match ? match[0] : "custom";
+}
+document.addEventListener("input", (e) => { if (e.target.form && e.target.form.id === "f-sprt" && e.target.id !== "sprt-preset") syncPreset(); });
+document.addEventListener("change", (e) => {
+  if (e.target.form && e.target.form.id === "f-sprt" && e.target.id !== "sprt-preset") { syncPreset(); return; }
+  if (e.target.id !== "sprt-preset" || !PRESETS[e.target.value]) return;
+  const f = $("f-sprt"), v = PRESETS[e.target.value];
+  for (const k in v) f.elements[k].value = v[k];
+  f.dataset.mode = v.mode;
+});
+// search fields of the History / Nets / SPSA tabs
+document.addEventListener("input", (e) => {
+  const id = e.target.id, map = {histq: "histq", histr: "histr", netq: "netq", netk: "netk", spsaq: "spsaq"};
+  if (map[id]) { UI[map[id]] = e.target.value; render(DATA); }
+});
+addEventListener("hashchange", () => DATA && render(DATA));
+// a click on a main tab always opens its overview (closes "create new" forms, also on the active tab)
+$("tabs").addEventListener("click", (e) => {
+  if (!e.target.closest("a")) return;
+  for (const k in UI.form) {
+    if (UI.form[k]) { const f = $("f-" + k); if (f) resetForm(f); }
+    UI.form[k] = false;
+  }
+  UI.suiteOpen = false;
+  setTimeout(() => DATA && render(DATA), 0);  // the active tab has no hashchange
+});
+document.addEventListener("click", (e) => {
+  const hs = e.target.closest && e.target.closest("[data-hsort]");
+  if (hs) {
+    const k = hs.dataset.hsort;
+    // first click: names A-Z, results H1 first, everything else largest / newest first
+    UI.hsort = UI.hsort.key === k ? {key: k, dir: -UI.hsort.dir} : {key: k, dir: k === "name" || k === "result" ? 1 : -1};
+    render(DATA);
+    return;
+  }
+  const sp = e.target.closest && e.target.closest("[data-sel]");
+  if (sp) { e.preventDefault(); const [k, id] = sp.dataset.sel.split(":"); UI.sel[k] = id; render(DATA); return; }
+  const t = e.target.closest && e.target.closest("[data-toggle]");
+  if (t) { e.preventDefault(); const r = t.dataset.toggle; UI.open.has(r) ? UI.open.delete(r) : UI.open.add(r); render(DATA); return; }
+  const a = e.target.closest && e.target.closest("[data-sort]");
+  if (a) { e.preventDefault(); spsaSort = a.dataset.sort; render(DATA); }
+});
+
+// ---------- theme switch ----------
+function applyTheme(t) {
+  if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+  try { localStorage.setItem("dh-theme", t); } catch (e) {}
+  document.querySelectorAll("[data-theme-set]").forEach((b) => b.classList.toggle("on", b.dataset.themeSet === t));
+}
+(() => { let t = "auto"; try { t = localStorage.getItem("dh-theme") || "auto"; } catch (e) {} applyTheme(t); })();
+document.addEventListener("click", (e) => {
+  const b = e.target.closest && e.target.closest("[data-theme-set]");
+  if (b) applyTheme(b.dataset.themeSet);
+});
+
+function load() {
+  const old = $("data");
+  if (old) old.remove();
+  const s = document.createElement("script");
+  s.id = "data";
+  s.src = "status.js?t=" + Date.now();
+  s.onload = () => { if (window.DH_STATUS) render(window.DH_STATUS); };
+  s.onerror = () => { $("app").innerHTML = `<div class="card err">status.js not found next to this page.</div>`; };
+  document.body.appendChild(s);
+}
+load();
+// served by control_server.py: refresh every 15 s, else (file on disk) every 60 s
+setInterval(load, location.protocol.startsWith("http") ? 15000 : 60000);
+</script>
+</body>
+</html>

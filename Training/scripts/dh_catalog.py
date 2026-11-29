@@ -1,0 +1,536 @@
+"""Data for the control page beyond the live status (used by control_server.py):
+SPRT/SPSA history, the net catalogue with cached offline evaluations, test-suite results,
+the last build + bench, git state and a machine monitor (CPU per job, GPU, RAM, disk).
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+
+import run_status as rs
+
+ROOT = "/home/leaguerobin/DarkHorse"
+TRAIN = os.path.join(ROOT, "Training")
+NETS = os.path.join(TRAIN, "Networks")
+EVAL_CACHE = os.path.join(TRAIN, "net_eval_cache.json")
+SUITE_RESULTS = os.path.join(TRAIN, "testsuite_results.json")
+BUILD_STATUS = os.path.join(TRAIN, "build_status.json")
+BENCH_EXPECTED = os.path.join(TRAIN, "bench_expected.txt")
+DEFAULT_VAL = "/mnt/c/TrainingData/new.val.children.samples"
+EMBEDDED = {"policy": "policy_500M_40ep.quant", "value": "value2048_1B40.quant"}
+# loadable sizes of .quant files: Network<1024,32,32,128,128> policy, Network<2048,32,32,1,128> value
+SIZES = {5443584: "policy", 9548288: "value"}
+
+
+def read_json(path, default):
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=1)
+    os.replace(tmp, path)
+
+
+# ---------------- git ----------------
+def git_state():
+    try:
+        head = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"], capture_output=True,
+                              text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no", "--",
+                                "Checkers"], capture_output=True, text=True, timeout=10).stdout.rstrip()
+        return dict(commit=head, dirty=bool(dirty), changed=[l[3:] for l in dirty.splitlines()][:20])
+    except (OSError, subprocess.SubprocessError):
+        return dict(commit="?", dirty=False, changed=[])
+
+
+# ---------------- SPRT history ----------------
+_hist_cache = {}
+
+
+def sprt_log(path):
+    st = os.stat(path)
+    key = (st.st_mtime, st.st_size)
+    c = _hist_cache.get(path)
+    if c and c[0] == key:
+        return c[1]
+    r = dict(name=os.path.basename(path)[:-4], log=path, ended=st.st_mtime, opts1=[], opts2=[], book="",
+             time="", elo0=None, elo1=None, last=None, result=None)
+    try:
+        with open(path, errors="ignore") as f:
+            for line in f:
+                if line.startswith("Engine 1 options:") or line.startswith("Engine 2 options:"):
+                    toks = line.split(":", 1)[1].split()
+                    opts = [f"{toks[i].lstrip('-')}={toks[i + 1]}" for i in range(0, len(toks) - 1, 2)]
+                    r["opts1" if line.startswith("Engine 1") else "opts2"] = opts
+                elif line.startswith("OpeningBook:"):
+                    r["book"] = os.path.basename(line.split(":", 1)[1].strip())
+                elif line.startswith("Time:"):
+                    r["time"] = line.split(":", 1)[1].strip()
+                elif line.startswith("SPRT:"):
+                    m = re.search(r"elo0 ([-\d.]+) elo1 ([-\d.]+)", line)
+                    if m:
+                        r["elo0"], r["elo1"] = float(m.group(1)), float(m.group(2))
+                elif "games" in line:
+                    m = rs.GAMES_RE.search(line)
+                    if m:
+                        g = m.groups()
+                        r["last"] = dict(games=int(g[0]), elo=float(g[5]), err=float(g[6]), llr=float(g[7]),
+                                         lo=float(g[8]), hi=float(g[9]))
+                        if line.startswith("Final"):
+                            r["result"] = "H1" if float(g[7]) >= float(g[9]) else "H0" if float(g[7]) <= float(g[8]) else "stopped"
+    except OSError:
+        pass
+    _hist_cache[path] = (key, r)
+    return r
+
+
+def history(running_logs):
+    rows = []
+    for p in glob.glob(os.path.join(TRAIN, "*sprt*.log")):
+        r = dict(sprt_log(p))
+        if r["last"] is None:
+            continue
+        if not r["result"]:
+            r["result"] = "running" if p in running_logs else "stopped"
+        rows.append(r)
+    rows.sort(key=lambda r: -r["ended"])
+    spsa = []
+    for p in glob.glob(os.path.join(TRAIN, "spsa*_state.json")):
+        d = read_json(p, None)
+        if not d:
+            continue
+        a = d.get("args", {})
+        spsa.append(dict(name=os.path.basename(p).replace("_state.json", ""), state=p, k=d.get("k", 0),
+                         iterations=a.get("iterations"), time=a.get("time"), book=os.path.basename(a.get("book") or ""),
+                         engine=a.get("engine"), ended=os.path.getmtime(p),
+                         tuned=sum(1 for x in d.get("params", []) if x.get("tune") and x.get("c_end", 0) > 0)))
+    spsa.sort(key=lambda r: -r["ended"])
+    return dict(sprt=rows, spsa=spsa)
+
+
+# ---------------- nets ----------------
+def net_kind(path):
+    try:
+        return SIZES.get(os.path.getsize(path), "other")
+    except OSError:
+        return "other"
+
+
+TB_CACHE = os.path.join(TRAIN, "tb_cache2.json")  # per epoch: loss, mae, sign_acc, value_acc, value_regret, bias
+LIGHTNING = os.path.join(TRAIN, "lightning_logs")
+VENV_PY = "/home/leaguerobin/training/bin/python"
+_hash_cache = {}
+VALUE_KEYS = ("val_loss", "mae_cp", "sign_acc", "value_acc", "value_regret", "bias")
+
+
+def file_hash(p):
+    import hashlib
+    st = os.stat(p)
+    key = (st.st_mtime, st.st_size)
+    c = _hash_cache.get(p)
+    if c and c[0] == key:
+        return c[1]
+    h = hashlib.sha1(open(p, "rb").read()).hexdigest()
+    _hash_cache[p] = (key, h)
+    return h
+
+
+def val_losses(runs):
+    """{run_full: [[epoch, val_loss, mae_cp], ...]} from TensorBoard, re-read only when the events change"""
+    cache = read_json(TB_CACHE, {})
+    stale = []
+    for r in runs:
+        ev = glob.glob(os.path.join(LIGHTNING, r, "**", "events.*"), recursive=True)
+        if not ev:
+            continue
+        key = max(os.path.getmtime(f) for f in ev)
+        if (cache.get(r) or {}).get("key") != key:
+            stale.append((r, key))
+    if stale:
+        try:
+            res = subprocess.run([VENV_PY, os.path.join(TRAIN, "scripts", "tb_scalars.py")] +
+                                 [os.path.join(LIGHTNING, r) for r, _ in stale],
+                                 capture_output=True, text=True, timeout=300)
+            data = json.loads(res.stdout or "{}")
+            for r, key in stale:
+                cache[r] = dict(key=key, epochs=data.get(r, []))
+            write_json(TB_CACHE, cache)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            print(time.strftime("%F %T"), "tb_scalars failed:", e, flush=True)
+    return {r: (cache.get(r) or {}).get("epochs", []) for r in runs}
+
+
+_metric_cache = {}        # run -> (events mtime, read time, data)
+_metric_busy = set()
+_metric_lock = threading.Lock()
+
+
+def _read_metrics(run_full, d, key):
+    try:
+        r = subprocess.run([VENV_PY, os.path.join(TRAIN, "scripts", "tb_scalars.py"), "--all", d],
+                           capture_output=True, text=True, timeout=600)
+        data = json.loads(r.stdout or "{}").get(run_full, {})
+    except (OSError, subprocess.SubprocessError, ValueError):
+        data = None
+    with _metric_lock:
+        if data is not None:
+            _metric_cache[run_full] = (key, time.time(), data)
+        _metric_busy.discard(run_full)
+
+
+def train_metrics(run_full):
+    """all val/ scalars of one training run per epoch. Reading the event files takes up to a
+    minute, so it runs in a background thread: the cached values come back at once
+    (refreshed when the files changed, at most every 10 min; validation runs once per epoch)."""
+    if not re.match(r"^[\w.\-]+$", run_full or ""):
+        return {}
+    d = os.path.join(LIGHTNING, run_full)
+    ev = glob.glob(os.path.join(d, "**", "events.*"), recursive=True)
+    if not ev:
+        return {}
+    key = max(os.path.getmtime(f) for f in ev)
+    with _metric_lock:
+        c = _metric_cache.get(run_full)
+        stale = not c or (c[0] != key and time.time() - c[1] > 600)
+        if stale and run_full not in _metric_busy:
+            _metric_busy.add(run_full)
+            threading.Thread(target=_read_metrics, args=(run_full, d, key), daemon=True).start()
+        return {"metrics": c[2] if c else None, "loading": run_full in _metric_busy, "read": c[1] if c else None}
+
+
+def nets():
+    """runs in Training/Networks (grouped by run prefix) + the embedded nets"""
+    cache = read_json(EVAL_CACHE, {})
+    runs = {}
+    for p in glob.glob(os.path.join(NETS, "*.quant")):
+        m = re.match(r"(.+)_(\d+)\.quant$", os.path.basename(p))
+        run, ep = (m.group(1), int(m.group(2))) if m else (os.path.basename(p)[:-6], -1)
+        runs.setdefault(run, []).append((ep, p))
+    out = []
+    for run, files in runs.items():
+        files.sort()
+        kind = net_kind(files[-1][1])
+        out.append(dict(run=run, kind=kind, mtime=max(os.path.getmtime(p) for _, p in files),
+                        files=[dict(epoch=e, path=p, eval=(cache.get(p) or {}).get("metrics")) for e, p in files]))
+    # value nets: validation loss per epoch from the training's TensorBoard log
+    vl = val_losses([r["run"] for r in out if r["kind"] == "value"])
+    for r in out:
+        if r["kind"] == "value":
+            ep = {e[0]: e for e in vl.get(r["run"], [])}
+            for f in r["files"]:
+                e = ep.get(f["epoch"])
+                if e:
+                    for k, v in zip(VALUE_KEYS, e[1:]):
+                        f[k] = v
+    for kind, f in EMBEDDED.items():
+        p = os.path.join(ROOT, f)
+        if os.path.exists(p):
+            entry = dict(epoch=-1, path=p, eval=(cache.get(p) or {}).get("metrics"))
+            same = None  # the identical file in Networks: the embedded net's run and epoch
+            try:
+                h, size = file_hash(p), os.path.getsize(p)
+                for r in out:
+                    for x in r["files"]:
+                        if os.path.getsize(x["path"]) == size and file_hash(x["path"]) == h:
+                            same = (r["run"], x)
+                            break
+                    if same:
+                        break
+            except OSError:
+                pass
+            if same:
+                entry["same_as"] = f"{same[0]}, epoch {same[1]['epoch']}"
+                for k in VALUE_KEYS:
+                    if k in same[1]:
+                        entry[k] = same[1][k]
+                if not entry["eval"]:
+                    entry["eval"] = same[1]["eval"]
+            out.append(dict(run=f[:-6] + " (embedded)", kind=kind, mtime=os.path.getmtime(p), embedded=True,
+                            files=[entry]))
+    out.sort(key=lambda r: (not r.get("embedded"), -r["mtime"]))
+    return out
+
+
+def parse_policy_eval(text):
+    for line in text.splitlines():
+        if line.startswith("policy_eval"):
+            t = line.split()[1:]
+            out = {}
+            for k, v in zip(t[0::2], t[1::2]):
+                try:
+                    out[k] = float(v)
+                except ValueError:
+                    pass
+            return out or None
+    return None
+
+
+def parse_value_eval(text):
+    for line in text.splitlines():
+        if line.startswith("value_eval"):
+            t = line.split()[1:]
+            out = {}
+            for k, v in zip(t[0::2], t[1::2]):
+                try:
+                    out[k] = float(v)
+                except ValueError:
+                    pass
+            return out or None
+    return None
+
+
+# ---------------- automatic evaluation of every loadable net ----------------
+ENGINE_BIN = os.path.join(ROOT, "cmake-build-debug", "MainEngine-avx512")
+auto_state = {"current": None, "pending": 0, "done": 0}
+
+
+def pending_evals():
+    """loadable nets without a current result (file changed or never evaluated), newest first;
+    files younger than 60 s are skipped (a training may still be writing them)"""
+    cache = read_json(EVAL_CACHE, {})
+    out = []
+    now = time.time()
+    for r in nets():
+        if r["kind"] not in ("policy", "value"):
+            continue
+        for f in r["files"]:
+            p = f["path"]
+            try:
+                mt = os.path.getmtime(p)
+            except OSError:
+                continue
+            c = cache.get(p)
+            if now - mt < 60 or (c and abs(c.get("mtime", 0) - mt) < 1 and c.get("val") == DEFAULT_VAL and c.get("metrics")):
+                continue
+            out.append((not r.get("embedded"), -mt, p, r["kind"], mt))
+    out.sort()
+    return [(p, k, mt) for _, _, p, k, mt in out]
+
+
+def evaluate_file(path, kind, mtime):
+    """engine int8 evaluation on the common validation set, lowest CPU priority"""
+    if kind == "policy":
+        cmd = [ENGINE_BIN, "--policy_file", path, "--policy_scale", "2.24", "--policy_eval", DEFAULT_VAL]
+    else:
+        cmd = [ENGINE_BIN, "--value_file", path, "--value_regret", DEFAULT_VAL]
+    r = subprocess.run(["nice", "-n", "19"] + cmd, capture_output=True, text=True, timeout=1800)
+    m = parse_policy_eval(r.stdout) if kind == "policy" else parse_value_eval(r.stdout)
+    cache = read_json(EVAL_CACHE, {})
+    cache[path] = dict(mtime=mtime, val=DEFAULT_VAL, kind=kind, metrics=m, when=time.time(), auto=True,
+                       error=None if m else (r.stderr or r.stdout)[-300:])
+    write_json(EVAL_CACHE, cache)
+    return m
+
+
+def auto_eval_loop():
+    while True:
+        try:
+            todo = pending_evals()
+            auto_state["pending"] = len(todo)
+            if not todo:
+                auto_state["current"] = None
+                time.sleep(60)
+                continue
+            p, k, mt = todo[0]
+            auto_state["current"] = p
+            evaluate_file(p, k, mt)
+            auto_state["done"] += 1
+        except Exception as e:
+            print(time.strftime("%F %T"), "auto eval error:", e, flush=True)
+            auto_state["current"] = None
+            time.sleep(60)
+
+
+def store_eval(path, val, logtext):
+    m = parse_policy_eval(logtext)
+    if not m:
+        return False
+    cache = read_json(EVAL_CACHE, {})
+    cache[path] = dict(mtime=os.path.getmtime(path) if os.path.exists(path) else 0, val=val, metrics=m,
+                       when=time.time())
+    write_json(EVAL_CACHE, cache)
+    return True
+
+
+# ---------------- test suite ----------------
+def parse_suite(text):
+    rows = []
+    for line in text.splitlines():
+        m = re.match(r"\s*(\d+)k nodes: solved (\d+)/(\d+) \(loss <= \d+\), mean loss ([\d.]+)", line)
+        if m:
+            rows.append(dict(budget=int(m.group(1)) * 1000, solved=int(m.group(2)), total=int(m.group(3)),
+                             mean_loss=float(m.group(4))))
+    return rows
+
+
+def store_suite(job, logtext):
+    res = read_json(SUITE_RESULTS, [])
+    table = "\n".join(l for l in logtext.splitlines() if not l.startswith("Traceback"))[-6000:]
+    res.append(dict(name=job["name"], options=job.get("options", []), binary=job.get("binary"), when=time.time(),
+                    summary=parse_suite(logtext), text=table, git=job.get("git")))
+    write_json(SUITE_RESULTS, res[-200:])
+
+
+def suite_results():
+    return list(reversed(read_json(SUITE_RESULTS, [])))[:60]
+
+
+# ---------------- build ----------------
+def bench_expected():
+    try:
+        return int(open(BENCH_EXPECTED).read().strip())
+    except (OSError, ValueError):
+        return 1291231
+
+
+def store_build(job, logtext):
+    benches = {}
+    for m in re.finditer(r"== bench (\S+)\n(?:.*\n)*?bench nodes (\d+)", logtext):
+        benches[m.group(1)] = int(m.group(2))
+    ok_build = "BUILD OK" in logtext
+    exp = bench_expected()
+    write_json(BUILD_STATUS, dict(when=time.time(), build_ok=ok_build, benches=benches, expected=exp,
+                                  bench_ok=ok_build and bool(benches) and all(v == exp for v in benches.values()),
+                                  git=job.get("git"), log=job.get("log"), tail=logtext.splitlines()[-25:]))
+
+
+def build_status():
+    b = read_json(BUILD_STATUS, None)
+    out = dict(last=b, expected=bench_expected(), binaries={})
+    for name in ("MainEngine-avx512", "MainEngine-vnni", "MainEngine"):
+        p = os.path.join(ROOT, "cmake-build-debug", name)
+        if os.path.exists(p):
+            out["binaries"][name] = os.path.getmtime(p)
+    # binaries newer than the last bench: rebuilt outside the page, not checked
+    if b:
+        out["stale"] = any(t > b["when"] + 5 for t in out["binaries"].values())
+    return out
+
+
+# ---------------- machine monitor ----------------
+class Machine:
+    """CPU per process group (data run, jobs), GPU, RAM, disk; sampled every 5 s in a thread"""
+
+    def __init__(self, run_dir):
+        self.run_dir = run_dir
+        self.lock = threading.Lock()
+        self.prev = None
+        self.data = {}
+        self.history = []  # one sample per minute, last 3 h
+        self.ncpu = os.cpu_count() or 1
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    @staticmethod
+    def ticks():
+        """{pid: (pgid, ppid, cpu ticks incl. finished children)}, busy and total jiffies"""
+        out = {}
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+                out[int(pid)] = (int(f[2]), int(f[1]), sum(int(x) for x in f[11:15]))
+            except (OSError, IndexError, ValueError):
+                continue
+        c = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+        total = sum(c)
+        busy = total - c[3] - c[4]  # minus idle, iowait
+        return out, busy, total
+
+    def trees(self, jobs, procs):
+        """job name -> set of pids (the job and all its descendants; the data run = its group)"""
+        kids = {}
+        for pid, (pg, pp, t) in procs.items():
+            kids.setdefault(pp, []).append(pid)
+        out = {}
+        try:
+            g = int(open(os.path.join(self.run_dir, ".pgid")).read())
+            out["data run (generation)"] = {pid for pid, v in procs.items() if v[0] == g}
+        except (OSError, ValueError):
+            pass
+        for j in jobs:
+            if j.get("running") and j["pid"] in procs:
+                name = {"sprt": "SPRT ", "spsa": "SPSA ", "train": "training "}[j["kind"]] + j["name"]
+                tree, stack = set(), [j["pid"]]
+                while stack:
+                    p = stack.pop()
+                    if p not in tree:
+                        tree.add(p)
+                        stack += kids.get(p, [])
+                out[name] = tree
+        return out
+
+    @staticmethod
+    def gpu():
+        try:
+            r = subprocess.run(["/usr/lib/wsl/lib/nvidia-smi", "--query-gpu=name,utilization.gpu,memory.used,memory.total,"
+                                "temperature.gpu,power.draw,power.limit", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=10)
+            v = [x.strip() for x in r.stdout.strip().split("\n")[0].split(",")]
+            num = lambda x: float(x) if re.match(r"^[\d.]+$", x) else None
+            return dict(name=v[0], util=num(v[1]), mem_used=num(v[2]), mem_total=num(v[3]), temp=num(v[4]),
+                        power=num(v[5]), power_limit=num(v[6]))
+        except (OSError, subprocess.SubprocessError, IndexError):
+            return None
+
+    @staticmethod
+    def mem():
+        m = {}
+        for line in open("/proc/meminfo"):
+            k, v = line.split(":")
+            m[k] = int(v.split()[0]) * 1024
+        return dict(total=m["MemTotal"], available=m["MemAvailable"], swap_used=m["SwapTotal"] - m["SwapFree"])
+
+    @staticmethod
+    def disks():
+        out = []
+        for label, p in (("C: (training data)", "/mnt/c"), ("WSL (/home)", "/home")):
+            try:
+                u = shutil.disk_usage(p)
+                out.append(dict(label=label, path=p, total=u.total, used=u.used, free=u.free))
+            except OSError:
+                pass
+        return out
+
+    def loop(self):
+        """CPU per job = growth of the summed ticks of its process tree (finished children are
+        included through cutime of their parent, so short-lived match processes count fully)"""
+        last_hist = 0
+        while True:
+            try:
+                procs, busy, total = self.ticks()
+                jobs = rs.collect_jobs({})
+                cum = {name: sum(procs[p][2] for p in tree) for name, tree in self.trees(jobs, procs).items()}
+                if self.prev:
+                    pcum, pbusy, ptotal = self.prev
+                    dt = max(1, total - ptotal)
+                    groups = [dict(name=k, cpu=100 * self.ncpu * max(0, v - pcum.get(k, v)) / dt) for k, v in cum.items()]
+                    wsl = 100 * (busy - pbusy) / dt
+                    named = sum(g["cpu"] for g in groups)
+                    groups.append(dict(name="other WSL processes", cpu=max(0, wsl * self.ncpu - named)))
+                    groups.sort(key=lambda g: -g["cpu"])
+                    g = self.gpu()
+                    with self.lock:
+                        self.data = dict(updated=time.time(), ncpu=self.ncpu, groups=groups, wsl_cpu=wsl,
+                                         gpu=g, mem=self.mem(), disks=self.disks())
+                        if time.time() - last_hist >= 60:
+                            last_hist = time.time()
+                            self.history.append([time.time(), round(wsl, 1), g and g["util"], g and g["temp"]])
+                            self.history = self.history[-180:]
+                self.prev = (cum, busy, total)
+            except Exception as e:
+                print(time.strftime("%F %T"), "machine monitor error:", e, flush=True)
+            time.sleep(5)
+
+    def snapshot(self):
+        with self.lock:
+            return dict(self.data, history=list(self.history))

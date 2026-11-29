@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DarkHorse</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234359e8'/><text x='16' y='21' font-size='13' font-family='Arial' font-weight='800' fill='white' text-anchor='middle'>DH</text></svg>" />
+    <script>
+      // colour theme before the first paint (auto = follow Windows)
+      try {
+        const t = localStorage.getItem("dh-theme") || "auto";
+        const dark = t === "dark" || (t === "auto" && matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.classList.toggle("dark", dark);
+        const s = JSON.parse(localStorage.getItem("dh-style") || "{}");   // style lab choice
+        for (const k in s) if (s[k]) document.documentElement.setAttribute("data-" + k, s[k]);
+      } catch (e) {}
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.jsx"></script>
+  </body>
+</html>

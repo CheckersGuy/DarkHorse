@@ -18,6 +18,7 @@ later. Nothing is lost; the frozen workers just wait.
 While DIR/.paused exists (local_run.sh pause) the throttle does nothing. It exits when
 the process group is gone and resumes every engine it froze when it is terminated.
 Log: DIR/throttle.log (one line per change), state: DIR/throttle.state.
+DIR/.throttle_fixed (a number) overrides the automatic engine count while it exists.
 """
 import argparse
 import os
@@ -31,9 +32,15 @@ import time
 # WSL VM (vmwp/vmmem: CUDA of the WSL training shows up as 3D there). A game drives
 # the 3D engine even when the generation starves it of CPU (it then uses little CPU,
 # so the CPU measurement alone does not see it).
+# programs whose GPU use is no game: browsers (video, web pages, this dashboard), the
+# window manager and common desktop programs
+NOT_GAMES = ",".join(["chrome", "msedge", "msedgewebview2", "firefox", "brave", "opera", "vivaldi",
+                      "dwm", "explorer", "SearchHost", "StartMenuExperienceHost", "ShellExperienceHost",
+                      "TextInputHost", "Widgets", "Teams", "ms-teams", "Discord", "Spotify", "Code",
+                      "WindowsTerminal", "Slack", "Zoom", "obs64", "Photos", "vlc", "mpc-hc64"])
 PS_LOOP = ("while($true){ "
            "$c=(Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\").PercentProcessorTime; "
-           "$ex=@((Get-Process -Name vmwp,vmmem,vmmemWSL -ErrorAction SilentlyContinue).Id); "
+           "$ex=@((Get-Process -Name vmwp,vmmem,vmmemWSL," + NOT_GAMES + " -ErrorAction SilentlyContinue).Id); "
            "$g=0; foreach($e in (Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine)){ "
            "if($e.Name -like '*engtype_3D*' -and $e.Name -match 'pid_(\\d+)_' -and $ex -notcontains [int]$matches[1]){ $g+=$e.UtilizationPercentage } }; "
            "\"$c $g\"; Start-Sleep -Seconds 5 }")
@@ -189,6 +196,15 @@ def main():
             target = min(target, max(min(args.min_active, n), args.game_engines))
         if match_hold:
             target = 0                     # SPRT / SPSA / match running: freeze everything
+        # manual override (measurements): RUN_DIR/.throttle_fixed holds an engine count
+        # (an SPRT / tuning run still freezes everything: its timing must not be disturbed)
+        fixed = None
+        try:
+            fixed = max(0, min(n, int(open(os.path.join(args.run_dir, ".throttle_fixed")).read().strip())))
+            if not match_hold:
+                target = fixed
+        except (OSError, ValueError):
+            pass
         running = [p for p, s in procs if p not in frozen]
         if len(running) > target:
             for p in running[target - len(running):] if target < len(running) else []:
@@ -211,7 +227,7 @@ def main():
                     f"gpu3d {gv:.0f} % -> {target}/{n} engines running"
                     f"{' (match tool running)' if match_hold else ' (game: GPU 3D load)' if game_hold else ''}\n")
         if target != last_target:
-            why = ("match tool (SPRT/SPSA) running" if match_hold else
+            why = ("fixed (.throttle_fixed)" if fixed is not None else "match tool (SPRT/SPSA) running" if match_hold else
                    "game (GPU 3D load of a Windows program)" if game_hold else
                    f"other programs {other_ema:.0f} % of the CPU")
             log.write(f"{time.strftime('%F %T')} {why} -> {target} of {n} engines running\n")

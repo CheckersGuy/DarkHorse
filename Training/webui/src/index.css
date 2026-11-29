@@ -1,0 +1,89 @@
+@import "@fontsource-variable/inter";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "./stylelab.css";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* colour tokens (R G B), light and dark; Tailwind maps them in tailwind.config.js */
+:root {
+  --bg: 243 244 247;
+  --card: 255 255 255;
+  --muted: 246 247 250;
+  --border: 228 230 236;
+  --fg: 17 19 26;
+  --muted-fg: 72 78 92;
+  --primary: 67 89 232;
+  --primary-fg: 255 255 255;
+  --font: "Inter Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --fs: 14.5px;
+  --r-xl: 14px; --r-lg: 10px; --r-md: 8px; --r-sm: 6px;
+  --violet: 122 90 245;
+  --good: 18 128 92;
+  --warn: 178 107 0;
+  --bad: 210 60 60;
+  --shadow: 0 1px 2px rgb(16 24 40 / .04), 0 6px 20px rgb(16 24 40 / .05);
+  --shadow-lift: 0 2px 4px rgb(16 24 40 / .06), 0 12px 32px rgb(16 24 40 / .08);
+  --glow: radial-gradient(1200px 500px at 10% -10%, #e4e9ff 0%, transparent 60%),
+          radial-gradient(900px 400px at 100% 0%, #f0e9ff 0%, transparent 55%);
+  color-scheme: light;
+}
+.dark {
+  --bg: 11 13 18;
+  --card: 20 24 33;
+  --muted: 26 31 42;
+  --border: 37 43 56;
+  --fg: 233 235 241;
+  --muted-fg: 172 179 196;
+  --primary: 123 140 255;
+  --violet: 167 139 250;
+  --good: 60 207 145;
+  --warn: 245 184 74;
+  --bad: 244 114 114;
+  --shadow: 0 1px 2px rgb(0 0 0 / .3);
+  --shadow-lift: 0 8px 28px rgb(0 0 0 / .45);
+  --glow: radial-gradient(1200px 500px at 10% -10%, rgb(67 89 232 / .16) 0%, transparent 60%),
+          radial-gradient(900px 400px at 100% 0%, rgb(122 90 245 / .12) 0%, transparent 55%);
+  color-scheme: dark;
+}
+
+@layer base {
+  * { @apply border-border; }
+  html { @apply bg-background; }
+  body {
+    @apply text-foreground antialiased min-h-screen leading-relaxed;
+    font-size: var(--fs);
+    font-family: var(--font);
+    background: var(--glow), rgb(var(--bg));
+    background-attachment: fixed;
+    font-feature-settings: "cv11", "ss01";
+  }
+  ::selection { background: rgb(var(--primary) / .18); }
+  .tnum { font-variant-numeric: tabular-nums; }
+}
+
+@layer components {
+  .grad { background-image: linear-gradient(90deg, rgb(var(--primary)), rgb(var(--violet))); }
+  .grad-135 { background-image: linear-gradient(135deg, rgb(var(--primary)), rgb(var(--violet))); }
+  .pill { @apply inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-xs font-semibold; }
+  .chip { @apply inline-block rounded-md border bg-muted px-1.5 font-mono text-[11.5px] leading-6 text-foreground; overflow-wrap: anywhere; }
+  .log { @apply max-h-96 overflow-auto whitespace-pre rounded-lg border bg-muted px-3.5 py-3 font-mono text-xs leading-relaxed; }
+}
+
+/* recharts: inherit the theme */
+.recharts-cartesian-grid line { stroke: rgb(var(--border)); }
+.recharts-text { fill: rgb(var(--muted-fg)); font-size: 11px; }
+.recharts-cartesian-axis-line, .recharts-cartesian-axis-tick-line { stroke: rgb(var(--border)); }
+
+@media (prefers-reduced-motion: reduce) { .animate-pulse2 { animation: none; } }
+
+/* status colours (class names are built at runtime, so they live outside Tailwind's layers) */
+.tone-good { color: rgb(var(--good)); background: rgb(var(--good) / .12); border-color: rgb(var(--good) / .25); }
+.tone-bad { color: rgb(var(--bad)); background: rgb(var(--bad) / .12); border-color: rgb(var(--bad) / .25); }
+.tone-warn { color: rgb(var(--warn)); background: rgb(var(--warn) / .12); border-color: rgb(var(--warn) / .25); }
+.tone-info { color: rgb(var(--primary)); background: rgb(var(--primary) / .12); border-color: rgb(var(--primary) / .25); }
+.tone-none { color: rgb(var(--muted-fg)); background: rgb(var(--muted-fg) / .1); border-color: rgb(var(--muted-fg) / .2); }
+
+/* ---------- type: "crisp" (chosen 29.11.) ---------- */
+/* labels as small letter-spaced capitals, info text with more contrast */
+.lbl { text-transform: uppercase; letter-spacing: .07em; font-size: 11.5px; font-weight: 650; }

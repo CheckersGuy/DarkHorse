@@ -1004,3 +1004,27 @@ Training/vrescore_run/run.out
 Training/.progress_state_*
 Training/.rescore_pgid
 Training/spsa*_log.csv
+Training/job_queue.json
+Training/control_server.log
+Training/net_eval_cache.json
+Training/testsuite_results.json
+Training/build_status.json
+Training/bench_expected.txt
+Training/tool_logs/
+Training/job_queue.paused
+Training/tb_cache.json
+Training/job_history.json
+Training/webui/node_modules/
+Training/tb_cache2.json
+Training/sprt_games/
+
+# training data (large files, local only); the directory itself stays visible
+TrainingData/*
+!TrainingData/.gitkeep
+
+# runtime files of the control page and tools
+Training/.control_server.pid
+Training/sprt_queue_*.txt
+Training/testsuite/mining/
+Permutation
+*:Zone.Identifier

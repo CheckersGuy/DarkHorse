@@ -6,7 +6,12 @@
 DIR/STATUS.txt (also readable from Windows, e.g. C:\\TrainingData\\vrun\\STATUS.txt):
 state, phase, positions generated / rescored so far, speed over the last hour and an
 estimated finish time. Exits when the pipeline is gone (after writing a final status).
+
+The same data also goes to DIR/status.js (window.DH_STATUS = {...}); control_server.py reads it
+and serves the web page (http://localhost:8765).
 """
+import json
+import shutil
 import argparse
 import glob
 import os
@@ -47,6 +52,343 @@ def alive(run_dir):
         return True
     except (OSError, ValueError, ProcessLookupError):
         return False
+
+
+PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_status.html")
+
+
+def install_page(d):
+    """copy the static page into the run dir when it is missing or outdated"""
+    dst = os.path.join(d, "index.html")
+    try:
+        if not os.path.exists(dst) or open(PAGE, "rb").read() != open(dst, "rb").read():
+            shutil.copyfile(PAGE, dst)
+    except OSError:
+        pass
+
+
+def piece_table(d):
+    """finished generation pieces: start/end time, wall time, games' raw positions, duplicates"""
+    log = os.path.join(d, "pipeline.log")
+    starts, stats, rows = {}, {}, []
+    last = None
+    try:
+        for line in open(log, errors="ignore"):
+            m = re.match(r"(\S+ \S+) piece (\d+)/(\d+):", line)
+            if m:
+                last = int(m.group(2))
+                starts[last] = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+                continue
+            m = re.search(r"total of (\d+); written (\d+), skipped (\d+)", line)
+            if m and last is not None:
+                stats[last] = tuple(int(x) for x in m.groups())
+    except OSError:
+        return rows
+    pieces = os.path.join(d, "gen.samples.pieces")
+    for k in sorted(stats):
+        f = os.path.join(pieces, f"piece{k}.samples")
+        end = os.path.getmtime(f) if os.path.exists(f) else None
+        total, written, skipped = stats[k]
+        st = starts.get(k)
+        rows.append(dict(piece=k, start=st, end=end,
+                         minutes=(end - st) / 60 if end and st else None,
+                         total=total, written=written, skipped=skipped,
+                         dup_pct=100 * skipped / total if total else 0))
+    return rows
+
+
+def throttle_info(d):
+    info = {}
+    try:
+        t = open(os.path.join(d, "throttle.state")).read().strip()
+        info["raw"] = t
+        for key in ("windows", "wsl", "other", "gpu3d"):
+            m = re.search(key + r" (\d+) %", t)
+            if m:
+                info[key] = int(m.group(1))
+        m = re.search(r"-> (\d+)/(\d+)", t)
+        if m:
+            info["active"], info["max"] = int(m.group(1)), int(m.group(2))
+        m = re.search(r"\(([^)]*)\)\s*$", t)
+        info["reason"] = m.group(1) if m else ""
+    except OSError:
+        pass
+    try:
+        info["events"] = [l.rstrip() for l in open(os.path.join(d, "throttle.log"), errors="ignore")
+                          if l.strip()][-8:]
+    except OSError:
+        info["events"] = []
+    return info
+
+
+def clean_tail(path, n=30):
+    """last n lines of a log; progress lines (\\r) collapsed to their latest state, ANSI codes removed"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max(60000, n * 200)))
+            text = f.read().decode(errors="ignore")
+    except (OSError, TypeError):
+        return []
+    lines = [l.split("\r")[-1] for l in text.split("\n")]
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", l).rstrip() for l in lines if l.strip()]
+    return lines[-n:]
+
+
+def log_tail(path, n=8):
+    try:
+        return [l.rstrip() for l in open(path, errors="ignore") if l.strip()][-n:]
+    except OSError:
+        return []
+
+
+# ---------- SPRT / SPSA jobs (one tab each on the page) ----------
+GAMES_RE = re.compile(r"games\s+(\d+)\s+W-L-D\s+(\d+)-(\d+)-(\d+)\s+penta \[([\d ]+)\]\s+"
+                      r"Elo\s+([-+]?[\d.]+)\s+\+-\s+([\d.]+)\s+LLR\s+([-+]?[\d.]+)\s+\[([-\d.]+),\s*([-\d.]+)\]")
+
+
+def processes():
+    """(pid, argv, cwd, stdout path) of all processes we can read"""
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")[:-1]
+            argv = [a.decode(errors="replace") for a in argv]
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+            try:
+                stdout = os.readlink(f"/proc/{pid}/fd/1")
+            except OSError:
+                stdout = ""
+            out.append((int(pid), argv, cwd, stdout))
+        except OSError:
+            continue
+    return out
+
+
+def opt(argv, name, n=1):
+    if name in argv:
+        i = argv.index(name)
+        v = argv[i + 1:i + 1 + n]
+        return v[0] if n == 1 and v else v
+    return None
+
+
+def opts_after(argv, name):
+    """values after --opts1 up to the next --option"""
+    if name not in argv:
+        return []
+    v = []
+    for a in argv[argv.index(name) + 1:]:
+        if a.startswith("--"):
+            break
+        v.append(a)
+    return v
+
+
+def thin(rows, n=400):
+    if len(rows) <= n:
+        return rows
+    step = len(rows) / n
+    return [rows[int(i * step)] for i in range(n)] + [rows[-1]]
+
+
+def sprt_info(pid, argv, cwd, logp, start):
+    j = dict(kind="sprt", id=f"sprt-{pid}", pid=pid, log=logp, started=start,
+             engines=opt(argv, "--engines", 2), time=opt(argv, "--time", 2),
+             nodes=None, threads=opt(argv, "--threads"), book=os.path.basename(opt(argv, "--book") or ""),
+             bounds=opt(argv, "--sprt", 2), opts1=opts_after(argv, "--opts1"), opts2=opts_after(argv, "--opts2"),
+             history=[], last=None, result=None)
+    j["name"] = os.path.basename(logp).replace(".log", "") if logp else f"SPRT {pid}"
+    try:
+        for line in open(logp, errors="ignore"):
+            m = GAMES_RE.search(line)
+            if m:
+                g = m.groups()
+                j["last"] = dict(games=int(g[0]), w=int(g[1]), l=int(g[2]), d=int(g[3]),
+                                 penta=[int(x) for x in g[4].split()], elo=float(g[5]), err=float(g[6]),
+                                 llr=float(g[7]), lo=float(g[8]), hi=float(g[9]))
+                j["history"].append([int(g[0]), float(g[5]), float(g[6]), float(g[7])])
+                if line.startswith("Final"):
+                    j["result"] = "H1" if float(g[7]) >= float(g[9]) else "H0" if float(g[7]) <= float(g[8]) else "stopped"
+    except (OSError, TypeError):
+        pass
+    j["history"] = thin(j["history"])
+    j["log_tail"] = [l for l in clean_tail(logp, 400) if not l.startswith("games ")][-15:] + \
+        [l for l in clean_tail(logp, 5) if l.startswith("games ") or l.startswith("Final")][-3:]
+    return j
+
+
+def spsa_info(pid, argv, cwd, outp, start):
+    path = lambda x: x if not x or os.path.isabs(x) else os.path.join(cwd, x)
+    statep, logp = path(opt(argv, "--state")), path(opt(argv, "--log"))
+    j = dict(kind="spsa", id=f"spsa-{pid}", pid=pid, started=start, engine=opt(argv, "--engine"),
+             iterations=int(opt(argv, "--iterations") or 0), time=opt(argv, "--time"),
+             threads=opt(argv, "--threads"), extra=opts_after(argv, "--extra"),
+             state=statep, logfile=logp, out=outp, params=[], k=0, totals={}, eta_min=None, elapsed_min=None)
+    j["name"] = os.path.basename(statep or "").replace("_state.json", "") or f"SPSA {pid}"
+    try:
+        st = json.load(open(statep))
+        j["k"], j["totals"] = st["k"], st["totals"]
+        j["book"] = os.path.basename(st.get("args", {}).get("book", "") or "")
+        for p, t in zip(st["params"], st["theta"]):
+            if p.get("tune") and p["c_end"] > 0:
+                j["params"].append(dict(name=p["name"], default=p["default"], min=p["min"], max=p["max"],
+                                        c_end=p["c_end"], value=t, hist=[]))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    # trajectories from the log csv (thinned)
+    try:
+        rows = open(logp).read().splitlines()
+        head = rows[0].split(",")
+        idx = {n: i for i, n in enumerate(head)}
+        body = thin(rows[1:], 150)
+        for p in j["params"]:
+            i = idx.get(p["name"])
+            if i is not None:
+                p["hist"] = [[int(r.split(",")[0]), round(float(r.split(",")[i]), 3)] for r in body if r]
+    except (OSError, ValueError, IndexError, TypeError):
+        pass
+    try:
+        tail = open(outp, errors="ignore").read()[-20000:]
+        m = list(re.finditer(r"elapsed ([\d.]+) min\s+eta ([\d.]+) min", tail))
+        if m:
+            j["elapsed_min"], j["eta_min"] = float(m[-1].group(1)), float(m[-1].group(2))
+        j["finished"] = "Tuned values:" in tail
+    except (OSError, TypeError):
+        pass
+    j["log_tail"] = [l[:400] for l in clean_tail(outp, 30)]
+    if j.get("finished"):
+        try:
+            t = open(outp, errors="ignore").read()
+            j["tuned_text"] = t[t.index("Tuned values:"):][:20000]
+        except (OSError, ValueError):
+            pass
+    return j
+
+
+TRAIN_SCRIPTS = ("train_policy.py", "train_value.py")
+
+
+def train_args(argv):
+    """the training options of a train_policy.py / train_value.py command line"""
+    script = next((os.path.basename(a) for a in argv if os.path.basename(a) in TRAIN_SCRIPTS), "")
+    a = dict(net="policy" if script == "train_policy.py" else "value", resume="--resume" in argv)
+    for k in ("--train", "--train-limit", "--val", "--l1", "--max-epochs", "--run", "--lr", "--schedule", "--warmup",
+              "--label-mode", "--temperature", "--batch-size", "--optimizer"):
+        v = opt(argv, k)
+        if v is not None:
+            a[k[2:].replace("-", "_")] = v
+    return a
+
+
+def train_info(pid, argv, cwd, logp, start):
+    a = train_args(argv)
+    j = dict(kind="train", id=f"train-{pid}", pid=pid, started=start, log=logp, args=a, argv=argv[1:],
+             net=a["net"], max_epochs=int(a.get("max_epochs") or (30 if a["net"] == "policy" else 15)),
+             epochs=[], step=None, run_full=None, positions=None, quants=0, last_quant=None)
+    j["name"] = a.get("run") or (f"{a['net']}{a.get('l1', '')}")
+    try:
+        text = open(logp, errors="ignore").read().replace("\r", "\n")
+    except (OSError, TypeError):
+        text = ""
+    for line in text.split("\n"):
+        m = re.match(r"epoch (\d+) done: (\d+) batches in (\d+) s \(([\d.]+) it/s\).*val/loss ([\d.]+)", line)
+        if m:
+            e = [int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4)), float(m.group(5))]
+            j["epochs"] = [x for x in j["epochs"] if x[0] != e[0]] + [e]
+            continue
+        m = re.match(r"epoch (\d+) step (\d+)/(\d+)\s+([\d.]+) it/s", line)
+        if m:
+            j["step"] = [int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4))]
+            continue
+        m = re.match(r"run (\S+): ([\d,]+) training positions from (\S+)", line)
+        if m:
+            j["run_full"], j["positions"] = m.group(1), int(m.group(2).replace(",", ""))
+    if j["step"] and j["epochs"] and j["step"][0] <= j["epochs"][-1][0]:
+        j["step"] = None  # progress line older than the last finished epoch
+    if j["run_full"]:
+        q = glob.glob(os.path.join(cwd or ".", "Networks", j["run_full"] + "_*.quant"))
+        q = [x for x in q if re.search(r"_(\d+)\.quant$", x)]
+        j["quants"] = len(q)
+        if q:
+            j["last_quant"] = max(q, key=lambda x: int(re.search(r"_(\d+)\.quant$", x).group(1)))
+    # remaining time: batches left at the speed of the last epochs (or the current step rate)
+    if j["epochs"]:
+        nb = j["epochs"][-1][1]
+        done_ep = j["epochs"][-1][0] + 1
+        rate = sum(e[3] for e in j["epochs"][-3:]) / len(j["epochs"][-3:])
+        cur = j["step"][1] if j["step"] else 0
+        left = (j["max_epochs"] - done_ep) * nb - cur
+        sec_per_epoch_extra = sum(e[2] - e[1] / e[3] for e in j["epochs"][-3:]) / len(j["epochs"][-3:])  # validation
+        j["eta_min"] = max(0, left / rate + (j["max_epochs"] - done_ep) * sec_per_epoch_extra) / 60
+    j["log_tail"] = [l for l in clean_tail(logp, 60) if "UserWarning" not in l and "_C._set_float32" not in l][-25:]
+    return j
+
+
+def proc_start(pid):
+    try:
+        return os.stat(f"/proc/{pid}").st_mtime
+    except OSError:
+        return None
+
+
+def collect_jobs(known):
+    """running SPRTs and SPSA runs; finished ones stay listed for 12 h (marked finished)"""
+    now = time.time()
+    seen = set()
+    for pid, argv, cwd, stdout in processes():
+        name = os.path.basename(argv[0]) if argv else ""
+        if name == "Train" and "--match" in argv and "--sprt" in argv:
+            logp = stdout if stdout.endswith(".log") else ""
+            j = sprt_info(pid, argv, cwd, logp, known.get(f"sprt-{pid}", {}).get("started") or proc_start(pid))
+        elif any(os.path.basename(a) in TRAIN_SCRIPTS for a in argv[:3]):
+            j = train_info(pid, argv, cwd, stdout, known.get(f"train-{pid}", {}).get("started") or proc_start(pid))
+        elif any(a.endswith("spsa.py") for a in argv[:3]):
+            j = spsa_info(pid, argv, cwd, stdout, known.get(f"spsa-{pid}", {}).get("started") or proc_start(pid))
+        else:
+            continue
+        j["running"], j["seen"] = True, now
+        if j["kind"] == "sprt" and j.get("last"):
+            smp = [x for x in known.get(j["id"], {}).get("samples", []) if now - x[0] <= 7200]
+            if not smp or smp[-1][1] != j["last"]["games"]:
+                smp.append([now, j["last"]["games"], j["last"]["llr"]])
+            j["samples"] = smp
+            win = [x for x in smp if now - x[0] <= 3600] or smp
+            if len(win) >= 2 and win[-1][0] - win[0][0] >= 120:
+                dg = win[-1][1] - win[0][1]
+                j["games_per_hour"] = dg / ((win[-1][0] - win[0][0]) / 3600)
+                # rough time to a decision: LLR drift per game since the start, extrapolated
+                s_ = j["last"]
+                drift = s_["llr"] / max(1, s_["games"])
+                if abs(drift) > 1e-5 and j["games_per_hour"] > 0:
+                    target = s_["hi"] if drift > 0 else s_["lo"]
+                    games_left = max(0, (target - s_["llr"]) / drift)
+                    j["eta_games"] = games_left
+                    j["eta_min"] = 60 * games_left / j["games_per_hour"]
+                    j["eta_towards"] = "H1" if drift > 0 else "H0"
+        known[j["id"]] = j
+        seen.add(j["id"])
+    for jid, j in list(known.items()):
+        if jid in seen:
+            continue
+        if j["running"]:  # just ended: read the final state once more
+            j["running"], j["ended"] = False, now
+            if j["kind"] == "train" and j.get("log"):
+                upd = train_info(j["pid"], ["x"] + j["argv"], os.path.join(os.path.dirname(j["log"]), ".."), j["log"], j["started"])
+                for k in ("epochs", "quants", "last_quant"):
+                    j[k] = upd[k]
+                j["step"] = None
+            if j["kind"] == "sprt" and j.get("log"):
+                upd = sprt_info(j["pid"], [], "", j["log"], j["started"])
+                for k in ("last", "history", "result"):
+                    j[k] = upd[k]
+                j["result"] = j["result"] or "stopped"
+        if now - j.get("ended", now) > 12 * 3600:
+            del known[jid]
+    return sorted(known.values(), key=lambda j: (not j["running"], -(j.get("started") or 0)))
 
 
 def snapshot(d):
@@ -93,6 +435,127 @@ def snapshot(d):
     return s
 
 
+def collect(d, hist):
+    """everything the status shows, as one dict (STATUS.txt and status.js are rendered from it)"""
+    now = time.time()
+    try:
+        active = open(os.path.join(d, ".active")).read().strip() or d
+    except OSError:
+        active = d
+    segs = sorted(glob.glob(os.path.join(d, "seg*")), key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0))
+    s = snapshot(active)
+    hist.append((now, s["generated"], s["rescored"]))
+    hist[:] = [h for h in hist if now - h[0] <= 3600]
+    run = alive(d)
+    paused = os.path.exists(os.path.join(d, ".paused"))
+    state = "PAUSED" if run and paused else "running" if run else "not running"
+    base_ready = os.path.exists(os.path.join(d, "rescore", "train.ready"))
+    pending = [p for p in segs if not os.path.exists(os.path.join(p, "merged"))]
+    if base_ready and not pending:
+        state = "FINISHED"
+    thr = throttle_info(d)
+    total = s["total"] or 1
+    rate_g = rate_r = 0.0
+    if len(hist) >= 2 and hist[-1][0] > hist[0][0]:
+        dt = (hist[-1][0] - hist[0][0]) / 60
+        rate_g = (hist[-1][1] - hist[0][1]) / dt
+        rate_r = (hist[-1][2] - hist[0][2]) / dt
+    # short-term speed: the samples of the last ~3 minutes (one sample per minute)
+    rate_g3 = rate_r3 = None
+    recent = [h for h in hist if now - h[0] <= 200]
+    if len(recent) >= 2 and recent[-1][0] - recent[0][0] >= 100:
+        dt3 = (recent[-1][0] - recent[0][0]) / 60
+        rate_g3 = (recent[-1][1] - recent[0][1]) / dt3
+        rate_r3 = (recent[-1][2] - recent[0][2]) / dt3
+    base_n = pol1_count(os.path.join(d, "rescore", "train.children.samples")) if base_ready else 0
+    st = dict(updated=now, run_dir=d, active=active, state=state, running=run, paused=paused,
+              total=s["total"], workers=s["workers"], generated=s["generated"], unique=s["unique"],
+              pieces_done=s["pieces_done"], pieces_target=s["pieces_target"], piece_size=s["piece_size"],
+              rescoring=s["rescoring"], chunks=s["chunks"], chunks_done=s["chunks_done"],
+              rescored=s["rescored"], base_n=base_n, rate_gen=rate_g, rate_rescore=rate_r,
+              rate_gen_3m=rate_g3, rate_rescore_3m=rate_r3,
+              hist_minutes=(hist[-1][0] - hist[0][0]) / 60 if len(hist) >= 2 else 0,
+              throttle=thr, log=os.path.join(active, "pipeline.log"),
+              log_tail=log_tail(os.path.join(active, "pipeline.log")),
+              pieces=piece_table(active), segments=[])
+    for p in segs:
+        try:
+            add = int(open(os.path.join(p, ".args")).read().split()[0])
+        except (OSError, ValueError, IndexError):
+            add = 0
+        tag = "merged" if os.path.exists(os.path.join(p, "merged")) else \
+              "running" if os.path.abspath(p) == os.path.abspath(active) else "queued"
+        st["segments"].append(dict(name=os.path.basename(p), add=add, state=tag))
+    # estimates
+    st["phase"] = "finished" if state == "FINISHED" else "rescoring" if s["rescoring"] else "generation"
+    if st["phase"] == "rescoring" and rate_r > 0:
+        left = (total - s["rescored"]) / rate_r
+        st["eta_rescore_h"] = left / 60
+        st["finish_at"] = now + left * 60
+    elif st["phase"] == "generation" and rate_g > 0:
+        remaining = max(0, s["pieces_target"] * s["piece_size"] - s["generated"])
+        if remaining:
+            gen_min = remaining / rate_g
+            # value rescoring at the measured local full speed (~850k/min), scaled by
+            # how fast the generation currently runs compared with full speed
+            # (~2.3M/min on 16 threads), plus ~1 h for dedup / merge / shuffle
+            slow = min(1.0, rate_g / 2.3e6 * 16 / max(1, s["workers"]))
+            res_min = total / (850_000 * max(0.05, slow)) + 60
+            st["eta_gen_h"] = gen_min / 60
+            st["eta_rescore_h"] = res_min / 60
+            st["gen_done_at"] = now + gen_min * 60
+            st["finish_at"] = now + (gen_min + res_min) * 60
+    return st
+
+
+def render_text(st):
+    """STATUS.txt (format unchanged; other scripts grep the 'generated:' line)"""
+    thr, total = st["throttle"], st["total"] or 1
+    adapt = ""
+    if "active" in thr and st["running"] and not st["paused"]:
+        game = ", game detected (GPU 3D)" if "game" in thr.get("raw", "") else ""
+        adapt = f" (adaptive: {thr['active']} of {thr['max']} engines active, other programs {thr.get('other', 0)} % CPU{game})"
+    lines = [f"DarkHorse value-data run      (updated {time.strftime('%F %T', time.localtime(st['updated']))})",
+             f"state:      {st['state']}{adapt}"]
+    if st["segments"]:
+        lines.append("extensions: " + ", ".join(f"{g['name']} +{fmt(g['add'])} ({g['state']})" for g in st["segments"]))
+    if st["active"] != st["run_dir"]:
+        lines.append(f"now:        extension {os.path.basename(st['active'])}: "
+                     f"{fmt(st['total'])} new positions (excluding the existing {fmt(st['base_n'])})")
+    lines.append(f"target:     {fmt(st['total'])} positions (value-only, {st['workers']} workers)")
+    if st["phase"] == "finished":
+        lines.append(f"result:     {fmt(st['base_n'])} positions in rescore/train.children.samples")
+    elif st["phase"] == "rescoring":
+        lines.append(f"phase:      2/2 rescoring, chunk {st['chunks_done'] + 1} of {st['chunks']}")
+        lines.append(f"rescored:   {fmt(st['rescored'])} of {fmt(total)} ({100 * st['rescored'] / total:.1f} %)")
+        if st["rate_rescore"] > 0:
+            lines.append(f"speed:      {st['rate_rescore'] / 1e3:,.0f}k positions/min (last hour)")
+            lines.append(f"estimate:   rescoring done in ~{st['eta_rescore_h']:.1f} h of running time")
+            lines.append(f"finished:   {when(st['finish_at'])}   (if it keeps running at this speed)")
+    else:
+        lines.append(f"phase:      1/2 generation, piece {min(st['pieces_done'] + 1, max(1, st['pieces_target']))} "
+                     f"of {st['pieces_target']}")
+        lines.append(f"generated:  {fmt(st['generated'])} positions so far"
+                     + (f" ({fmt(st['unique'])} unique after the last dedup)" if st["unique"] else ""))
+        if st["rate_gen"] > 0:
+            lines.append(f"speed:      {st['rate_gen'] / 1e6:,.2f}M positions/min (last hour)")
+            if "eta_gen_h" in st:
+                lines.append(f"estimate:   generation done in ~{st['eta_gen_h']:.1f} h, then dedup and value "
+                             f"rescoring ~{st['eta_rescore_h']:.0f} h (running time)")
+                lines.append(f"generation: {when(st['gen_done_at'])}")
+                lines.append(f"finished:   {when(st['finish_at'])}   (if it keeps running at this speed)")
+        lines.append(f"rescored:   0 (starts after the generation)")
+    lines.append(f"log:        {st['log']}")
+    return "\n".join(lines) + "\n"
+
+
+def write_atomic(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", required=True)
@@ -100,93 +563,25 @@ def main():
     ap.add_argument("--once", action="store_true")
     a = ap.parse_args()
     d = a.run_dir
-    hist = []
+    known = {}
+    # the speed history survives a restart of this writer (samples of the last hour)
+    hist_file = os.path.join(d, ".status_hist.json")
+    try:
+        hist = [h for h in json.load(open(hist_file)) if time.time() - h[0] <= 3600]
+    except (OSError, ValueError):
+        hist = []
     while True:
-        now = time.time()
+        st = collect(d, hist)
         try:
-            active = open(os.path.join(d, ".active")).read().strip() or d
-        except OSError:
-            active = d
-        segs = sorted(glob.glob(os.path.join(d, "seg*")), key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0))
-        s = snapshot(active)
-        hist.append((now, s["generated"], s["rescored"]))
-        hist = [h for h in hist if now - h[0] <= 3600]
-        run = alive(d)
-        paused = os.path.exists(os.path.join(d, ".paused"))
-        state = "PAUSED" if run and paused else "running" if run else "not running"
-        base_ready = os.path.exists(os.path.join(d, "rescore", "train.ready"))
-        pending = [p for p in segs if not os.path.exists(os.path.join(p, "merged"))]
-        if base_ready and not pending:
-            state = "FINISHED"
-        thr = ""
-        try:
-            t = open(os.path.join(d, "throttle.state")).read().strip()
-            m = re.search(r"other (\d+) %.*?-> (\d+)/(\d+)", t)
-            if m and run and not paused:
-                game = ", game detected (GPU 3D)" if "game" in t else ""
-                thr = f" (adaptive: {m.group(2)} of {m.group(3)} engines active, other programs {m.group(1)} % CPU{game})"
+            write_atomic(hist_file, json.dumps(hist))
         except OSError:
             pass
-        total = s["total"] or 1
-        rate_g = rate_r = 0.0
-        if len(hist) >= 2 and hist[-1][0] > hist[0][0]:
-            dt = (hist[-1][0] - hist[0][0]) / 60
-            rate_g = (hist[-1][1] - hist[0][1]) / dt
-            rate_r = (hist[-1][2] - hist[0][2]) / dt
-        lines = [f"DarkHorse value-data run      (updated {time.strftime('%F %T')})",
-                 f"state:      {state}{thr}"]
-        base_n = pol1_count(os.path.join(d, "rescore", "train.children.samples")) if base_ready else 0
-        if segs:
-            plan = []
-            for p in segs:
-                try:
-                    add = int(open(os.path.join(p, ".args")).read().split()[0])
-                except (OSError, ValueError, IndexError):
-                    add = 0
-                tag = "merged" if os.path.exists(os.path.join(p, "merged")) else \
-                      "running" if os.path.abspath(p) == os.path.abspath(active) else "queued"
-                plan.append(f"{os.path.basename(p)} +{fmt(add)} ({tag})")
-            lines.append("extensions: " + ", ".join(plan))
-        if active != d:
-            lines.append(f"now:        extension {os.path.basename(active)}: "
-                         f"{fmt(s['total'])} new positions (excluding the existing {fmt(base_n)})")
-        lines.append(f"target:     {fmt(s['total'])} positions (value-only, {s['workers']} workers)")
-        if state == "FINISHED":
-            lines.append(f"result:     {fmt(base_n)} positions in rescore/train.children.samples")
-        elif s["rescoring"]:
-            lines.append(f"phase:      2/2 rescoring, chunk {s['chunks_done'] + 1} of {s['chunks']}")
-            lines.append(f"rescored:   {fmt(s['rescored'])} of {fmt(total)} ({100 * s['rescored'] / total:.1f} %)")
-            if rate_r > 0:
-                left = (total - s["rescored"]) / rate_r
-                lines.append(f"speed:      {rate_r / 1e3:,.0f}k positions/min (last hour)")
-                lines.append(f"estimate:   rescoring done in ~{left / 60:.1f} h of running time")
-                lines.append(f"finished:   {when(now + left * 60)}   (if it keeps running at this speed)")
-        else:
-            lines.append(f"phase:      1/2 generation, piece {min(s['pieces_done'] + 1, max(1, s['pieces_target']))} "
-                         f"of {s['pieces_target']}")
-            lines.append(f"generated:  {fmt(s['generated'])} positions so far"
-                         + (f" ({fmt(s['unique'])} unique after the last dedup)" if s["unique"] else ""))
-            if rate_g > 0:
-                remaining = max(0, s["pieces_target"] * s["piece_size"] - s["generated"])
-                lines.append(f"speed:      {rate_g / 1e6:,.2f}M positions/min (last hour)")
-                if remaining:
-                    gen_min = remaining / rate_g
-                    # value rescoring at the measured local full speed (~850k/min), scaled by
-                    # how fast the generation currently runs compared with full speed
-                    # (~2.3M/min on 16 threads), plus ~1 h for dedup / merge / shuffle
-                    slow = min(1.0, rate_g / 2.3e6 * 16 / max(1, s["workers"]))
-                    res_min = total / (850_000 * max(0.05, slow)) + 60
-                    lines.append(f"estimate:   generation done in ~{gen_min / 60:.1f} h, then dedup and value "
-                                 f"rescoring ~{res_min / 60:.0f} h (running time)")
-                    lines.append(f"generation: {when(now + gen_min * 60)}")
-                    lines.append(f"finished:   {when(now + (gen_min + res_min) * 60)}   (if it keeps running at this speed)")
-            lines.append(f"rescored:   0 (starts after the generation)")
-        lines.append(f"log:        {os.path.join(active, 'pipeline.log')}")
-        tmp = os.path.join(d, "STATUS.txt.tmp")
-        with open(tmp, "w") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp, os.path.join(d, "STATUS.txt"))
-        if a.once or not run:
+        st["jobs"] = collect_jobs(known)
+        st["text"] = render_text(st)
+        write_atomic(os.path.join(d, "STATUS.txt"), st["text"])
+        write_atomic(os.path.join(d, "status.js"),
+                     "window.DH_STATUS = " + json.dumps(st, indent=1) + ";\n")
+        if a.once or not st["running"]:
             break
         time.sleep(a.interval)
 
