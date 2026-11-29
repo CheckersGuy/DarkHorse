@@ -23,7 +23,7 @@ inline std::vector<TuneParam> &tune_params() {
   static std::vector<TuneParam> params = {
       {"RFP_BASE", &RFP_BASE, 0, 80, 4},
       {"RFP_SLOPE", &RFP_SLOPE, 10, 60, 3},
-      {"RFP_IMPROVING", &RFP_IMPROVING, 0, 20, 1.5},
+      {"RFP_IMPROVING_X4", &RFP_IMPROVING_X4, 0, 80, 6},
       {"ASP_FH_RED_FP", &ASP_FH_RED_FP, 0, 3072, 128},
       {"ALPHA_RAISE_RED_FP", &ALPHA_RAISE_RED_FP, 0, 4096, 128},
       {"ALPHA_RAISE_MIN_D", &ALPHA_RAISE_MIN_D, 1, 6, 0.7},
@@ -50,10 +50,17 @@ inline std::vector<TuneParam> &tune_params() {
       // from normal SPSA runs (spsa.py SCALE_PARAMS)
       {"VALUE_SCALE_X100", &VALUE_SCALE_X100, 50, 200, 4},
       {"RAZOR_BASE", &RAZOR_BASE, 50, 300, 15},
-      {"RAZOR_QUAD", &RAZOR_QUAD, 2, 30, 1.5},
+      {"RAZOR_QUAD_X4", &RAZOR_QUAD_X4, 8, 120, 6},
       {"PROBCUT_MARGIN", &prob_cut, 5, 80, 4},
       {"PROBCUT_IMPROVING", &PROBCUT_IMPROVING, 0, 30, 2},
-      {"SE_MARGIN", &SE_MARGIN, 1, 6, 0.5},
+      {"SE_MARGIN_X16", &SE_MARGIN_X16, 8, 96, 4},
+      {"SE_MIN_DEPTH", &SE_MIN_DEPTH, 3, 10, 0.8},
+      {"SE_DEPTH_FP", &SE_DEPTH_FP, 256, 768, 32},
+      {"PROBCUT_TT_DEPTH", &PROBCUT_TT_DEPTH, 1, 8, 0.8},
+      {"TT_SHALLOW_DEPTH", &TT_SHALLOW_DEPTH, 0, 3, 0.5},
+      {"LMP_MIN_INDEX", &LMP_MIN_INDEX, 1, 5, 0.6},
+      {"FH_BLEND_K", &FH_BLEND_K, 1, 8, 0.6},
+      {"ASP_MAX_RESEARCH", &ASP_MAX_RESEARCH, 2, 8, 0.6},
       {"SE_DOUBLE_MARGIN", &SE_DOUBLE_MARGIN, 5, 80, 4},
       {"LMR_BASE_X100", &LMR_BASE_X100, 0, 150, 8},
       {"LMR_FACTOR_X100", &LMR_FACTOR_X100, 30, 130, 6},
@@ -65,7 +72,7 @@ inline std::vector<TuneParam> &tune_params() {
       {"LMP_TAIL_5", &LMP_TAIL_5, 1, 300, 5},
       {"LMP_TAIL_6", &LMP_TAIL_6, 1, 300, 5},
       {"ASP_WINDOW", &asp_wind, 5, 40, 2},
-      {"ASP_DIV", &ASP_DIV, 2, 20, 1},
+      {"ASP_SLOPE_FP", &ASP_SLOPE_FP, 32, 512, 16},
       {"ASP_THRESHOLD", &ASP_THRESHOLD, 100, 500, 20},
       {"ASP_GROWTH_X100", &ASP_GROWTH_X100, 110, 250, 10},
       {"MLH_RAMP_LO", &MLH_RAMP_LO, 150, 450, 15},
@@ -74,10 +81,10 @@ inline std::vector<TuneParam> &tune_params() {
       {"PROBCUT_RED_FP", &PROBCUT_RED_FP, 2048, 6144, 256},
       {"SE_TT_DEPTH_MARGIN", &SE_TT_DEPTH_MARGIN, 1, 8, 0.8},
       {"SE_DOUBLE_PLY_X10", &SE_DOUBLE_PLY_X10, 10, 40, 2},
-      {"TT_DEPTH_WEIGHT", &TT_DEPTH_WEIGHT, 1, 15, 1},
-      {"TT_AGE_WEIGHT", &TT_AGE_WEIGHT, 1, 20, 1},
+      {"TT_DEPTH_WEIGHT_X8", &TT_DEPTH_WEIGHT_X8, 8, 120, 6},
+      {"TT_AGE_WEIGHT_X8", &TT_AGE_WEIGHT_X8, 8, 160, 6},
       {"TT_OVERWRITE_MARGIN", &TT_OVERWRITE_MARGIN, 0, 10, 0.8},
-      {"LMR_TABLE_MAX", &LMR_TABLE_MAX, 2, 8, 0.6},
+      {"LMR_TABLE_MAX_FP", &LMR_TABLE_MAX_FP, 2048, 8192, 384},
       {"LMR_PV_FP", &LMR_PV_FP, 0, 3072, 128},
       {"LMR_NOT_IMPROVING_FP", &LMR_NOT_IMPROVING_FP, 0, 3072, 128},
       {"LMR_TTPV_FP", &LMR_TTPV_FP, 0, 3072, 128},
@@ -126,7 +133,7 @@ inline bool set_param(const char *name, int value) {
 inline void apply_params() {
   POLICY_SCALE = POLICY_SCALE_X100 / 100.0f;
   LMR_TABLE_2D =
-      compute_lmr_table(LMR_BASE_X100, LMR_FACTOR_X100, LMR_TABLE_MAX);
+      compute_lmr_table(LMR_BASE_X100, LMR_FACTOR_X100, LMR_TABLE_MAX_FP);
   if (lmp_tails_set()) {
     const int tails[9] = {0,          LMP_TAIL_1, LMP_TAIL_2,
                           LMP_TAIL_3, LMP_TAIL_4, LMP_TAIL_5,

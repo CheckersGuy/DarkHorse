@@ -18,6 +18,7 @@ std::string db_path;
 // embedded nets, compressed: .dhn = NetPack (netpack_tool.cpp) of the .quant files of
 // the same name, decoded and verified at startup (NetPack.h)
 INCBIN(mlh_net, "sharing_mlh_25.dhn");
+INCBIN(mlh_perm, "sharing_mlh_25.perm"); // neuron permutation (sparsity)
 INCBIN(network, "value2048_1B40.dhn");
 INCBIN(network_perm, "value2048_1B40.perm"); // neuron permutation (sparsity)
 INCBIN(policy, "policy_500M_40ep.dhn");
@@ -109,6 +110,7 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
       tablebase.cache_size = static_cast<size_t>(db_size_in_mb);
       tablebase.load_table_base(db_path, max_db_pieces);
     }
+    mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
     netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
     network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
     netpack::load_packed(network, gnetworkData, gnetworkSize);

@@ -31,6 +31,7 @@
 // embedded nets, compressed: .dhn = NetPack (netpack_tool.cpp) of the .quant files of
 // the same name, decoded and verified at startup (NetPack.h)
 INCBIN(mlh_net, "sharing_mlh_25.dhn");
+INCBIN(mlh_perm, "sharing_mlh_25.perm"); // neuron permutation (sparsity)
 INCBIN(network, "value2048_1B40.dhn");
 INCBIN(network_perm, "value2048_1B40.perm"); // neuron permutation (sparsity)
 INCBIN(policy, "policy_500M_40ep.dhn");
@@ -189,6 +190,14 @@ MODES
                             search that position (default depth 27)
   --eval-loop               rescoring: reads one FEN per line from stdin,
                             prints the root value (see RESCORING)
+  --perft D                 move-generator check: leaf count at depth D (start
+                            position or --position FEN), multithreaded
+                            (--threads N, default all cores) with bulk counting
+                            and a shared hash table (--perft_hash MB, default
+                            512, 0 = none); --perft_divide prints the count per
+                            root move, --perft_serial uses the plain recursion,
+                            --perft_iterative counts depth 1..D in turn with
+                            one table (a result line per depth)
   --generate                self-play data generation: reads one opening FEN
                             per line, plays a game, prints the sampled
                             positions between BEGIN and END (see GENERATION)
@@ -199,6 +208,10 @@ MODES
                             (name,value,min,max,step) and exit
   --policy_eval FILE        hard-label metrics of the policy net on a POL1
                             file (--policy_eval_n N: first N rows)
+  --analyze                 one JSON line for --position FEN: legal moves with
+                            the policy net's probabilities (quiet positions) and
+                            the value net's static eval (web page, Engine tab);
+                            without --position: one FEN per stdin line
   --policy_dump FILE        print the policy net's 128 raw outputs per sample
                             of a POL1 file (training-code check)
   --value_dump FILE         print the value net's eval per sample of a POL1
@@ -299,7 +312,7 @@ int main(int argl, const char **argc) {
   }
 #endif
 
-  // mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
+  mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
   //  policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
   network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
 
@@ -314,6 +327,44 @@ int main(int argl, const char **argc) {
     print_help();
     return 0;
   }
+  if (parser.has_option("perft")) {
+    const int pdepth = parser.as<int>("perft");
+    const Position ppos = parser.has_option("position")
+                              ? Position::pos_from_fen(parser.as<std::string>("position"))
+                              : Position::get_start_position();
+    if (parser.has_option("perft_serial")) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const uint64_t nodes = Perft::perft_bulk(ppos, pdepth);
+      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      std::cout << "perft depth " << pdepth << " nodes " << nodes << " time_ms "
+                << static_cast<uint64_t>(sec * 1000) << " (serial, bulk counting)" << std::endl;
+      return 0;
+    }
+    const int pthreads = parser.has_option("threads") ? parser.as<int>("threads") : 0;
+    const size_t phash = parser.has_option("perft_hash") ? parser.as<int>("perft_hash") : 512;
+    if (parser.has_option("perft_iterative")) {
+      // depth 1..D with one table; a result line after every depth (web page progress)
+      Perft::perft_iterative(ppos, pdepth, pthreads, phash, parser.has_option("perft_divide"),
+                             [](int d, const Perft::ParallelResult &r) {
+                               for (const auto &x : r.divide)
+                                 std::cout << x.first << ": " << x.second << "\n";
+                               std::cout << "perft depth " << d << " nodes " << r.nodes << " time_ms "
+                                         << static_cast<uint64_t>(r.seconds * 1000) << " nps "
+                                         << static_cast<uint64_t>(r.nodes / std::max(1e-9, r.seconds))
+                                         << " tasks " << r.tasks << " hash_hits " << r.hash_hits << "/"
+                                         << r.hash_probes << std::endl;
+                             });
+      return 0;
+    }
+    const auto r = Perft::perft_parallel(ppos, pdepth, pthreads, phash, parser.has_option("perft_divide"));
+    for (const auto &d : r.divide)
+      std::cout << d.first << ": " << d.second << "\n";
+    std::cout << "perft depth " << pdepth << " nodes " << r.nodes << " time_ms "
+              << static_cast<uint64_t>(r.seconds * 1000) << " nps "
+              << static_cast<uint64_t>(r.nodes / std::max(1e-9, r.seconds)) << " tasks " << r.tasks
+              << " hash_hits " << r.hash_hits << "/" << r.hash_probes << std::endl;
+    return 0;
+  }
   // --no_mlh: no moves-left blend (with --eval-loop only for the root value, see there)
   const bool no_mlh = parser.has_option("no_mlh");
   if (no_mlh)
@@ -323,6 +374,11 @@ int main(int argl, const char **argc) {
   if (parser.has_option("value_perm")) {
     network.load_permutation(parser.as<std::string>("value_perm"));
     netpack::load_packed(network, gnetworkData, gnetworkSize);
+  }
+  // test option: reload the embedded MLH net with a neuron permutation (bit-exact)
+  if (parser.has_option("mlh_perm")) {
+    mlh_net.load_permutation(parser.as<std::string>("mlh_perm"));
+    netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
   }
   // replaces the embedded value net (same architecture: Network<2048, 32, 32, 1, 128>),
   // e.g. for SPRTs of a newly trained net (Training/train_value.py)
@@ -383,6 +439,11 @@ int main(int argl, const char **argc) {
                                : count;
     uint64_t rows = 0, hits = 0, unmatched = 0;
     double regret_sum = 0.0;
+    // root metrics, defined as in the training (Experimental.py ValueNetwork): values clamped
+    // to +-500, loss = (sigmoid(pred/127) - sigmoid(target/127))^2, sign over |target| >= 25
+    uint64_t vrows = 0, decided = 0, sign_hits = 0;
+    double loss_sum = 0.0, mae_sum = 0.0, bias_sum = 0.0;
+    auto sigm = [](double x) { return 1.0 / (1.0 + std::exp(-x / 127.0)); };
     // breakdown by the root label |value|: <=50, 51-200, 201-500, >500
     std::array<uint64_t, 4> brows{}, bhits{};
     std::array<double, 4> bregret{};
@@ -402,6 +463,22 @@ int main(int argl, const char **argc) {
       pos.color = static_cast<int8_t>(rec[12]) == -1 ? BLACK : WHITE;
       if (pos.color == BLACK)
         pos = pos.get_color_flip(); // encodings are from white's view
+      {
+        int16_t rv;
+        std::memcpy(&rv, rec + 16, 2);
+        const double target = std::clamp<double>(rv, -500, 500);
+        const double pred = network.get_raw_eval(pos)[0];
+        const double cp = std::clamp<double>(pred, -500, 500);
+        const double err = sigm(pred) - sigm(target);
+        loss_sum += err * err;
+        bias_sum += err;
+        mae_sum += std::abs(cp - target);
+        if (std::abs(target) >= 25) {
+          ++decided;
+          sign_hits += (cp > 0) == (target > 0);
+        }
+        ++vrows;
+      }
       MoveListe liste;
       get_moves(pos, liste);
       double best = -1e9, vmax = -1e9, chosen = -1e9;
@@ -459,6 +536,10 @@ int main(int argl, const char **argc) {
     std::cout << "value_regret rows " << rows << " value_acc " << double(hits) / rows
               << " value_regret " << regret_sum / rows << " unmatched " << unmatched
               << std::endl;
+    std::cout << "value_eval rows " << vrows << " loss " << loss_sum / vrows << " mae_cp "
+              << mae_sum / vrows << " sign_acc " << double(sign_hits) / std::max<uint64_t>(1, decided)
+              << " bias " << bias_sum / vrows << " value_acc " << double(hits) / rows
+              << " value_regret " << regret_sum / rows << std::endl;
     const char *names[4] = {"|root|<=50", "51-200", "201-500", ">500"};
     for (int b = 0; b < 4; ++b)
       if (brows[b])
@@ -527,7 +608,7 @@ int main(int argl, const char **argc) {
     uint64_t limit = parser.has_option("policy_eval_n")
                          ? std::stoull(parser.as<std::string>("policy_eval_n"))
                          : count;
-    uint64_t rows = 0, top1 = 0, top3 = 0, tie10 = 0, blunder = 0;
+    uint64_t rows = 0, top1 = 0, top3 = 0, tie10 = 0, tie5 = 0, blunder = 0;
     double pmax_sum = 0.0, ent_sum = 0.0;
     double ce = 0.0, regret = 0.0;
     for (uint64_t i = 0; i < count && rows < limit; ++i) {
@@ -569,6 +650,7 @@ int main(int argl, const char **argc) {
       regret += clampv(ch[best].score) - clampv(ch[pred].score);
       const int reg = clampv(ch[best].score) - clampv(ch[pred].score);
       tie10 += reg <= 10;   // as Experimental.py tie_tol
+      tie5 += reg <= 5;     // as Experimental.py top1_tie5
       blunder += reg > 50;  // as Experimental.py blunder_cp
       top1 += (pred == best) || (ch[pred].score == ch[best].score);
       int better = 0;
@@ -582,9 +664,81 @@ int main(int argl, const char **argc) {
               << double(top1) / rows << " top3 " << double(top3) / rows
               << " ce_hard " << ce / rows << " regret " << regret / rows
               << " top1_tie10 " << double(tie10) / rows
+              << " top1_tie5 " << double(tie5) / rows
               << " blunder50 " << double(blunder) / rows
               << " pmax " << pmax_sum / rows << " entropy " << ent_sum / rows
               << std::endl;
+    return 0;
+  }
+  // --analyze: one JSON line for --position FEN (default start position): the legal
+  // moves (squares 1-32, captured squares), the policy net's logit and probability
+  // per move (quiet positions only: with a capture on the board the search does not
+  // use the policy) and the value net's static eval from the side to move.
+  // Used by the web page's Engine tab.
+  if (parser.has_option("analyze")) {
+    if (parser.has_option("policy_scale"))
+      POLICY_SCALE = std::stof(parser.as<std::string>("policy_scale"));
+    auto analyze_one = [](const Position &pos) {
+      const Position white = pos.color == BLACK ? pos.get_color_flip() : pos;
+      MoveListe liste;
+      Position tmp = pos;
+      get_moves(tmp, liste);
+      const bool capture = liste.length() > 0 && liste[0].is_capture();
+      std::vector<double> logit(liste.length(), 0.0), prob(liste.length(), 0.0);
+      if (!capture && liste.length() > 0) {
+        const int32_t *out = policy.get_raw_eval(white);
+        double mx = -1e30, z = 0.0;
+        for (int k = 0; k < liste.length(); ++k) {
+          const Move m = pos.color == BLACK ? liste[k].flipped() : liste[k];
+          logit[k] = out[m.get_move_encoding()] / 127.0 * POLICY_SCALE;
+          mx = std::max(mx, logit[k]);
+        }
+        for (int k = 0; k < liste.length(); ++k)
+          z += std::exp(logit[k] - mx);
+        for (int k = 0; k < liste.length(); ++k)
+          prob[k] = std::exp(logit[k] - mx) / z;
+      }
+      const int value = network.get_raw_eval(white)[0];
+      std::ostringstream js;
+      js << "{\"fen\":\"" << pos.get_fen_string() << "\",\"side\":\""
+         << (pos.color == BLACK ? 'B' : 'W') << "\",\"value\":" << value
+         << ",\"quiet\":" << (!pos.has_jumps(pos.get_color()) ? "true" : "false")
+         << ",\"policy\":" << (!capture && liste.length() > 0 ? "true" : "false")
+         << ",\"policy_scale\":" << POLICY_SCALE << ",\"moves\":[";
+      for (int k = 0; k < liste.length(); ++k) {
+        const Move &m = liste[k];
+        js << (k ? "," : "") << "{\"from\":" << m.get_from_index() + 1
+           << ",\"to\":" << m.get_to_index() + 1 << ",\"captures\":[";
+        uint32_t c = m.captures;
+        for (bool first = true; c; c &= c - 1, first = false)
+          js << (first ? "" : ",") << Bits::bitscan_foward(c) + 1;
+        js << "]";
+        if (!capture)
+          js << ",\"logit\":" << logit[k] << ",\"prob\":" << prob[k];
+        js << "}";
+      }
+      js << "]}";
+      return js.str();
+    };
+    if (parser.has_option("position")) {
+      std::cout << analyze_one(Position::pos_from_fen(parser.as<std::string>("position")))
+                << std::endl;
+      return 0;
+    }
+    // no --position: serve FENs from stdin, one JSON line each ("terminate" ends);
+    // the web page keeps this process running (no net decoding per request)
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      if (line == "terminate")
+        break;
+      if (line.empty())
+        continue;
+      std::cout << analyze_one(line == "start" ? Position::get_start_position()
+                                               : Position::pos_from_fen(line))
+                << std::endl;
+    }
     return 0;
   }
   if (parser.has_option("log_evals")) {

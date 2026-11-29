@@ -713,7 +713,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
           info.flag == TT_EXACT) {
         return tt_value;
       }
-    } else if (TT_SHALLOW_MARGIN && info.depth >= depth - 1 &&
+    } else if (TT_SHALLOW_MARGIN && info.depth >= depth - TT_SHALLOW_DEPTH &&
                info.flag == TT_LOWER && !isDecesive(tt_value) &&
                tt_value >= beta + TT_SHALLOW_MARGIN) {
       return tt_value; // one ply too shallow, but far above beta
@@ -799,7 +799,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       tt_move.is_empty() &&
       board.get_position().piece_count() > tab_pieces &&
       !board.get_position().has_jumps() && !isWinningEval(static_eval) &&
-      (static_eval - RFP_BASE - (RFP_SLOPE - RFP_IMPROVING * improving) * depth >=
+      (static_eval - RFP_BASE -
+           (4 * RFP_SLOPE - RFP_IMPROVING_X4 * improving) * depth / 4 >=
        beta)) {
     return RFP_BLEND ? (RFP_BLEND_W * static_eval + (1024 - RFP_BLEND_W) * beta) /
                            1024
@@ -807,7 +808,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   }
 
   if (!in_pv && depth <= RAZOR_MAX_DEPTH && isEval(static_eval) &&
-      static_eval + RAZOR_BASE + RAZOR_QUAD * depth * depth <= alpha &&
+      static_eval + RAZOR_BASE + RAZOR_QUAD_X4 * depth * depth / 4 <= alpha &&
       !board.get_position().has_jumps()) {
     // RAZOR_BLEND_W > 0: fail-low value pulled towards alpha (like the RFP blend)
     return RAZOR_BLEND_W
@@ -866,7 +867,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   const Value prob_beta = beta + prob_cut + PROBCUT_IMPROVING * improving;
 
   const bool tt_blocks =
-      found_hash && info.depth >= depth - 4 && info.flag != TT_LOWER &&
+      found_hash && info.depth >= depth - PROBCUT_TT_DEPTH && info.flag != TT_LOWER &&
       isEval(info.score) &&
       value_from_tt(info.score, ply, board.get_position()) < prob_beta;
 
@@ -941,10 +942,11 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
     if (!is_root && excluded.is_empty() && !sing_move.is_empty() &&
         move == sing_move) {
-      const Value s_beta = sing_value - SE_MARGIN * depth;
+      const Value s_beta = sing_value - SE_MARGIN_X16 * depth / 16;
       Line s_line;
       const Value s = search<NONPV>(td, cutnode, board, ply, s_line, s_beta - 1,
-                                    s_beta, (depth - 1) / 2, move, true);
+                                    s_beta, (depth - 1) * SE_DEPTH_FP / 1024, move,
+                                    true);
       // se_tried++;
       if (s < s_beta) { // stage 1: plain extension
         ext_fp = SE_EXT_FP;
@@ -962,7 +964,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     }
     const int extension = (ext_fp > 0) - (ext_fp < 0);
 
-    if (!in_pv && have_prob && i >= 2 && extension == 0 && !move.is_capture() &&
+    if (!in_pv && have_prob && i >= LMP_MIN_INDEX && extension == 0 && !move.is_capture() &&
         depth < LMP_MASS.size() && searched_mass >= LMP_MASS[depth] &&
         !(FORCING_LMP && gives_capture)) {
       continue; // note: searched_mass is not updated for skipped moves
@@ -1117,7 +1119,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   }
   if (excluded.is_empty() && !is_root && best_score >= beta &&
       isEval(best_score) && !isDecesive(best_score) && !isDecesive(beta)) {
-    best_score = (best_score * depth + beta) / (depth + 1);
+    best_score = (best_score * depth + FH_BLEND_K * beta) / (depth + FH_BLEND_K);
   }
   if (excluded.is_empty() && !is_root) {
     // a node failing low below a tt-pv parent keeps the pv flag
@@ -1274,10 +1276,10 @@ Value qs(ThreadData &td, Board &board, Ply ply, Line &pv, Value alpha,
 }
 inline Value asp_delta(Value s) {
   const Value a = std::abs(s);
-  return asp_wind + (a > ASP_THRESHOLD ? (a - ASP_THRESHOLD) / ASP_DIV : 0);
+  return asp_wind + (a > ASP_THRESHOLD ? (a - ASP_THRESHOLD) * ASP_SLOPE_FP / 1024 : 0);
 }
 Value search_asp(ThreadData &td, Board &board, Value last_score, Depth depth) {
-  constexpr int MAX_RESEARCH = 4;
+  const int MAX_RESEARCH = ASP_MAX_RESEARCH;
   if (depth >= 3 && isEval(last_score)) {
     Value delta = asp_delta(last_score);
     Value alpha = std::max(last_score - delta, -EVAL_INFINITE);

@@ -59,7 +59,7 @@ void Transposition::store_hash(bool in_pv, Value value, Value static_eval,
       break;
     }
     const int age_entry = (age_counter - entry.age) & 63;
-    int score = TT_DEPTH_WEIGHT * entry.depth - TT_AGE_WEIGHT * age_entry;
+    int score = TT_DEPTH_WEIGHT_X8 * entry.depth - TT_AGE_WEIGHT_X8 * age_entry;
     if (score < best_score) {
       best_score = score;
       replace = &entry;
