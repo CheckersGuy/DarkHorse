@@ -343,11 +343,15 @@ function PolicyPanel({ ana, ana2, info, nets, setNets, play, repeats = () => [] 
       <div className="mb-4 grid gap-3 sm:grid-cols-2">
         <div><Lbl>policy net</Lbl><NativeSelect value={nets.policy_file} onChange={(e) => setNets({ ...nets, policy_file: e.target.value })} options={opt(pol)} /></div>
         <div><Lbl>compare with</Lbl><NativeSelect value={nets.compare} onChange={(e) => setNets({ ...nets, compare: e.target.value })} options={[{ value: "", label: "no comparison" }, { value: "embedded", label: "embedded net" }, ...pol.map((x) => ({ value: x.file, label: x.file }))]} /></div>
-        <div><Lbl>policy scale</Lbl><Input value={nets.policy_scale} placeholder={`default (${ana?.policy_scale ?? "2.24"})`} onChange={(e) => setNets({ ...nets, policy_scale: e.target.value })} /></div>
+        <div title="logits x scale before the softmax: larger = sharper. The labels were softmax(score / 20), so a scale s acts like a temperature of about 20 / s (2.24: about 9)">
+          <Lbl>policy scale{ana?.policy_scale ? <span className="ml-1 font-normal normal-case tracking-normal">(≈ T {(20 / (+nets.policy_scale || ana.policy_scale)).toFixed(1)})</span> : null}</Lbl>
+          <Input value={nets.policy_scale} placeholder={`default (${ana?.policy_scale ?? "2.24"})`} onChange={(e) => setNets({ ...nets, policy_scale: e.target.value })} /></div>
         <div><Lbl>value net</Lbl><NativeSelect value={nets.value_file} onChange={(e) => setNets({ ...nets, value_file: e.target.value })} options={opt(val)} /></div>
         <div><Lbl>distribution</Lbl><Choice size="sm" value={dist} onChange={(x) => setNets({ ...nets, dist: x })}
           options={[{ value: "policy", label: "policy net" }, { value: "value", label: "value net" }, { value: "both", label: "both" }]} /></div>
-        <div><Lbl>value-net temperature T</Lbl><Choice size="sm" value={T} onChange={(x) => setNets({ ...nets, vtemp: x })} options={["5", "10", "20", "50", "100"]} /></div>
+        <div className={cn(dist === "policy" && "opacity-50")} title={dist === "policy" ? "applies to the value-net distribution: choose 'value net' or 'both' to see it" : undefined}>
+          <Lbl>value-net temperature T{dist === "policy" && <span className="ml-1 font-normal normal-case tracking-normal">(value-net distribution only)</span>}</Lbl>
+          <Choice size="sm" value={T} onChange={(x) => setNets({ ...nets, vtemp: x })} options={["5", "10", "20", "50", "100"]} /></div>
       </div>
       {!ana ? <p className="text-sm text-muted-foreground">evaluating…</p> : (
         <>
