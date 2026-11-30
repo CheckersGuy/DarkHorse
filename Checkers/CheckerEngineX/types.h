@@ -231,7 +231,6 @@ inline std::array<float, 9> LMP_MASS = {
 
 // search switches under test (0 = old behaviour; SPRT procedure: H1 -> default)
 inline int PC_EXCL_FIX = 1;   // no ProbCut TT store inside singular searches (NR-SPRT H1 +2.5, 2026-11-28)
-inline int TT_CAPTURES = 0;   // TT moves for captures (stored as move-list index)
 // second round (2026-11-28)
 inline int ENDGAME_PIECES = 8;   // ENDGAME_LMR_FP applies below this piece count
 inline int ENDGAME_LMR_FP = 0;   // less LMR in endgames (1/1024 ply)

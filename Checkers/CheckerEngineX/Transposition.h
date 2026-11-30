@@ -14,7 +14,6 @@
 
 struct NodeInfo {
   Move tt_move;
-  int tt_capture = -1; // TT move is a capture: its index in the generated move list
   Value score{-SCORE_INFINITE};
   Value static_eval{-SCORE_INFINITE};
   uint8_t depth{0};
@@ -89,11 +88,8 @@ public:
 
   void resize_in_mb(size_t mb);
 
-  // tt_capture >= 0: the best move is a capture, stored as its index in the
-  // generated move list (tt_move must then be empty)
   void store_hash(bool in_pv, Value value, Value static_eval, uint64_t key,
-                  Flag flag, uint8_t depth, Move tt_move, bool ttPV,
-                  int tt_capture = -1);
+                  Flag flag, uint8_t depth, Move tt_move, bool ttPV);
 
   bool find_hash(uint64_t key, NodeInfo &info) const;
 

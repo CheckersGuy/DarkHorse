@@ -33,7 +33,7 @@ static inline bool holds(const Entry &e, uint32_t lock, uint8_t lock8) {
 
 void Transposition::store_hash(bool in_pv, Value value, Value static_eval,
                                uint64_t key, Flag flag, uint8_t depth,
-                               Move tt_move, bool ttPV, int tt_capture) {
+                               Move tt_move, bool ttPV) {
   key ^= TT_KEY_SALT; // separate entries for MLH-off searches (types.h)
 
   assert(!tt_move.is_capture());
@@ -67,8 +67,8 @@ void Transposition::store_hash(bool in_pv, Value value, Value static_eval,
   }
   // the move we are storing
   MoveEncoding store_move = replace->best_move;
-  if (!same_key || !tt_move.is_empty() || tt_capture >= 0) {
-    store_move = tt_capture >= 0 ? MoveEncoding::capture(tt_capture) : MoveEncoding(tt_move);
+  if (!same_key || !tt_move.is_empty()) {
+    store_move = MoveEncoding(tt_move);
   }
   if (flag == TT_EXACT || !same_key ||
       depth + TT_OVERWRITE_MARGIN + 2 * in_pv > replace->depth) {
@@ -104,7 +104,6 @@ bool Transposition::find_hash(uint64_t key, NodeInfo &info) const {
       if (e.age != age_counter) // no store (cache line traffic) when unchanged
         e.age = age_counter;
       info.tt_move = e.best_move.get_move();
-      info.tt_capture = e.best_move.capture_index();
       info.depth = e.depth;
       info.flag = e.flag;
       info.score = e.value;

@@ -91,7 +91,7 @@ void MoveEncoding::encode_move(Move move) {
 MoveEncoding::MoveEncoding(Move m) { encode_move(m); }
 
 Move MoveEncoding::get_move() const {
-  if (from_index >= 32) { // no move, or a capture (stored as a move-list index)
+  if (from_index >= 32) { // no move
     return Move{};
   }
   Move move;

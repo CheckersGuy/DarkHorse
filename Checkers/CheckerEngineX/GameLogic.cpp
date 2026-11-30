@@ -536,19 +536,6 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
   return results;
 }
 
-// TT_CAPTURES: index of a capture move in the generated move list of pos (the TT
-// stores captures this way), -1 if the feature is off or the move is no capture
-static int tt_capture_index(Position pos, const Move &m) {
-  if (!TT_CAPTURES || !m.is_capture())
-    return -1;
-  MoveListe gen;
-  get_moves(pos, gen);
-  for (int i = 0; i < gen.length(); ++i)
-    if (gen[i] == m)
-      return i < 40 ? i : -1;
-  return -1;
-}
-
 namespace Search {
 Depth reduce(bool improving, int move_index, Depth depth, Ply ply, Board &board,
              Move move, bool in_pv, bool cutnode, float move_prob,
@@ -630,14 +617,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   }
   // number of legal moves before the MultiPV / singular-search filters below
   const int legal_moves = liste.length();
-  // generation order of the moves (TT capture moves are stored as an index into
-  // it); a copy is only needed when a filter changes liste
-  MoveListe gen_copy;
-  const MoveListe *gen_list = &liste;
-  if (TT_CAPTURES && ((is_root && td.num_pv_excluded > 0) || !excluded.is_empty())) {
-    gen_copy = liste;
-    gen_list = &gen_copy;
-  }
 
   if constexpr (is_root) {
     if (td.num_pv_excluded > 0) {
@@ -691,20 +670,14 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     is_tt_pv = in_pv || (found_hash && info.ttPv);
     td.ttpv_stack[ply] = is_tt_pv;
   }
-  // TT move: a capture is stored as its index in the generated move list
-  // (TT_CAPTURES; the index is checked against the list)
-  Move entry_move = info.tt_move;
-  if (TT_CAPTURES && found_hash && info.tt_capture >= 0 &&
-      info.tt_capture < gen_list->length() && (*gen_list)[info.tt_capture].is_capture())
-    entry_move = (*gen_list)[info.tt_capture];
   // At root we can still use the tt_move for move_ordering
   if (in_pv && found_hash && info.flag != Flag::None && isEval(info.score)) {
-    tt_move = entry_move;
+    tt_move = info.tt_move;
     tt_value = value_from_tt(info.score, ply, board.get_position());
   }
   if (excluded.is_empty() && !in_pv && found_hash && info.flag != Flag::None &&
       isEval(info.score)) {
-    tt_move = entry_move;
+    tt_move = info.tt_move;
     tt_value = value_from_tt(info.score, ply, board.get_position());
 
     if (info.depth >= depth && info.flag != Flag::None) {
@@ -958,7 +931,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       reduction -= LMR_TTPV_FP + (tt_value > alpha ? LMR_TTPV_ALPHA_FP : 0) +
                    (info.depth >= depth ? LMR_TTPV_DEPTH_FP : 0);
     } else if (cutnode && move != tt_move && !tt_move.is_empty() &&
-               !move.is_capture()) { // captures are not reduced (TT_CAPTURES)
+               !move.is_capture()) { // captures are not reduced
       reduction += LMR_CUTNODE_FP;
     }
     // endgames: less reduction (king endgames need deep tactics, the net is weaker)
@@ -996,8 +969,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
             TT.store_hash(false, value_to_tt(value, ply, board.get_position()),
                           value_to_tt(static_eval, ply, board.get_position()),
                           key, TT_LOWER, newDepth,
-                          (!move.is_capture()) ? move : Move{}, is_tt_pv,
-                          tt_capture_index(board.get_position(), move));
+                          (!move.is_capture()) ? move : Move{}, is_tt_pv);
           return !isDecesive(value) ? (value - prob_cut) : value;
         }
       }
@@ -1115,8 +1087,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
     TT.store_hash(in_pv, tt_value,
                   value_to_tt(static_eval, ply, board.get_position()), key,
-                  flag, depth, store_move, is_tt_pv,
-                  tt_capture_index(board.get_position(), best_move));
+                  flag, depth, store_move, is_tt_pv);
   }
 
   return best_score;
@@ -1191,22 +1162,13 @@ Value qs(ThreadData &td, Board &board, Ply ply, Line &pv, Value alpha,
     return net_val;
   }
 
-  // TT_CAPTURES: the stored best capture goes first (moves is in generation order)
-  int qs_start = 0;
-  if (TT_CAPTURES && found_hash && info.tt_capture >= 0 &&
-      info.tt_capture < moves.length()) {
-    const Move tm = moves[info.tt_capture];
-    moves.move_to_front(0, tm);
-    qs_start = 1;
-  }
-  moves.sort(board.get_position(), depth, ply, Move{}, qs_start, [&](Move move) {
+  moves.sort(board.get_position(), depth, ply, Move{}, 0, [&](Move move) {
     const uint32_t kings_captured = move.captures & board.get_position().K;
     const uint32_t pawns_captured = move.captures & (~board.get_position().K);
     return (int)(Bits::pop_count(kings_captured) * 14 +
                  Bits::pop_count(pawns_captured) * 10);
   });
   Value old_alpha = alpha;
-  Move qs_best;
   for (int i = 0; i < moves.length(); ++i) {
 
     Move move = moves[i];
@@ -1221,7 +1183,6 @@ Value qs(ThreadData &td, Board &board, Ply ply, Line &pv, Value alpha,
     if (value > bestValue) {
       bestValue = value;
       if (value > alpha) {
-        qs_best = move;
         pv.concat(move, localPV);
         if (value >= beta)
           break;
@@ -1245,8 +1206,7 @@ Value qs(ThreadData &td, Board &board, Ply ply, Line &pv, Value alpha,
     }
     TT.store_hash(in_pv, tt_value,
                   value_to_tt(static_eval, ply, board.get_position()), key,
-                  flag, 0, Move{}, is_tt_pv,
-                  tt_capture_index(board.get_position(), qs_best));
+                  flag, 0, Move{}, is_tt_pv);
   }
 
   return bestValue;

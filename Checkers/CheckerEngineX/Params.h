@@ -96,7 +96,6 @@ inline std::vector<TuneParam> &tune_params() {
       {"RFP_MAX_DEPTH", &RFP_MAX_DEPTH, 1, 1000, 0},
       // switches under test (types.h), not tuned by SPSA
       {"PC_EXCL_FIX", &PC_EXCL_FIX, 0, 1, 0},
-      {"TT_CAPTURES", &TT_CAPTURES, 0, 1, 0},
       {"ENDGAME_PIECES", &ENDGAME_PIECES, 2, 24, 0},
       {"ENDGAME_LMR_FP", &ENDGAME_LMR_FP, 0, 3072, 0},
       {"FORCING_LMP", &FORCING_LMP, 0, 1, 0},
