@@ -239,6 +239,9 @@ inline int QS_THREAT_PLIES = 0;  // qsearch threat check also at qs depth >= -th
 inline int PROMO_EXT_FP = 0;     // quiet promotion whose king cannot be taken at once
 inline int TWO_REPLY_EXT_FP = 0; // extension when there are exactly two legal moves
 inline int SE_SUBTREE = 0;       // singular extensions inside singular-search subtrees
+// moves-left (MLH) blend only for positions with at most this many pieces (24 = always);
+// 10 since 2026-12-02: without it above 10 pieces +6.0 +- 6.0 (non-regression SPRT, owner)
+inline int MLH_MAX_PIECES = 10;
 
 inline int SE_MIN_DEPTH = 6;
 inline int SE_MARGIN_X16 = 31;    // s_beta = tt_value - SE_MARGIN_X16 * depth / 16
@@ -320,6 +323,32 @@ inline void std_aligned_free(void *ptr) {
   free(ptr);
 #endif
 }
+
+// Huge pages (Linux, transparent huge pages in "madvise" mode, the WSL default): large
+// blocks that are read at random (transposition table, net weights) in 2 MB pages instead
+// of 4 KB pages, fewer TLB misses. No effect elsewhere (Windows: plain allocation).
+constexpr size_t HUGE_PAGE = size_t(2) << 20;
+
+// marks the whole 2 MB pages inside [p, p + n) for huge pages; call before the memory is
+// first written (the kernel then backs it with 2 MB pages on the first touch)
+void advise_huge_pages(void *p, size_t n);
+
+// n bytes aligned to 2 MB and marked for huge pages (free with std_aligned_free)
+inline void *alloc_huge(size_t n) {
+#if defined(__linux__)
+  const size_t m = (n + HUGE_PAGE - 1) / HUGE_PAGE * HUGE_PAGE;
+  void *p = std::aligned_alloc(HUGE_PAGE, m);
+  if (p)
+    advise_huge_pages(p, m);
+  return p;
+#else
+  return std_aligned_alloc(64, n);
+#endif
+}
+
+struct AlignedFree {
+  void operator()(void *p) const { std_aligned_free(p); }
+};
 
 inline bool isEval(Value val) { return std::abs(val) < EVAL_INFINITE; }
 

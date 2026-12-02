@@ -71,7 +71,7 @@ public:
   size_t hashHit{0u};
   uint8_t age_counter{0};
   size_t capacity{0};
-  std::unique_ptr<Cluster[]> entries;
+  std::unique_ptr<Cluster[], AlignedFree> entries;   // 2 MB pages on Linux (alloc_huge)
 
 public:
   explicit Transposition(size_t length);

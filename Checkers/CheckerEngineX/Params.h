@@ -103,6 +103,7 @@ inline std::vector<TuneParam> &tune_params() {
       {"PROMO_EXT_FP", &PROMO_EXT_FP, 0, 2048, 0},
       {"TWO_REPLY_EXT_FP", &TWO_REPLY_EXT_FP, 0, 2048, 0},
       {"SE_SUBTREE", &SE_SUBTREE, 0, 1, 0},
+      {"MLH_MAX_PIECES", &MLH_MAX_PIECES, 2, 24, 0},
       {"RAZOR_MAX_DEPTH", &RAZOR_MAX_DEPTH, 1, 1000, 0},
   };
   return params;

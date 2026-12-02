@@ -1,6 +1,5 @@
 #include "Endgame.h"
 #include "MGenerator.h"
-#include "egdb.h"
 #include "types.h"
 #include <chrono>
 #include <optional>
@@ -96,8 +95,9 @@ TB_RESULT TableBase::probe(Position pos) {
   if (handle == nullptr) {
     return TB_RESULT::UNKNOWN;
   }
-  if (pos.has_jumps() || pos.piece_count() > num_pieces ||
-      Bits::pop_count(pos.BP) > 5 || Bits::pop_count(pos.WP) > 5) {
+  // cheapest test first: most searched positions have too many pieces
+  if (pos.piece_count() > num_pieces || Bits::pop_count(pos.BP) > 5 ||
+      Bits::pop_count(pos.WP) > 5 || pos.has_jumps()) {
     return TB_RESULT::UNKNOWN;
   }
   if (handle == nullptr) {

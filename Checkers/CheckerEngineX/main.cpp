@@ -2,6 +2,7 @@
 #include <cstring>
 #include <fstream>
 #include "Bits.h"
+#include "Book.h"
 #include "CmdParser.h"
 #include "GameLogic.h"
 #include "MGenerator.h"
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -60,6 +62,17 @@ static Value search_value(const Position &pos, int time_ms, size_t max_nodes,
   auto r =
       searchValueMultiPV(b, 1, MAX_PLY, time_ms, max_nodes, false, std::cout);
   return r.front().score;
+}
+
+// Opening book (--book_file FILE --book_level 1..3, see Book.h); off by default
+static book::Book opening_book;
+static int book_level = 0;
+static std::mt19937_64 book_rng{std::random_device{}()};
+
+static std::optional<Move> book_move(const Position &pos) {
+  if (book_level <= 0 || !opening_book.loaded())
+    return std::nullopt;
+  return opening_book.probe(pos, book_level, book_rng);
 }
 
 // Book generation: expands 'depth' plies from the board and prints every
@@ -205,6 +218,14 @@ MODES
   --book                    opening-book generation: reads FENs from stdin,
                             prints the positions --book_plies deeper whose
                             score lies in the window, then "done"
+  --book_worker             opening-book generator worker (Training/BookGen):
+                            reads one FEN per line, searches every child with
+                            --nodes N (default 2000000) and prints
+                            "n from to captures score ..." (mover's view)
+  --book_file FILE          opening book (.dhbook, made by BookGen) for the
+                            match protocol and --search; --book_level 1..3 =
+                            all kinds / good / best moves (default 2)
+  --book_probe FEN          print the book moves of a position and exit
   --list_params             print the tunable search parameters
                             (name,value,min,max,step) and exit
   --policy_eval FILE        hard-label metrics of the policy net on a POL1
@@ -234,11 +255,19 @@ SEARCH
   --no_mlh                  no moves-left blend in the evaluation
                             (with --eval-loop: root value only)
   --maxdb N                 tablebases up to N pieces (Windows build only)
+  --tb_path DIR             endgame database (Kingsrow WLD) for the search in
+                            every mode (search, match protocol, eval-loop,
+                            generate); default none. --tb_pieces N (default 8,
+                            at most what DIR holds), --tb_cache MB per process
+                            (default 64). Positions with at most N pieces and
+                            no capture get the database's exact result
+  --adj_tb 1                generate: end a game at its first database position
 
 NETWORKS (the embedded nets are the default)
   --value_file FILE         load a value net (.quant, Network<2048,32,32,1,128>)
   --value_perm FILE         test: reload the embedded value net with a neuron
                             permutation (result must be bit-exact)
+  --mlh_file FILE           load a moves-left net (.quant, Network<128,32,32,1,128>)
   --policy_file FILE        load a policy net (.quant, Network<1024,32,32,128,128>)
   --policy_perm FILE        neuron permutation for --policy_file
   --policy_scale S          policy logit scale (POLICY_SCALE)
@@ -286,7 +315,9 @@ BOOK (--book)
 
 MATCH PROTOCOL (no mode; used by the Train --match tool)
   stdin commands: init HASH_MB | new_game FEN | new_move SQ SQ [CAPTURES] end_move
-                  | search MS | terminate
+                  | search MS | report_score | terminate
+  report_score: every later answer to search gets a line "score S" (mover's
+                view) before end_move (Train --adj_draw_* draw adjudication)
 
 EXAMPLES
   MainEngine --bench
@@ -295,12 +326,14 @@ EXAMPLES
 )HELP";
 }
 
+
 int main(int argl, const char **argc) {
 #if defined(__AVX512BW__)
   // MainEngine-avx512 on a CPU without AVX-512: report instead of crashing
-  if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl")) {
-    std::cerr << "MainEngine-avx512 needs a CPU with AVX-512 (AMD Zen 4+ / Intel "
-                 "server and 11th gen); use MainEngine-vnni or MainEngine" << std::endl;
+  if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl") ||
+      !__builtin_cpu_supports("avx512vnni")) {
+    std::cerr << "MainEngine-avx512 needs a CPU with AVX-512 incl. VNNI (AMD Zen 4+ / Intel "
+                 "Ice Lake+); use MainEngine-vnni or MainEngine" << std::endl;
     return 1;
   }
 #endif
@@ -313,6 +346,10 @@ int main(int argl, const char **argc) {
   }
 #endif
 
+  // the large bucket layers of the nets (value ~8 MB, policy ~4 MB) in 2 MB pages:
+  // marked before the weights are written (Linux only, see types.h)
+  advise_huge_pages(&network, sizeof(network));
+  advise_huge_pages(&policy, sizeof(policy));
   mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
   //  policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
   netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
@@ -388,6 +425,10 @@ int main(int argl, const char **argc) {
     mlh_net.load_permutation(parser.as<std::string>("mlh_perm"));
     netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
   }
+  // replaces the embedded MLH net (same architecture: Network<128, 32, 32, 1, 128>),
+  // e.g. for SPRTs of a newly trained net (Training/train_mlh.py)
+  if (parser.has_option("mlh_file"))
+    mlh_net.load_bucket(parser.as<std::string>("mlh_file"));
   // replaces the embedded value net (same architecture: Network<2048, 32, 32, 1, 128>),
   // e.g. for SPRTs of a newly trained net (Training/train_value.py)
   if (parser.has_option("value_file"))
@@ -839,7 +880,8 @@ int main(int argl, const char **argc) {
   // single-threaded: they already run as many parallel engine processes.
   int num_threads =
       parser.has_option("threads") ? parser.as<int>("threads") : 1;
-  if (parser.has_option("generate") || parser.has_option("eval-loop")) {
+  if (parser.has_option("generate") || parser.has_option("eval-loop") ||
+      parser.has_option("book_worker")) {
     num_threads = 1;
   }
   set_num_threads(num_threads);
@@ -882,6 +924,73 @@ int main(int argl, const char **argc) {
   }
 
 #endif
+  // Endgame database for the search, every mode: --tb_path DIR [--tb_pieces N]
+  // [--tb_cache MB]. Off by default (bench unchanged).
+  if (parser.has_option("tb_path")) {
+    tablebase.cache_size =
+        parser.has_option("tb_cache") ? parser.as<int>("tb_cache") : 64;
+    tablebase.load_table_base(
+        parser.as<std::string>("tb_path"),
+        parser.has_option("tb_pieces") ? parser.as<int>("tb_pieces") : 8);
+  }
+
+  // Opening book for play (Book.h): --book_file FILE [--book_level N]
+  if (parser.has_option("book_file")) {
+    std::string err;
+    if (!opening_book.load(parser.as<std::string>("book_file"), &err)) {
+      std::cerr << "book: " << err << std::endl;
+      if (parser.has_option("book_probe"))
+        return 1;
+    } else {
+      book_level = parser.has_option("book_level") ? parser.as<int>("book_level") : 2;
+      std::cerr << "book: " << opening_book.size() << " positions, level "
+                << book_level << std::endl;
+    }
+  }
+  if (parser.has_option("book_probe")) {
+    const auto pos = Position::pos_from_fen(parser.as<std::string>("book_probe"));
+    for (const auto &[m, v] : opening_book.lookup(pos)) {
+      std::cout << m.get_from_index() + 1 << (m.is_capture() ? "x" : "-")
+                << m.get_to_index() + 1 << " " << m.captures << " " << v << "\n";
+    }
+    std::cout << "end" << std::endl;
+    return 0;
+  }
+
+  // Worker of the drop-out-expansion book generator (Training/BookGen.cpp):
+  // per input FEN one line "n from to captures score ..." with every legal move
+  // (square indices 0..31, captures as a bitmask) and the score of a search of
+  // the child with --nodes N (default 2M), from the mover's view.
+  if (parser.has_option("book_worker")) {
+    const size_t nodes = parser.has_option("nodes") ? max_nodes : 2000000;
+    TT.resize_in_mb(parser.has_option("hash_size") ? hash_size : 64);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      if (line == "terminate")
+        return 0;
+      if (line.empty())
+        continue;
+      TT.age_counter++;
+      const Position pos = Position::pos_from_fen(line);
+      Position tmp = pos;
+      MoveListe liste;
+      get_moves(tmp, liste);
+      std::ostringstream out;
+      out << liste.length();
+      for (int i = 0; i < liste.length(); ++i) {
+        const Move m = liste[i];
+        Position child = pos;
+        child.make_move(m);
+        const Value q = -search_value(child, 600000, nodes);
+        out << " " << m.get_from_index() << " " << m.get_to_index() << " "
+            << m.captures << " " << q;
+      }
+      std::cout << out.str() << std::endl;
+    }
+    return 0;
+  }
 
   // Opening-book generation, driven by Training/Rust Data::create_book:
   // reads one FEN per line from stdin, prints the qualifying positions
@@ -968,6 +1077,9 @@ int main(int argl, const char **argc) {
       searchValueMultiPV(board, multipv, depth, time, max_nodes, false,
                          std::cout);
 
+    } else if (auto bm = book_move(board.get_position())) {
+      std::cout << "bestmove " << bm->get_from_index() + 1 << "-"
+                << bm->get_to_index() + 1 << " book" << std::endl;
     } else {
       // the move that would actually be played (may come from an unfinished
       // iteration, unlike the last printed one)
@@ -1035,6 +1147,18 @@ int main(int argl, const char **argc) {
 
       TT.age_counter++;
       const auto pos = Position::pos_from_fen(current);
+
+      // value-only rescoring with an endgame database (--tb_path): a position that is
+      // in the database (no capture for either side) gets its exact value at once,
+      // without a search: draw 0, win / loss +-10000 as the search would return it
+      if (!children && label_diag_ms == 0 && tablebase.loaded()) {
+        const TB_RESULT tb = tablebase.probe(pos);
+        if (tb != TB_RESULT::UNKNOWN) {
+          std::cout << (tb == TB_RESULT::WIN ? -TB_LOSS : tb == TB_RESULT::LOSS ? TB_LOSS : 0)
+                    << std::endl;
+          continue;
+        }
+      }
 
       set_mlh(!no_mlh);
       root_diag = RootDiag{};
@@ -1169,6 +1293,10 @@ int main(int argl, const char **argc) {
 
     std::mt19937_64 multipv_rng(adj_seed ^ 0x9E3779B97F4A7C15ull);
 
+    // --adj_tb 1 (with --tb_path): the game ends at its first database position
+    const bool adj_tb =
+        parser.has_option("adj_tb") && parser.as<int>("adj_tb") != 0;
+
     auto color_to_result = [](Color color) {
       return ((color == BLACK) ? BLACK_WON : WHITE_WON);
     };
@@ -1193,6 +1321,15 @@ int main(int argl, const char **argc) {
         if (liste.length() == 0) {
           result = ((board.get_mover() == BLACK) ? WHITE_WON : BLACK_WON);
           break;
+        }
+        if (adj_tb && tablebase.loaded()) {
+          const TB_RESULT tb = tablebase.probe(board.get_position());
+          if (tb != TB_RESULT::UNKNOWN) {
+            const Color mover = board.get_mover();
+            result = tb == TB_RESULT::DRAW ? DRAW
+                     : color_to_result(tb == TB_RESULT::WIN ? mover : ~mover);
+            break;
+          }
         }
 
         const bool try_multipv_this_move =
@@ -1302,6 +1439,7 @@ int main(int argl, const char **argc) {
   }
 
   std::string current;
+  bool report_score = false;
   while (std::cin >> current) {
     if (current == "init") {
       TT.age_counter = 0u;
@@ -1342,6 +1480,8 @@ int main(int argl, const char **argc) {
       board.play_move(move);
       std::cout << "update_ready"
                 << "\n";
+    } else if (current == "report_score") {
+      report_score = true;         // no reply (older match tools never send it)
     } else if (current == "search") {
       std::string time_string;
       std::cin >> time_string;
@@ -1349,10 +1489,18 @@ int main(int argl, const char **argc) {
       /*searchValue(board, bestMove, MAX_PLY, std::stoi(time_string), false,
                   std::cout);*/
 
-      auto root_moves =
-          searchValueMultiPV(board, 1, MAX_PLY, std::stoi(time_string),
-                             max_nodes, false, std::cout);
-      bestMove = root_moves[0].move;
+      bool have_score = false;
+      Value score = 0;
+      if (auto bm = book_move(board.get_position())) {
+        bestMove = *bm;            // opening book (--book_file)
+      } else {
+        auto root_moves =
+            searchValueMultiPV(board, 1, MAX_PLY, std::stoi(time_string),
+                               max_nodes, false, std::cout);
+        bestMove = root_moves[0].move;
+        score = root_moves[0].score;
+        have_score = true;
+      }
 
       std::cout << "new_move"
                 << "\n";
@@ -1363,6 +1511,10 @@ int main(int argl, const char **argc) {
         std::cout << std::to_string(Bits::bitscan_foward(captures)) << "\n";
         captures &= captures - 1u;
       }
+      // the search score (mover's view) for draw adjudication, only when the
+      // match tool asked for it ("report_score"; Train --adj_draw_*)
+      if (report_score && have_score)
+        std::cout << "score " << score << "\n";
       std::cout << "end_move"
                 << "\n";
 

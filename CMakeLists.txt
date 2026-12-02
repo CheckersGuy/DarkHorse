@@ -20,6 +20,20 @@ if (UNIX)
   link_libraries(Threads::Threads)
 endif()
 
+# Kingsrow endgame database driver (Ed Gilbert's egdb_8x8, built for Linux, see
+# Training/egdb_linux/README.md): the engine's tablebase code (Endgame.cpp, MainEngine
+# --tb_path) and tablebase adjudication in Train --match. Linked into every target.
+if (UNIX)
+  set(EGDB_LINUX ${CMAKE_CURRENT_SOURCE_DIR}/Training/egdb_linux)
+  file(GLOB EGDB_LINUX_SRC ${EGDB_LINUX}/egdb/*.cpp ${EGDB_LINUX}/engine/*.cpp ${EGDB_LINUX}/builddb/*.cpp)
+  add_library(egdb_linux STATIC ${EGDB_LINUX_SRC} ${EGDB_LINUX}/linux_glue.cpp)
+  target_include_directories(egdb_linux BEFORE PRIVATE ${EGDB_LINUX}/shim ${EGDB_LINUX}/egdb ${EGDB_LINUX}/engine ${EGDB_LINUX}/builddb)
+  target_compile_options(egdb_linux PRIVATE -fpermissive -w -include ${EGDB_LINUX}/shim/compat.h)
+  target_compile_definitions(egdb_linux PRIVATE EGDB_EXPORTS)
+  set_target_properties(egdb_linux PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  link_libraries(egdb_linux)
+endif()
+
 
 if (UNIX)
     include_directories(${CMAKE_CURRENT_SOURCE_DIR}/Training)
@@ -37,8 +51,6 @@ file(GLOB CHeaders ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/*.h)
 file(GLOB CSources ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/*.cpp)
 
 if (UNIX)
-  list(REMOVE_ITEM CHeaders ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Endgame.h)
-  list(REMOVE_ITEM CSources ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Endgame.cpp)
   list(REMOVE_ITEM CHeaders ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/helper.h)
   list(REMOVE_ITEM CSources ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/helper.cpp)
   list(REMOVE_ITEM CHeaders ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/registry.h)
@@ -61,6 +73,7 @@ list(REMOVE_ITEM TSources ${CMAKE_CURRENT_SOURCE_DIR}/Training/test.cpp)
 list(REMOVE_ITEM TSources ${CMAKE_CURRENT_SOURCE_DIR}/Training/main.cpp)
 list(REMOVE_ITEM TSources ${CMAKE_CURRENT_SOURCE_DIR}/Training/permutation.cpp)
 list(REMOVE_ITEM TSources ${CMAKE_CURRENT_SOURCE_DIR}/Training/rescorer.cpp)
+list(REMOVE_ITEM TSources ${CMAKE_CURRENT_SOURCE_DIR}/Training/BookGen.cpp)
 
 
 
@@ -74,16 +87,17 @@ target_compile_options(MainEngine-vnni PRIVATE ${VNNI_FLAGS})
 target_compile_definitions(MainEngine-vnni PUBLIC "USEDB")
 # AVX-512 variant: MainEngine-vnni plus 512-bit accumulator update and activation
 # (AMD Zen 4+ with AVX-VNNI = Zen 5, Intel with AVX-512 + AVX-VNNI). Bit-exact.
-set(AVX512_FLAGS -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavxvnni)
+set(AVX512_FLAGS -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni)
 add_executable(MainEngine-avx512 ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
 target_compile_options(MainEngine-avx512 PRIVATE ${AVX512_FLAGS})
 target_compile_definitions(MainEngine-avx512 PUBLIC "USEDB")
 set_target_properties(MainEngine-avx512 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
 # Bucket-scheme experiments (compile time, see Position::bucket_index): AVX-512 builds
 # whose value net (-vbN) or policy net (-pbN) has N buckets: 1 (none), 12 (piece count),
-# 32 (piece bands x kings), 36 (piece count x material). They need --value_file /
+# 32 (piece bands x kings), 36 (piece count x material); scheme IDs 2561 (F: B x phase,
+# 256 buckets), 2562 (G: B x kings on the board, 256), 512 (I: B x 4 piece bands). They need --value_file /
 # --policy_file with a net of that scheme (the embedded nets have 128 buckets).
-foreach(nb 1 12 32 36)
+foreach(nb 1 12 32 36 2561 2562 512)
   foreach(kind vb pb)
     set(tgt MainEngine-avx512-${kind}${nb})
     add_executable(${tgt} ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
@@ -141,6 +155,9 @@ if (UNIX)
     add_executable(Permutation ${CMAKE_CURRENT_SOURCE_DIR}/Training/permutation.cpp ${THeaders} ${TSources} ${CHeaders} ${CSources})
     # packs a .quant net into the compressed .dhn format embedded in the engine (NetPack.h)
     add_executable(NetPack ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/netpack_tool.cpp)
+    # opening-book generator (drop-out expansion over MainEngine --book_worker processes)
+    add_executable(BookGen ${CMAKE_CURRENT_SOURCE_DIR}/Training/BookGen.cpp ${CHeaders} ${CSources})
+    set_target_properties(BookGen PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
     set_target_properties(NetPack PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
     set_target_properties(Train PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
     set_target_properties(perft_check PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")

@@ -41,8 +41,7 @@ Network<1024, 32, 32, 128, POLICY_BUCKETS> policy;
 
 Reservoir reservoir;
 
-#ifdef _WIN32
-void egdb_message_callback(char *msg) {
+void egdb_message_callback(EGDB_MSG_ARG msg) {
   if (msg == nullptr)
     return;
 #ifdef CHECKERBOARD
@@ -52,7 +51,6 @@ void egdb_message_callback(char *msg) {
 #endif
   // std::cout << msg << std::endl;
 }
-#endif
 
 uint64_t current_nps() {
   const double elapsed_sec =
@@ -123,7 +121,7 @@ std::array<float, 40> get_probability_distribution(MoveListe &liste,
 
 template <typename MlhFn>
 Value blend_mlh(Value eval, Position pos, MlhFn mlh_fn) {
-  if (!USE_MLH)
+  if (!USE_MLH || pos.piece_count() > MLH_MAX_PIECES)
     return eval;
   const Value abs_eval = std::abs(eval);
   const Value ramp_lo = MLH_RAMP_LO, ramp_hi = MAX_EVAL;
@@ -209,8 +207,7 @@ static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn) {
   }
 
   Value eval;
-#ifdef _WIN32
-  auto result = tablebase.probe(pos);
+  const auto result = tablebase.loaded() ? tablebase.probe(pos) : TB_RESULT::UNKNOWN;
 
   // should probably add the mlh estimate here as well
 
@@ -229,7 +226,6 @@ static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn) {
                                                   : 0;
     return tb_value;
   }
-#endif
 
   eval = net_fn(pos, ply);
   if (eval_log_rate)
@@ -656,10 +652,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   }
 
   auto key = board.get_current_key();
-  int tab_pieces = 0;
-#ifdef _WIN32
-  tab_pieces = tablebase.num_pieces;
-#endif
+  const int tab_pieces = tablebase.num_pieces; // 0 without a database
 
   bool found_hash = TT.find_hash(key, info);
   bool is_tt_pv = false;
@@ -730,10 +723,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     }
   }
 
-#ifdef _WIN32
-
   TB_RESULT result = TB_RESULT::UNKNOWN;
-  if (!is_root && excluded.is_empty() &&
+  if (tablebase.loaded() && !is_root && excluded.is_empty() &&
       ((result = tablebase.probe(board.get_position())) !=
        TB_RESULT::UNKNOWN)) {
 
@@ -766,7 +757,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       }
     }
   }
-#endif
 
   if (!is_tt_pv && depth <= RFP_MAX_DEPTH && static_eval >= beta &&
       tt_move.is_empty() &&

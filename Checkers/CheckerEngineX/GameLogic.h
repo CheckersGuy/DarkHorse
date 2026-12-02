@@ -20,11 +20,10 @@
 #include <optional>
 #include <random>
 #include <unordered_set>
-#ifdef _WIN32
+// endgame database (optional: nothing is probed until one is loaded, on Linux with
+// MainEngine --tb_path)
 #include "Endgame.h"
-#include "egdb.h"
 inline TableBase tablebase;
-#endif
 
 struct ThreadData; // Thread.h
 extern uint64_t counter;

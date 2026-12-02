@@ -1,10 +1,46 @@
 #include "CheckerBoard.h"
+#include "Book.h"
+#include <algorithm>
 #include "GameLogic.h"
 #include "Thread.h"
 #include "registry.h"
 #include "types.h"
 #include "NetPack.h"
 bool engine_initialized = false;
+
+// Opening book: DarkHorse.book next to the DLL (a separate download, made by
+// Training/BookGen), used at CheckerBoard's book level (Engine -> Book:
+// "set book N", 0 = off, 1 = all kinds of moves, 2 = good moves, 3 = best moves)
+static book::Book cb_book;
+static int cb_book_level = 0;
+static bool cb_book_tried = false;
+static std::string cb_book_msg = "no book loaded";
+static std::mt19937_64 cb_book_rng{std::random_device{}()};
+
+static std::string dll_directory() {
+  HMODULE h = nullptr;
+  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCSTR>(&dll_directory), &h))
+    return "";
+  char buf[MAX_PATH];
+  const DWORD n = GetModuleFileNameA(h, buf, MAX_PATH);
+  const std::string path(buf, n);
+  const auto slash = path.find_last_of("\\/");
+  return slash == std::string::npos ? "" : path.substr(0, slash + 1);
+}
+
+static void ensure_book() {
+  if (cb_book_tried)
+    return;
+  cb_book_tried = true;
+  const std::string path = dll_directory() + "DarkHorse.book";
+  std::string err;
+  if (cb_book.load(path, &err))
+    cb_book_msg = "book: " + std::to_string(cb_book.size()) + " positions (" + path + ")";
+  else
+    cb_book_msg = "no book (" + err + ")";
+}
 Board game_board;
 
 int num_draw_scores = 0;
@@ -28,9 +64,10 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
                        struct CBmove *move) {
 #if defined(__AVX512BW__)
   // AVX-512 build on a CPU without AVX-512: report instead of crashing
-  if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl")) {
-    snprintf(str, 1024, "DarkHorse-avx512 needs a CPU with AVX-512; use the vnni "
-                        "or avx2 engine");
+  if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl") ||
+      !__builtin_cpu_supports("avx512vnni")) {
+    snprintf(str, 1024, "DarkHorse-avx512 needs a CPU with AVX-512 incl. VNNI (AMD Zen 4+, "
+                        "Intel Ice Lake+); use the vnni or avx2 engine");
     return 0;
   }
 #endif
@@ -101,6 +138,7 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
     num_threads = Registry::get_threads().value_or(num_threads);
     set_num_threads(num_threads);
     TM_ENABLED = Registry::get_tm().value_or(TM_ENABLED);
+    cb_book_level = Registry::get_book_level().value_or(cb_book_level);
     db_path = Registry::get_db_path().value_or(db_path);
     max_db_pieces = Registry::get_max_db_pieces().value_or(max_db_pieces);
     db_size_in_mb = Registry::get_db_size().value_or(db_size_in_mb);
@@ -150,10 +188,21 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
   // auto root_moves = searchValueMultiPV(board, 1, MAX_PLY, time_to_use,
   //                                    max_nodes, false, std::cout);
 
-  auto root_moves = searchValueMultiPV(game_board, 1, MAX_PLY, time_to_use,
-                                       max_nodes, false, std::cout);
-  auto value = root_moves.front().score;
-  best = root_moves.front().move;
+  Value value = 0;
+  std::optional<Move> bm;
+  if (cb_book_level > 0) {
+    ensure_book();
+    bm = cb_book.probe(game_board.get_position(), cb_book_level, cb_book_rng);
+  }
+  if (bm) {
+    best = *bm;
+    snprintf(str, 1024, "book move");
+  } else {
+    auto root_moves = searchValueMultiPV(game_board, 1, MAX_PLY, time_to_use,
+                                         max_nodes, false, std::cout);
+    value = root_moves.front().score;
+    best = root_moves.front().move;
+  }
   auto t2 = std::chrono::high_resolution_clock::now();
   auto duration = (t2 - t1);
   auto time_searched =
@@ -204,7 +253,12 @@ int enginecommand(char str[256], char reply[1024]) {
 #ifndef DARKHORSE_VERSION
 #define DARKHORSE_VERSION "1.1"
 #endif
-#if defined(__AVXVNNI__)
+#if defined(__AVX512BW__)
+  if (strcmp(command, "name") == 0) {
+    snprintf(reply, REPLY_MAX, "DarkHorse-avx512 v" DARKHORSE_VERSION);
+    return 1;
+  }
+#elif defined(__AVXVNNI__)
   if (strcmp(command, "name") == 0) {
     snprintf(reply, REPLY_MAX, "DarkHorse-vnni v" DARKHORSE_VERSION);
     return 1;
@@ -222,7 +276,8 @@ int enginecommand(char str[256], char reply[1024]) {
 #endif
 
   if (strcmp(command, "about") == 0) {
-    snprintf(reply, REPLY_MAX, "Created by Robin Messemer");
+    ensure_book();
+    snprintf(reply, REPLY_MAX, "Created by Robin Messemer\n%s", cb_book_msg.c_str());
     return 1;
   }
 
@@ -234,6 +289,16 @@ int enginecommand(char str[256], char reply[1024]) {
       // saving the hash_size in the registry
       Registry::set_hash_size(hash_size_in_mb);
       engine_initialized = false;
+      return 1;
+    }
+
+    // Engine -> Book in CheckerBoard: "set book N" (0..3)
+    if (strcmp(param1, "book") == 0) {
+      cb_book_level = std::clamp((int)strtol(param2, &stopstring, 10), 0, 3);
+      Registry::set_book_level(cb_book_level);
+      if (cb_book_level > 0)
+        ensure_book();
+      snprintf(reply, REPLY_MAX, "book level %d, %s", cb_book_level, cb_book_msg.c_str());
       return 1;
     }
 
@@ -330,6 +395,12 @@ int enginecommand(char str[256], char reply[1024]) {
         strcmp(param1, "threads") == 0) {
       num_threads = Registry::get_threads().value_or(num_threads);
       snprintf(reply, REPLY_MAX, "%d", num_threads);
+      return 1;
+    }
+
+    if (strcmp(param1, "book") == 0) {
+      cb_book_level = Registry::get_book_level().value_or(cb_book_level);
+      snprintf(reply, REPLY_MAX, "%d", cb_book_level);
       return 1;
     }
 

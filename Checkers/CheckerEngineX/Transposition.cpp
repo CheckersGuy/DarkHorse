@@ -5,6 +5,21 @@
 #include "Transposition.h"
 #include "types.h"
 #include <cstdint>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
+void advise_huge_pages(void *p, size_t n) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+  const uintptr_t lo = (a + HUGE_PAGE - 1) / HUGE_PAGE * HUGE_PAGE, hi = (a + n) / HUGE_PAGE * HUGE_PAGE;
+  if (hi > lo)
+    madvise(reinterpret_cast<void *>(lo), hi - lo, MADV_HUGEPAGE);
+#else
+  (void)p;
+  (void)n;
+#endif
+}
 
 Transposition TT;
 
@@ -12,7 +27,9 @@ Transposition::Transposition(size_t capacity) { resize(capacity); }
 
 void Transposition::resize(size_t capa) {
   capacity = capa;
-  entries = std::make_unique<Cluster[]>(capacity);
+  entries.reset(nullptr);   // free the old table first (peak memory)
+  // Cluster is trivially copyable: raw memory, clear() writes every cluster
+  entries.reset(static_cast<Cluster *>(alloc_huge(capacity * sizeof(Cluster))));
   clear();
 }
 

@@ -2,10 +2,15 @@
 #include "Move.h"
 #include "Position.h"
 
+// Kingsrow endgame database driver: egdb64.dll on Windows, the same driver built
+// for Linux otherwise (Training/egdb_linux, same API)
 #ifdef _WIN32
 #include "egdb.h"
+typedef char *EGDB_MSG_ARG;
+#else
+#include "../../Training/egdb_linux/egdb_api.h"
+typedef const char *EGDB_MSG_ARG;
 #endif
-#include "egdb.h"
 #include "types.h"
 #include <cstdint>
 #include <optional>
@@ -13,7 +18,7 @@
 #include <string>
 #include <unordered_map>
 
-void egdb_message_callback(char *msg);
+void egdb_message_callback(EGDB_MSG_ARG msg);
 
 struct TableBase {
 
@@ -26,6 +31,9 @@ struct TableBase {
   char *reply;
 #endif
   ~TableBase();
+
+  // a WLD database is open (probe() returns UNKNOWN at once otherwise)
+  bool loaded() const { return handle != nullptr; }
 
   void load_table_base(std::string path, int num_pieces);
 

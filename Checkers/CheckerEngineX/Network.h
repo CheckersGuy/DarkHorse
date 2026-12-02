@@ -114,9 +114,11 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS> struct Network {
     }
   }
 
-  using FirstLayer = SparseLayer<L1, L2, NUM_BUCKETS>;
-  using SecondLayer = QLayer<L2, L3, Activation::SqRelu, NUM_BUCKETS>;
-  using OutLayer = QLayer<L3, Out, Activation::Id, NUM_BUCKETS>;
+  // NUM_BUCKETS is the bucket scheme ID (Position::bucket_index); the layers get its count
+  static constexpr int BUCKET_COUNT = Position::bucket_count(NUM_BUCKETS);
+  using FirstLayer = SparseLayer<L1, L2, BUCKET_COUNT>;
+  using SecondLayer = QLayer<L2, L3, Activation::SqRelu, BUCKET_COUNT>;
+  using OutLayer = QLayer<L3, Out, Activation::Id, BUCKET_COUNT>;
 
   // ---- weights: shared read-only by all threads ----
   Accumulator<2 * L1> accumulator;

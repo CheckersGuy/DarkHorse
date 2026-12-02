@@ -168,6 +168,49 @@ template <int In, int Out, int NUM_BUCKETS> struct SparseLayer {
                uint16_t *nnz) const {
     const auto w_offset = bucket_index * PadInDim * OutDim;
     const auto b_offset = bucket_index * OutDim;
+#if defined(__AVX512VNNI__)
+    // 512 bit: one column (OutDim x 4 int8 = 128 bytes for OutDim 32) is OutDim / 16
+    // zmm registers, the same bytes and order as the 256-bit path's OutDim / 8 ymm.
+    // Two accumulator sets (even / odd non-zero inputs) keep enough independent
+    // dpbusd in flight; integer sums, so the result is identical to the AVX2 path.
+    {
+      constexpr int R = OutDim / 16;
+      __m512i acc0[R], acc1[R];
+      const int32_t *input32 = reinterpret_cast<const int32_t *>(input);
+      uint32_t count = 0;
+      find_nnz_version3<InDim / CHUNKSIZE>(reinterpret_cast<int32_t *>(input), nnz, count);
+      for (int k = 0; k < R; ++k) {
+        acc0[k] = _mm512_loadu_si512(biases + b_offset + 16 * k);
+        acc1[k] = _mm512_setzero_si512();
+      }
+      const int8_t *wb = weights + w_offset;
+      uint32_t j = 0;
+      for (; j + 1 < count; j += 2) {
+        const auto i0 = nnz[j], i1 = nnz[j + 1];
+        const __m512i in0 = _mm512_set1_epi32(input32[i0]);
+        const __m512i in1 = _mm512_set1_epi32(input32[i1]);
+        const __m512i *c0 = reinterpret_cast<const __m512i *>(wb + i0 * OutDim * CHUNKSIZE);
+        const __m512i *c1 = reinterpret_cast<const __m512i *>(wb + i1 * OutDim * CHUNKSIZE);
+        for (int k = 0; k < R; ++k) {
+          acc0[k] = _mm512_dpbusd_epi32(acc0[k], in0, _mm512_load_si512(c0 + k));
+          acc1[k] = _mm512_dpbusd_epi32(acc1[k], in1, _mm512_load_si512(c1 + k));
+        }
+      }
+      if (j < count) {
+        const auto i0 = nnz[j];
+        const __m512i in0 = _mm512_set1_epi32(input32[i0]);
+        const __m512i *c0 = reinterpret_cast<const __m512i *>(wb + i0 * OutDim * CHUNKSIZE);
+        for (int k = 0; k < R; ++k)
+          acc0[k] = _mm512_dpbusd_epi32(acc0[k], in0, _mm512_load_si512(c0 + k));
+      }
+      for (int k = 0; k < R; ++k)
+        _mm512_storeu_si512(buffer + 16 * k,
+                            _mm512_srai_epi32(_mm512_add_epi32(acc0[k], acc1[k]), 6));
+      auto *out = input + PadInDim;
+      Simd::clipped8<PadOutDim>(&buffer[0], out);
+      return out;
+    }
+#endif
     // number of output registers for avx2
 
     const auto numRegs = OutDim / 8;
