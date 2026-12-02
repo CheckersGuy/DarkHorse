@@ -23,19 +23,26 @@ training data and nets. Detailed history, SPRT results and all decisions:
   tensor, ~105 ms single-threaded decode for all three nets, 15.75 MB -> 9.50 MB).
 - Do not kill the owner's own processes. Use they/them for the owner.
 - New search features: behind a switch/parameter (default off, bench bit-exact), SPRT
-  20 ms `mixed_70_150.book` `--sprt 0 3`; H0 -> remove completely, H1 -> default.
-  Book (since 2026-11-28): `mixed_70_150.book` = all of `unbalanced_70_150.book` (normal
-  openings, |depth-12 score| 70-150) + 25 % 11-man ballot positions selected the same way
-  (`ballot_70_150.book`: 144 11-man starts + 2 plies (the ballots) + 4 plies, depth-1
-  |score| 30-300, then depth 12 |score| 70-150; built with `movegen bookargs`). The SPRT
-  book had no ballot structures, while CheckerBoard matches are played from 11-man ballots.
+  20 ms `mixed_40_100.book` `--sprt 0 3`; H0 -> remove completely, H1 -> default.
+  Book (since 2026-11-30, owner; default for SPRT and SPSA): `mixed_40_100.book` = all of
+  `unbalanced_40_100.book` (normal openings, |depth-12 score| 40-100) + 25 % 11-man ballot
+  positions (`ballot_40_100.book`: 144 11-man starts + 2 plies (the ballots) + 4 plies,
+  depth-1 |score| 30-300, then depth 12 |score| 40-100; `movegen bookargs`), mixed with
+  seed 20261128. 53,643 openings. Before: `mixed_70_150.book` (same recipe, 70-150; used
+  for all SPRTs/SPSA 2026-11-28/29, Elo values of the two books are not comparable).
+  Why: time-odds test 100 ms vs 20 ms (current engine): 70_150 +52 +- 13 Elo (364 games,
+  31 % draws, penta [0 3 119 56 0]), 40_100 +60 +- 13 (399 games, 62 % draws, penta
+  [0 5 120 70 1]); same sensitivity per game pair ((mean-1)/sd: 0.61 vs 0.64), 40_100 is closer to the
+  drawish balanced 11-man ballots of the CheckerBoard matches against Cake. In both books
+  ~65 % of the pairs end 1-1 (70_150 mostly win+loss, 40_100 mostly two draws).
 
 ## Layout and builds
 
 - Engine: `Checkers/CheckerEngineX/` (main.cpp = CLI, `MainEngine --help` lists every
   option). CMake from the repo root: `cmake . && cmake --build . --target MainEngine
   MainEngine-vnni Train` -> binaries in `cmake-build-debug/`. Bench signature:
-  `MainEngine --bench` -> `bench nodes 1267152` (must stay identical for refactors).
+  `MainEngine --bench` -> `bench nodes 1444082` (must stay identical for refactors; 1267152 before
+  MLH_MAX_PIECES=10 on 2026-12-02).
 - Windows/CheckerBoard: target `Dark` builds `DarkHorse-<ver>-avx2.dll` and
   `DarkHorse-<ver>-vnni.dll` (version in CMakeLists.txt, DARKHORSE_VERSION).
 - Match/SPRT tool: `cmake-build-debug/Train --match ...` (`Train --help`); engines are
@@ -52,6 +59,140 @@ training data and nets. Detailed history, SPRT results and all decisions:
   `Training/train_value.py`, model code `Training/Experimental.py`, loop
   `Training/lean_loop.py`. Defaults: QAT (bit-exact engine int8), cosine LR, epoch
   rotation of the loader, CUDA graphs, soft labels T=20 for policy runs.
+
+## Local value-data run (vrun): 4B unique (owner, 2026-12-01)
+
+`/mnt/c/TrainingData/vrun` (local_run.sh, value-only labels) was started for 8B; lowered to
+**4B unique positions** (`.args` 4000000000, pieces.target 177). Why: cross-piece duplicates
+measured over the first 86 pieces (1/64 hash sample): 4.30B generated -> 2.36B unique, and each
+new piece was already 56 % duplicates (rising); 8B unique would have needed ~21-24B generated
+(~5-6 more days). Expected (regret fit on new.val, 125M..1B): 4B ~10.1-10.5, 8B ~9.4-10.1
+(1B40: 11.58); 8B is maybe 2-4 Elo more. A 1B epoch takes ~21 min (value2048, 1B40 run).
+
+## Tablebases on Linux and tablebase adjudication (2026-12-01)
+
+- `Training/egdb_linux/`: Ed Gilbert's Kingsrow driver (github.com/eygilbert/egdb_8x8, Boost
+  licence) built for Linux with a small Windows-API shim (see its README.md); CMake library
+  `egdb_linux`, same API as the Windows `egdb64.dll` (`egdb_api.h`). Only the Kingsrow WLD
+  formats v1/v2 (`.cpr1/.idx1`, `C:\kr_english_wld`) are built. Files for <= 8 pieces: copy in
+  `Training/TableBases/kr_wld8` (3.6 GB, not in git; 10 pieces = 103 GB on C:). Opening takes
+  4-9 s; a few million lookups per second per thread with a warm cache. A value is only valid
+  when NEITHER side has a capture.
+- `Train --match --tb_path DIR [--tb_pieces 8] [--tb_cache MB] [--tb_shadow]`: a game ends at
+  its first database position with the exact result. Default ON for SPRTs and SPSA runs from
+  the control page and in `spsa.py` (8 pieces = the CheckerBoard match condition, owner).
+  Games average ~55 plies instead of ~413 (99.5 % of games reach the database).
+- Verification: 200k random positions and 3.3M database positions from ~9,900 real SPRT games,
+  each stored value = minimax of the values one move later: 0 mismatches; constructed
+  win/loss/draw start positions give the expected results in both colour assignments; 592
+  adjudicated games of a real match: recorded result = database value of the final position.
+- Note: in games played out without tablebases, 1.9 % ended differently from the database
+  value of their first database position (engines failing to win won endgames or losing drawn
+  ones). Adjudicated SPRTs measure play down to 8 pieces only.
+- Draw adjudication by score (`--adj_draw_*`, shadow by default in SPRTs): NOT safe as a
+  hard rule: in SPRT lmrmass it fired in 2,055 games and 1 of them ended decisively.
+- Speed with adjudication (2026-12-02): SPRT `lmrmass_tb` 3,537 games in 4 min 21 s
+  (~49,000 games/hour, was ~4,800); SPSA 600 iterations x 28 games in 19 min.
+- **Engine search with tablebases on Linux** (2026-12-02, optional, default off, bench
+  unchanged): `MainEngine --tb_path DIR [--tb_pieces N=8] [--tb_cache MB=64]` in every mode
+  (search, match protocol, eval-loop, generate). Endgame.cpp is built on Linux now and the
+  former `#ifdef _WIN32` tablebase code in GameLogic.cpp is active whenever a database is
+  loaded. Only WLD (no DTW/MTC on Linux). Database positions return exactly 0 (draw) or
+  +-(10000 - ply) (win/loss). `--adj_tb 1` (generate): games end at the first database position.
+- **Rescoring / generation**: movegen appends the environment variable `DH_ENGINE_ARGS` to
+  every engine it starts (rescore, vrescore, generate). `cloud_rescore.sh`: `TB_PATH=DIR
+  [TB_PIECES=9] [TB_CACHE=100]` in the environment or in `WORKDIR/tb.env`; the setting is
+  recorded in `WORKDIR/tb.used` and must not change during a run (labels would be mixed).
+  Generation: set `DH_ENGINE_ARGS` by hand, e.g. `--tb_path DIR --tb_pieces 8 --adj_tb 1`.
+- Database copies on the Linux disk: `Training/TableBases/kr_wld8` (3.6 GB) and `kr_wld9`
+  (10 GB, hard links to the 8-piece files + db9). The 10-piece files (100 GB more) are only
+  on `C:`; reading them through /mnt/c is too slow for rescoring (measured: 105 positions/s
+  against 1,168 without a database, single engine; 9 pieces from the Linux disk: 1,165).
+- Measurements on 20,000 data positions (value rescoring, node budget as usual): labels of
+  database positions = database verdict in 19,835 of 19,835 (8 pieces) and 10,839 of 10,841
+  (10 pieces). Labels that move by more than 100 (clamped +-500) against rescoring without
+  a database: <= 8 pieces 5.3 %; with 9 pieces: 9-piece positions 6.0 %, 10-piece 5.9 %,
+  11-12 2.8 %, 13-16 1.3 %; with 10 pieces: 10-piece positions 15.4 %, 11-12 6.7 %, 13-16 3.8 %.
+- Value-only rescoring answers a position that is itself in the database directly (no search:
+  0 / +-10000). 20,000 positions with <= 8 pieces: 7.2 s -> 1.5 s. But searches of larger
+  positions get slower with a database loaded (probes: 9-10 pieces +3..8 %, 11-12 +12..22 %,
+  13+ +3..10 %), so on the real mix rescoring speed is about unchanged (8 pieces ~-3 %,
+  9 pieces ~+1 %): the database buys label quality, not time.
+- Generation mix (60k positions each, tiny.book): share of positions with <= 8 pieces 41.9 %
+  plain, 28.7 % with database search, 9.0 % with `--adj_tb 1`.
+- **4B run (vrun) rescoring uses the 9-piece database (owner, 2026-12-02):**
+  `vrun/rescore/tb.env` (TB_PATH=Training/TableBases/kr_wld9, TB_PIECES=9, TB_CACHE=100) and
+  new binaries in `vrun/bin` (engine bench 1267152, old ones kept as `*.old_*notb`), swapped
+  during piece 149; the rescoring call was dry-run with exactly these files. Its labels:
+  database positions exactly 0 or +-10000, so the run's new validation set is not comparable
+  with new.val. The 10-piece database was not used (100 GB more on the Linux disk, no time
+  gain, C: too tight); possible later for a separate rescoring of 10-12-piece positions.
+- **Experiment campaign 2026-12-02** (unattended, files in `Training/experiments/2026-12-02/`:
+  `summary.txt`, `results.csv`, logs; runner `Training/scripts/exp_queue.py`; two-stage SPRTs
+  20 ms, mixed_40_100, tablebase adjudication): 81 SPRTs + 4 SPSA runs.
+  - H1: engine search with the 8-piece tablebase (`tb_path`) **+11.2 +- 6.1**; from then on
+    both engines searched with it (CheckerBoard setup, owner).
+  - H1 alone, but NOT confirmed together: `TWO_REPLY_EXT_FP=400` +3.9 +- 3.0 and a full SPSA
+    re-tune of the 61 parameters +2.3 +- 1.7 (values: `spsa_f1_state.json`). Both together
+    against the tablebase baseline: +0.4 +- 2.1 (11,292 games, H0) and -1.3 +- 3.3 (4,653
+    games, H0). Not made defaults (selection effect: 2 lucky passes out of ~75 tests).
+  - H0, code removed again (engine sources restored from `snapshot_before/`, bench 1267152;
+    the code with all switches is kept as `after_campaign_*`): forcing-move LMP/LMR, deeper
+    quiescence threat check, promotion extension / no LMR for promotions, endgame LMR
+    (8/10/12 pieces), SE in verification subtrees, capture ordering by exchange / into won
+    tablebase positions, runaway man, blocked quiescence leaves, all-node LMR, razoring blend,
+    PV double extension, tablebase pruning margin, tablebase capture resolve, escape LMR,
+    eval-distance LMR (closest: +1.0 +- 1.3, stage 2 +0.3 +- 1.3), king-move LMR, near-promotion
+    LMR, futility pruning, hindsight extension, cutoff-count LMR, tempo guard for RFP,
+    mobility-restriction LMR, surprise extension, policy-entropy LMR, follow-PV guard, singular
+    refinements (exact margin, discard hash move, LMR after singular), LMR cap for first moves,
+    depth-independent ln(1/p) LMR, staged re-search, razoring at all-nodes only, cut-node LMR
+    without hash move, PV hash move depth >= 1, path probability, critical chain; small SPSA of
+    PV policy scale + endgame RFP/razor margins (-1.3 +- 3.3); two-reply strength tune (519 vs
+    400: -0.1 +- 2.5).
+  - Research report with further ideas (incl. an error-estimate output on the value net):
+    `reports/Novel checkers search heuristics.md`.
+- Search tests 2026-12-01/02, all removed: history on the policy (stopped at -1.5 +- 5.1),
+  correction history keyed by the value net's hidden layer (stopped at -3.9 +- 6.2; offline
+  the key mostly measures eval size), LMR by searched policy mass (H0 -2.5 +- 3.9 with
+  adjudication; SPSA drove it to ~0),
+  less LMR when the last move left the static eval unchanged (H0 -4.7 +- 4.9 with adjudication).
+
+## Moves-left (MLH) net, 2026-12-02
+
+- **Default `MLH_MAX_PIECES = 10`** (types.h/Params.h): the moves-left blend only for positions
+  with <= 10 pieces. SPRT [0,3] vs the old behaviour (24), both with 8-piece tablebase search,
+  tablebase adjudication: **H1 +5.6 +- 4.0** (2,976 games); non-regression tests before: <= 10
+  pieces +6.0 +- 6.0, no MLH at all +2.2 +- 4.1 (both H1 [-3,1]). MLH kept for endgames because
+  the adjudicated SPRTs cannot see tablebase-win conversion (WLD only, no DTW in the DLL).
+  Bench 1444082 (old value with `--MLH_MAX_PIECES 24`: 1267152).
+- Retraining on the old MLH data (`TrainingData/mlh-train.pol1.samples` / `mlh-val.pol1.samples`,
+  converted by `scripts/mlh_to_pol1.py`; `train_mlh.py` + `mlh_net.py`, QAT, lean loop) gives the
+  same accuracy as the embedded net (val loss 15.33e-3, MAE ~26 plies): the label (plies until the
+  game ended) is mostly noise. 64 wide 15.54, 32 wide 15.75 (MAE +0.25 / +0.5 plies); nets in
+  `Networks/mlh{128,64,32}_qat_b32k_384.0M_9.quant`. A table by pieces/kings/material is far worse
+  (MAE 33-37). The MLH net costs ~6 % of the search time. Engine option `--mlh_file FILE`.
+
+## Opening book (drop-out expansion, 2026-11-30)
+
+- Generator `cmake-build-debug/BookGen` (`Training/BookGen.cpp`), run from `cmake-build-debug/`:
+  `BookGen run WORK ../Training/Positions/book_roots.txt WORKERS [nodes=2000000 ply_cost=1
+  units_per_ply=10 max_ply=60 min_pieces=12 max_abs=400]`. Workers are `MainEngine
+  --book_worker` processes (every child of a position searched with the node budget).
+  Expansion cost = plies + (best value - move value) / units_per_ply; cheapest first.
+  Resumable at any time (`WORK/expansions.log`, append only; lock file); `WORK/status.txt`
+  is updated every 30 s. `BookGen status WORK ROOTS`, `BookGen export WORK ROOTS
+  OUT.dhbook [margin=50]`, `BookGen dump` + `Training/scripts/bookgen_check.py`
+  (independent check of values and costs).
+- Roots (owner): start position, 174 ACF 3-move ballots, 144 11-man starts (`free=2`:
+  the two ballot plies cost nothing). Leaf budget 2M nodes (owner).
+- Book file `.dhbook` (`Book.h`): separate download, never embedded; books go to
+  `Training/Books/` (ignored by git). MainEngine: `--book_file F --book_level 1..3`
+  (all kinds / good / best moves = within 25 / 10 / 0 units of the best), off by default;
+  `--book_probe FEN`. CheckerBoard DLL: `DarkHorse.book` next to the DLL, level via
+  CheckerBoard's Engine -> Book menu (`set book N`, saved in the registry, default 0).
+- To measure: Train --match book on vs off from the 11-man/3-move ballots
+  (`--opts1 book_file=/abs/X.dhbook book_level=2`).
 
 ## Data pipeline
 
@@ -156,6 +297,20 @@ resumes correctly, no duplicates, no train/val overlap, block is a subset of tra
   print their filter size at the start.
 
 ## Current state (2026-11-25)
+
+
+- **Bucket schemes and MoE (2026-11-29/30, decided: keep 128 buckets = B):** value nets, 3 epochs on 1B,
+  compared with B (central-square pattern, 128). Node SPRTs (6000 nodes, [0,3]): C 12 -18.9, D 32 -15.9,
+  E 36 -10.2, F 256 (B x phase) -0.6 (all H0); G 256 (B x kings on the board) +5.9 +- 4.1 and I 512
+  (B x 4 piece bands) +4.4 +- 3.3 (H1). But larger bucket layers are slower (G ~12 % fewer nodes/s, alone
+  and with 14 parallel engines alike; C/D/E 6-10 % faster): time SPRT G vs B (20 ms) -0.5 +- 3.4 after
+  6595 games, so no gain at equal time. A 40-epoch G run led the embedded net's run by ~1.4 % loss
+  (stable from epoch 3); paused after 10 epochs (Networks/value2048_G_1B40_998.5M_ckpt). Engine builds
+  -vbN / -pbN for scheme IDs 1, 12, 32, 36, 2561 (F), 2562 (G), 512 (I) remain (Position::bucket_index).
+  MoE (learned router instead of buckets) tried in four variants (from scratch; upcycled from B top-1;
+  top-2 with router lr x0.01): never better than B (top-2 upcycled: 1.9 % worse than B trained on with
+  the same schedule); removed from the code. Untested idea: "G light" (first expert layer by B, only the
+  small layers split by kings) to keep B's speed.
 
 
 - **SPSA run 6 embedded (2026-11-29):** 3000 iterations on `mixed_70_150.book` (10 ms, 61 parameters incl. the

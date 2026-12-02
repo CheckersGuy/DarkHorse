@@ -1033,3 +1033,18 @@ Training/merged_sprts.json
 # the web UI keeps its own modules in src/lib (the lib/ rule above is for Python builds)
 !Training/webui/src/lib/
 Training/Trash/
+Training/remote_access.json
+
+# opening books made by Training/BookGen (separate download, not in git)
+Training/Books/
+
+# endgame database files (copied from C:\kr_english_wld, not in git)
+Training/TableBases/
+
+# deep-research notes and reports (local)
+research_notes/
+reports/
+
+# local experiment output (logs, campaign results)
+Training/experiments/
+Training/exp_logs/
