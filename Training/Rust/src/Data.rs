@@ -134,6 +134,9 @@ fn rescoring_pol1(
     let per_pos_ms = 1.0 + if children { AVG_CHILDREN } else { 0.0 };
     let est_hours = to_rescore as f64 * per_pos_ms / 1000.0 / num_workers as f64 / 3600.0;
     println!("{} positions, estimated {:.2} hours ({})", to_rescore, est_hours, budget);
+    if !extra_engine_args().is_empty() {
+        println!("extra engine options (DH_ENGINE_ARGS): {}", extra_engine_args());
+    }
 
     let (work_tx, work_rx) = mpsc::sync_channel::<PolicySample>(queue_capacity);
     let work_rx = Arc::new(Mutex::new(work_rx));
@@ -174,10 +177,11 @@ fn rescoring_pol1(
         let worker_bar = bar.clone();
         let budget = budget.to_string();
         worker_handles.push(thread::spawn(move || {
+            let extra = extra_engine_args();
             let engine_args = if children {
-                format!("--eval-loop --children --no_mlh {} --hash_size 64", budget)
+                format!("--eval-loop --children --no_mlh {} --hash_size 64 {}", budget, extra)
             } else {
-                format!("--eval-loop --no_mlh {} --hash_size 64", budget)
+                format!("--eval-loop --no_mlh {} --hash_size 64 {}", budget, extra)
             };
             let mut command = Command::new("./MainEngine")
                 .args(engine_args.split_whitespace())
@@ -334,6 +338,14 @@ pub struct Generator<'a> {
     pub start_opening: usize,
     /// false-positive rate of the run's Bloom filter (unique count / dedup)
     pub bloom_fp: f64,
+}
+
+/// Extra options for every engine process of rescoring and generation, from the
+/// environment: DH_ENGINE_ARGS="--tb_path DIR --tb_pieces 9 --tb_cache 100" makes the
+/// engines search with the endgame database (labels of database positions are exact);
+/// for generation also "--adj_tb 1" (games end at their first database position).
+pub fn extra_engine_args() -> String {
+    std::env::var("DH_ENGINE_ARGS").unwrap_or_default()
 }
 
 const RESCORE_VALUE_THRESHOLD: i16 = 5000; // don't bother rescoring decisive/TB-range evals
@@ -1213,8 +1225,9 @@ impl<'a> Generator<'a> {
                          --multi-pv-prob 0.9 
                          --multi-pv-eval-diff 65 
                          --multi-pv-min-pieces 10
+                         {}
                         ",
-                        budget, depth, worker_seed, sampling
+                        budget, depth, worker_seed, sampling, extra_engine_args()
                     );
                 let mut command = Command::new("./MainEngine")
                     .args(engine_args.split_whitespace())

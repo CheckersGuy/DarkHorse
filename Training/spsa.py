@@ -39,6 +39,9 @@ BUILD_DIR = os.path.join(ROOT, "cmake-build-debug")   # the match tool runs here
 ENGINE_DIR = os.path.join(ROOT, "Training", "Engines")
 # tuned separately per net (spsa.py --only NAME), never in a normal SPSA run
 SCALE_PARAMS = {"VALUE_SCALE_X100", "POLICY_SCALE_X100"}
+# endgame database for tablebase adjudication of the match games (Train --tb_path): games end at
+# their first position with at most 8 pieces, as in CheckerBoard matches with the 8-piece database
+TB_DEFAULT = os.path.join(ROOT, "Training", "TableBases", "kr_wld8")
 
 FINAL_RE = re.compile(r"^Final: games (\d+)\s+W-L-D (\d+)-(\d+)-(\d+)")
 
@@ -74,8 +77,10 @@ def play(args, plus, minus, seed):
     cmd = ["./Train", "--match", "--engines", args.engine, args.engine,
            "--time", str(args.time), str(args.time),
            "--threads", str(args.threads), "--num_games", str(num_games),
-           "--book", args.book, "--book_seed", str(seed),
-           "--opts1", *plus, *args.extra, "--opts2", *minus, *args.extra]
+           "--book", args.book, "--book_seed", str(seed)]
+    if args.tb_path and args.tb_path != "none":
+        cmd += ["--tb_path", args.tb_path, "--tb_pieces", str(args.tb_pieces)]
+    cmd += ["--opts1", *plus, *args.extra, "--opts2", *minus, *args.extra]
     # own process group: on abort the match tool *and* its engines are killed
     # (the engines do not notice when the match tool dies)
     proc = subprocess.Popen(cmd, cwd=BUILD_DIR, stdout=subprocess.PIPE,
@@ -118,7 +123,7 @@ def main():
     ap.add_argument("--time", type=int, default=5, help="ms per move")
     ap.add_argument("--threads", type=int, default=14,
                     help="games played in parallel")
-    ap.add_argument("--book", default="../Training/Positions/mixed_70_150.book",
+    ap.add_argument("--book", default="../Training/Positions/mixed_40_100.book",
                     help="opening book, relative to cmake-build-debug")
     ap.add_argument("--r-end", type=float, default=0.002)
     ap.add_argument("--alpha", type=float, default=0.602)
@@ -133,6 +138,10 @@ def main():
     ap.add_argument("--extra", nargs="*", default=[],
                     help="fixed engine options for both sides, e.g. "
                          "policy_file=/abs/net.quant (key=value)")
+    ap.add_argument("--tb-path", default=TB_DEFAULT if os.path.isdir(TB_DEFAULT) else "none",
+                    help="endgame database directory for tablebase adjudication, 'none' = off "
+                         "(default: Training/TableBases/kr_wld8 if it exists)")
+    ap.add_argument("--tb-pieces", type=int, default=8)
     ap.add_argument("--only", default=None,
                     help="comma-separated parameter names to tune; all other "
                          "parameters stay fixed at their start value")
@@ -144,6 +153,9 @@ def main():
         for key in ("engine", "iterations", "games", "time", "threads", "book",
                     "r_end", "alpha", "gamma", "seed", "extra"):
             setattr(args, key, st["args"][key])
+        # runs started before tablebase adjudication existed continue without it
+        args.tb_path = st["args"].get("tb_path", "none")
+        args.tb_pieces = st["args"].get("tb_pieces", 8)
         params = st["params"]
         theta = st["theta"]
         k0 = st["k"]

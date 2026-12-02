@@ -53,6 +53,21 @@ OPTIONS
                             H1 is accepted, --num_games is a cap
   --time_bank               simulate CheckerBoard's time bank (time saved on
                             one move is returned on later moves)
+  --adj_draw_count N        draw adjudication (default off): a draw once both
+                            engines reported |score| <= --adj_draw_score S
+                            (default 10) for their last N moves, from ply
+                            --adj_draw_min_ply P (default 80) with at most
+                            --adj_draw_max_pieces M (default 24) pieces; needs
+                            engines with "report_score" (others play on)
+  --adj_draw_shadow         only report where the rule would have fired and
+                            how those games really ended (no adjudication)
+  --tb_path DIR             tablebase adjudication (default off): a game ends at
+                            its first position in the Kingsrow WLD database in
+                            DIR (at most --tb_pieces N pieces, default 8, no
+                            capture for either side) with the database's exact
+                            result; --tb_cache MB (default 200)
+  --tb_shadow               only record the database value and play on; the
+                            final summary compares it with the real results
   --policy_scale S1 S2      passed to the engines as --policy_scale
   --opts1 KEY=VALUE ...     extra options for engine 1, without dashes:
                             --opts1 hist_mode=1 hist_div=8192 becomes
@@ -101,6 +116,32 @@ int main(int argl, const char **argc) {
       // Random start offsets in the book (e.g. per SPSA iteration)
       if (parser.has_option("games_out"))
         engine_match.set_games_out(parser.as<std::string>("games_out"));
+      // Draw adjudication: --adj_draw_count N (moves of each engine, 0 = off)
+      // --adj_draw_score S (default 10) --adj_draw_min_ply P (default 80)
+      // --adj_draw_max_pieces M (default 24) --adj_draw_shadow (check only)
+      if (parser.has_option("adj_draw_count")) {
+        DrawAdjudication a;
+        a.count = parser.as<int>("adj_draw_count");
+        if (parser.has_option("adj_draw_score"))
+          a.score = parser.as<int>("adj_draw_score");
+        if (parser.has_option("adj_draw_min_ply"))
+          a.min_ply = parser.as<int>("adj_draw_min_ply");
+        if (parser.has_option("adj_draw_max_pieces"))
+          a.max_pieces = parser.as<int>("adj_draw_max_pieces");
+        a.shadow = parser.has_option("adj_draw_shadow");
+        engine_match.set_draw_adjudication(a);
+      }
+      // Tablebase adjudication: --tb_path DIR [--tb_pieces N] [--tb_cache MB] [--tb_shadow]
+      if (parser.has_option("tb_path")) {
+        TbAdjudication t;
+        t.path = parser.as<std::string>("tb_path");
+        if (parser.has_option("tb_pieces"))
+          t.pieces = parser.as<int>("tb_pieces");
+        if (parser.has_option("tb_cache"))
+          t.cache_mb = parser.as<int>("tb_cache");
+        t.shadow = parser.has_option("tb_shadow");
+        engine_match.set_tablebase(t);
+      }
       if (parser.has_option("book_seed")) {
         engine_match.set_book_seed(
             std::stoull(parser.as<std::string>("book_seed")));

@@ -3,6 +3,63 @@
 //
 
 #include "Match.h"
+#include "egdb_linux/egdb_api.h"
+
+// endgame database for adjudication (opened in Match::start, one for all games)
+static EGDB_DRIVER *tb_handle = nullptr;
+static std::string tb_messages; // the driver's start-up messages (shown on errors)
+
+int tb_probe(const Position &pos, int max_pieces) {
+  if (!tb_handle || pos.piece_count() > max_pieces || pos.BP == 0 || pos.WP == 0)
+    return 0;
+  // the database has no valid value when either side has a capture
+  if (pos.has_jumps(BLACK) || pos.has_jumps(WHITE))
+    return 0;
+  EGDB_BITBOARD b;
+  b.normal.black = pos.BP;
+  b.normal.white = pos.WP;
+  b.normal.king = pos.K;
+  const int v = tb_handle->lookup(tb_handle, &b, pos.color == BLACK ? EGDB_BLACK : EGDB_WHITE, 0);
+  return (v == EGDB_WIN || v == EGDB_LOSS || v == EGDB_DRAW) ? v : 0;
+}
+
+// a played move for --games_out: "a-b", a multiple capture as its full path "axcxb" (start,
+// landing squares, end). "a-b" alone is ambiguous when two jump paths with different captured
+// pieces join the same squares; the path is rebuilt from the captured pieces (squares 1..32,
+// row r = (n-1)/4, column 2*((n-1)%4) + (r even ? 1 : 0), as Training/scripts/checkers_pdn.py)
+static bool capture_path(int sq, int to, uint32_t left, std::vector<int> &path) {
+  if (!left)
+    return sq == to;
+  const int r = (sq - 1) / 4, c = 2 * ((sq - 1) % 4) + (r % 2 == 0 ? 1 : 0);
+  auto at = [](int rr, int cc) -> int {
+    if (rr < 0 || rr > 7 || cc < 0 || cc > 7 || (rr + cc) % 2 == 0)
+      return 0;
+    return rr * 4 + cc / 2 + 1;
+  };
+  const int dirs[4][2] = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
+  for (auto &d : dirs) {
+    const int mid = at(r + d[0], c + d[1]), dst = at(r + 2 * d[0], c + 2 * d[1]);
+    if (!mid || !dst || !(left & (1u << (mid - 1))))
+      continue;
+    path.push_back(dst);
+    if (capture_path(dst, to, left & ~(1u << (mid - 1)), path))
+      return true;
+    path.pop_back();
+  }
+  return false;
+}
+
+static std::string move_text(Move move) {
+  const int from = move.get_from_index() + 1, to = move.get_to_index() + 1;
+  std::vector<int> path;
+  if (Bits::pop_count(move.captures) > 1 && capture_path(from, to, move.captures, path)) {
+    std::string s = std::to_string(from);
+    for (int x : path)
+      s += "x" + std::to_string(x);
+    return s;
+  }
+  return std::to_string(from) + "-" + std::to_string(to);
+}
 
 bool Interface::is_n_fold(int n) {
   if (history.empty())
@@ -82,10 +139,16 @@ Move Engine::search() {
       Move move;
       auto line = readPipe();
       std::vector<uint32_t> squares;
+      last_has_score = false;
       while (!line.empty()) {
         if (line == "end_move")
           break;
-        squares.emplace_back(std::stoi(line));
+        if (line.rfind("score ", 0) == 0) {
+          last_score = std::stoi(line.substr(6));
+          last_has_score = true;
+        } else {
+          squares.emplace_back(std::stoi(line));
+        }
         line = readPipe();
       }
       waiting_response = false;
@@ -139,6 +202,10 @@ void Engine::update() {
 void Engine::initEngine() {
   if (state == State::Idle) {
     if (!waiting_response) {
+      if (want_score && !sent_report) {
+        writeMessage("report_score"); // no reply; older engines ignore it
+        sent_report = true;
+      }
       writeMessage("init");
       writeMessage(std::to_string(hash_size));
     }
@@ -151,13 +218,48 @@ void Engine::initEngine() {
   }
 }
 
-bool Interface::is_terminal_state() {
-  if (is_n_fold(3) || history.size() >= 600)
-    return true;
+bool Interface::draw_rule_fires() const {
+  if (adj.count <= 0 || (int)scores.size() < adj.min_ply || pos.piece_count() > adj.max_pieces)
+    return false;
+  const size_t need = 2 * (size_t)adj.count;
+  if (scores.size() < need)
+    return false;
+  for (size_t i = scores.size() - need; i < scores.size(); ++i)
+    if (scores[i] == NO_SCORE || std::abs(scores[i]) > adj.score)
+      return false;
+  return true;
+}
 
+bool Interface::is_terminal_state() {
   MoveListe liste;
   get_moves(pos, liste);
-  return liste.length() == 0;
+  if (liste.length() == 0)
+    return true; // the side to move has lost
+
+  // tablebase: once per position (the main loop polls this function), only until the
+  // first database position of the game
+  if (tb_pieces > 0 && tb_result < 0 && tb_checked_ply != (int)history.size()) {
+    tb_checked_ply = (int)history.size();
+    const int v = tb_probe(pos, tb_pieces);
+    if (v != 0) {
+      // v is for the side to move = engine `first_mover`; result from engine 1's view
+      const int mover_result = v == EGDB_WIN ? 2 : v == EGDB_LOSS ? 0 : 1;
+      tb_result = first_mover == 0 ? mover_result : 2 - mover_result;
+      tb_ply = (int)history.size();
+    }
+  }
+  if (tb_result >= 0 && !tb_shadow)
+    return true;
+
+  if (is_n_fold(3) || history.size() >= 600)
+    return true;
+  if (draw_rule_fires()) {
+    if (!adj.shadow)
+      return true;
+    if (shadow_ply < 0)
+      shadow_ply = (int)scores.size();
+  }
+  return false;
 }
 
 void Engine::new_move(Move move) {
@@ -183,8 +285,9 @@ void Interface::process() {
   move = engines[first_mover].search();
 
   if (!move.is_empty() && Interface::is_legal_move(move)) {
-    moves.emplace_back(std::to_string(move.get_from_index() + 1) + "-" +
-                       std::to_string(move.get_to_index() + 1));
+    moves.emplace_back(move_text(move));
+    scores.push_back(engines[first_mover].last_has_score ? engines[first_mover].last_score
+                                                         : NO_SCORE);
     pos.make_move(move);
     history.emplace_back(pos);
     engines[second_mover].new_move(move);
@@ -255,6 +358,26 @@ void Match::print_status(int games) {
     printf("  LLR %.2f [%.2f, %.2f]", penta.llr(elo0, elo1),
            Sprt::lower_bound(alpha, beta), Sprt::upper_bound(alpha, beta));
   }
+  // shadow draw adjudication: games in which the rule fired / of those really decisive
+  if (adj.count > 0 && adj.shadow)
+    printf("  adj-shadow %llu/%llu",
+           (unsigned long long)(shadow_fired[0] + shadow_fired[1] + shadow_fired[2]),
+           (unsigned long long)(shadow_fired[0] + shadow_fired[2]));
+  else if (adj.count > 0)
+    printf("  adj %llu", (unsigned long long)adj_draws);
+  // tablebase adjudication: adjudicated games, or in shadow mode games that reached the
+  // database / of those with a real result different from the database value
+  if (!tb.path.empty() && tb.shadow) {
+    uint64_t all = 0, diff = 0;
+    for (int a = 0; a < 3; ++a)
+      for (int b = 0; b < 3; ++b) {
+        all += tb_shadow_stat[a][b];
+        if (a != b)
+          diff += tb_shadow_stat[a][b];
+      }
+    printf("  tb-shadow %llu/%llu", (unsigned long long)all, (unsigned long long)diff);
+  } else if (!tb.path.empty())
+    printf("  tb %llu", (unsigned long long)tb_games);
   printf("\n");
   fflush(stdout);
 }
@@ -317,7 +440,11 @@ void Match::start() {
     engine2.setTime(times.second);
     engine2.setHashSize(hash_size);
     engine2.use_bank = time_bank;
+    engine.want_score = engine2.want_score = adj.count > 0;
     interfaces.emplace_back(Interface{engine, engine2});
+    interfaces.back().adj = adj;
+    interfaces.back().tb_pieces = tb.path.empty() ? 0 : tb.pieces;
+    interfaces.back().tb_shadow = tb.shadow;
     interfaces[p].pos_counter = num_local * p;
   }
   if (use_book_seed) {
@@ -356,6 +483,7 @@ void Match::start() {
   }
   pid_t pid;
   int finished_games = 0;
+
   int sprt_result = 0; // -1: H0 accepted, 1: H1 accepted
   for (int p = 0; p < num_matches; ++p) {
     for (auto i = 0; i < numEngines; ++i) {
@@ -392,6 +520,21 @@ void Match::start() {
       fcntl64(enginePipe[p][i][0], F_SETFL, O_NONBLOCK | O_RDONLY);
     }
   }
+  if (pid > 0 && !tb.path.empty()) {
+    // after the engines were started (they must not inherit the database files)
+    tb_handle = egdb_open(EGDB_NORMAL, tb.pieces, tb.cache_mb, tb.path.c_str(),
+                          [](const char *m) { tb_messages += m; });
+    if (!tb_handle) {
+      std::cerr << "Could not open the endgame database in " << tb.path << " for "
+                << tb.pieces << " pieces:\n" << tb_messages << std::endl;
+      for (auto &inter : interfaces)
+        inter.terminate_engines();
+      exit(EXIT_FAILURE);
+    }
+    printf("Tablebase: %s, %d pieces, %d MB cache%s\n", tb.path.c_str(), tb.pieces,
+           tb.cache_mb, tb.shadow ? " [shadow]" : " (games end at the first database position)");
+    fflush(stdout);
+  }
   if (pid > 0) {
     if (sprt_enabled) {
       printf("SPRT: elo0 %.2f elo1 %.2f alpha %.3f beta %.3f (logistic Elo, "
@@ -417,6 +560,9 @@ void Match::start() {
           inter.pos = inter.start_pos;
           inter.game_first_mover = inter.first_mover;
           inter.moves.clear();
+          inter.scores.clear();
+          inter.shadow_ply = -1;
+          inter.tb_result = inter.tb_ply = inter.tb_checked_ply = -1;
         }
 
         if (inter.is_terminal_state()) {
@@ -434,9 +580,25 @@ void Match::start() {
               wins_one++;
               result = 2;
             }
+          } else if (inter.tb_result >= 0 && !tb.shadow) {
+            // adjudicated by the endgame database (exact value of the position)
+            result = inter.tb_result;
+            (result == 2 ? wins_one : result == 0 ? wins_two : draws)++;
+            tb_games++;
           } else {
             draws++;
             result = 1;
+            if (!adj.shadow && inter.draw_rule_fires())
+              adj_draws++;
+          }
+          total_plies += inter.moves.size();
+          if (tb.shadow && inter.tb_result >= 0) {
+            tb_shadow_stat[inter.tb_result][result]++;
+            tb_saved += inter.moves.size() - inter.tb_ply;
+          }
+          if (adj.shadow && inter.shadow_ply >= 0) {
+            shadow_fired[result]++;
+            shadow_saved += inter.moves.size() - inter.shadow_ply;
           }
 
           // first_game is false while the first game of a pair is running
@@ -497,6 +659,35 @@ void Match::start() {
         printf("Engine%d time: %llu moves, avg used %.2f ms, avg maxtime sent "
                "%.2f ms\n",
                e + 1, (unsigned long long)n, used / n, sent / n);
+    }
+    if (adj.count > 0 && finished_games > 0) {
+      printf("Draw adjudication (%d moves each, |score| <= %d, from ply %d, <= %d pieces)%s: ",
+             adj.count, adj.score, adj.min_ply, adj.max_pieces, adj.shadow ? " [shadow]" : "");
+      if (adj.shadow)
+        printf("would have fired in %llu games (real results: %llu draws, %llu decisive), "
+               "%.1f %% of all plies saved\n",
+               (unsigned long long)(shadow_fired[0] + shadow_fired[1] + shadow_fired[2]),
+               (unsigned long long)shadow_fired[1],
+               (unsigned long long)(shadow_fired[0] + shadow_fired[2]),
+               100.0 * shadow_saved / std::max<uint64_t>(1, total_plies));
+      else
+        printf("%llu of %d games, avg %.1f plies per game\n", (unsigned long long)adj_draws,
+               finished_games, (double)total_plies / finished_games);
+    }
+    if (!tb.path.empty() && finished_games > 0) {
+      if (tb.shadow) {
+        const char *names[3] = {"loss", "draw", "win"};
+        printf("Tablebase [shadow], database value at the first database position vs the real "
+               "result (engine 1's view), %.1f %% of all plies after it:\n",
+               100.0 * tb_saved / std::max<uint64_t>(1, total_plies));
+        for (int a = 0; a < 3; ++a)
+          printf("  database %-4s -> real loss %llu, draw %llu, win %llu\n", names[a],
+                 (unsigned long long)tb_shadow_stat[a][0], (unsigned long long)tb_shadow_stat[a][1],
+                 (unsigned long long)tb_shadow_stat[a][2]);
+      } else {
+        printf("Tablebase: %llu of %d games adjudicated, avg %.1f plies per game\n",
+               (unsigned long long)tb_games, finished_games, (double)total_plies / finished_games);
+      }
     }
     std::cout << "Final: ";
     print_status(finished_games);

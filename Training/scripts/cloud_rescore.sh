@@ -36,6 +36,14 @@
 #   DELETE_CHUNKS=1      delete the rescored chunks once train.children.samples is ready
 #   CHUNK_POS=N          chunk size in positions (tests)
 #   VAL_POS=N            size of the new validation set (default 2500000, 0 = none)
+#   TB_PATH=DIR          endgame database (Kingsrow WLD, Training/egdb_linux) for the rescoring
+#                        searches: positions in the database get exact labels (win/loss near
+#                        +-10000, draw exactly 0) and searches of larger positions see them.
+#                        TB_PIECES=N (default 9), TB_CACHE=MB per engine (default 100).
+#                        The same settings can be put into WORKDIR/tb.env (lines TB_PATH=...):
+#                        that survives restarts and also applies to a pipeline that is
+#                        already running when the rescoring starts. The setting is recorded
+#                        in WORKDIR/tb.used and must not change during a run.
 #
 # The engine must be the CURRENT build (--no_mlh, node budgets; the script checks it).
 # Disk for 3B positions: input ~54 GB + input chunks ~54 GB (or DELETE_INPUTS=1)
@@ -58,6 +66,26 @@ count_pol1() { od -An -t u8 -j 4 -N 8 "$1" | tr -d ' '; }   # POL1 header sample
 "$ENGINE_DIR/MainEngine" --help 2>/dev/null | grep -q nodes_phase ||
   fail "$ENGINE_DIR/MainEngine is missing or too old (no --nodes_phase); copy the current build"
 if [ -n "${COMPRESS:-}" ]; then command -v zstd >/dev/null || fail "COMPRESS set but zstd not installed"; fi
+
+# endgame database for the rescoring searches (see the header)
+[ -f "$W/tb.env" ] && . "$W/tb.env"
+if [ -n "${TB_PATH:-}" ]; then
+  [ -d "$TB_PATH" ] || fail "TB_PATH $TB_PATH does not exist"
+  "$ENGINE_DIR/MainEngine" --help 2>/dev/null | grep -q tb_path ||
+    fail "$ENGINE_DIR/MainEngine is too old for TB_PATH (no --tb_path); copy the current build"
+  grep -aq DH_ENGINE_ARGS "$MOVEGEN" || fail "$MOVEGEN is too old for TB_PATH (no DH_ENGINE_ARGS); rebuild movegen"
+  export DH_ENGINE_ARGS="--tb_path $TB_PATH --tb_pieces ${TB_PIECES:-9} --tb_cache ${TB_CACHE:-100}"
+else
+  unset DH_ENGINE_ARGS   # never inherit engine options from somewhere else
+fi
+TB_SIG=${DH_ENGINE_ARGS:-none}
+if [ -f "$W/tb.used" ]; then
+  [ "$(cat "$W/tb.used")" = "$TB_SIG" ] ||
+    fail "the endgame database setting changed during the run (was: $(cat "$W/tb.used"), now: $TB_SIG); labels would be mixed"
+else
+  echo "$TB_SIG" > "$W/tb.used"
+fi
+log "endgame database for rescoring: $TB_SIG"
 
 # merge + shuffle chunk files into a training file: build_file NAME CHUNK_FILES...
 build_file() {
