@@ -517,7 +517,8 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         self.blunder_cp = blunder_cp    # cp: regret above this counts as a blunder
         self.run_name = run_name
         self.gamma = 0.93
-        self.num_buckets = num_buckets
+        self.bucket_scheme = num_buckets              # scheme ID (BUCKET_SCHEMES)
+        self.num_buckets = scheme_count(num_buckets)  # layer count
         self.delta_l1 = 0.0
         self.delta_lr_mult = 1.0
         self.max_weight_hidden = 127.0 / 64.0
@@ -915,7 +916,8 @@ class ValueNetwork(PolicyNetwork):
         self.l1 = l1
         self.run_name = run_name
         self.gamma = 0.93
-        self.num_buckets = num_buckets
+        self.bucket_scheme = num_buckets              # scheme ID (BUCKET_SCHEMES)
+        self.num_buckets = scheme_count(num_buckets)  # layer count
         self.delta_l1 = 0.0
         self.delta_lr_mult = 1.0
         self.max_weight_hidden = 127.0 / 64.0
@@ -956,8 +958,8 @@ class ValueNetwork(PolicyNetwork):
         cpos, cbuck = cpos.view(-1, 3)[quiet].reshape(-1), cbuck[quiet]
         rows, scores = rows[quiet], scores[quiet]
         n = rows.numel()
-        if self.num_buckets != 128:   # value_children gives the central-square (128) buckets
-            cbuck = bucket_ids(cpos.reshape(-1), n, self.num_buckets)
+        if self.bucket_scheme != 128:   # value_children gives the central-square (128) buckets
+            cbuck = bucket_ids(cpos.reshape(-1), n, self.bucket_scheme)
         cpos = cpos.view(-1, 3)
         vals = torch.empty(n, device=pos.device)
         for s in range(0, n, B):          # chunks of B rows: same shapes as a batch
@@ -1192,8 +1194,23 @@ def white_has_jumps(wp, bp, k):
 
 # bucket schemes (identified by their bucket count) = the engine's Position::bucket_index;
 # "own" = the side to move = white in the training data. 128 comes from the Rust loader.
+# Bucket schemes, identified by an ID (= the bucket count for the first five; must match
+# Position::bucket_index / bucket_count in the engine). The models take the ID as num_buckets
+# and size their layers with scheme_count(ID).
 BUCKET_SCHEMES = {1: "A: no buckets", 128: "B: central squares (7,10,11,14,15,18,19) of the opponent",
-                  12: "C: piece count", 32: "D: piece bands x kings", 36: "E: piece count x material"}
+                  12: "C: piece count", 32: "D: piece bands x kings", 36: "E: piece count x material",
+                  2561: "F: B x phase (>=13 / <=12 pieces), 256", 2562: "G: B x kings on the board (no / yes), 256",
+                  512: "I: B x 4 piece bands (>=18, 13-17, 9-12, <=8), 512"}
+_SCHEME_COUNT = {2561: 256, 2562: 256}
+
+
+def scheme_count(scheme):
+    """number of buckets of a scheme ID"""
+    return _SCHEME_COUNT.get(scheme, scheme)
+
+
+_CENTRAL = (6, 9, 10, 13, 14, 17, 18)    # pext order of the engine's mask (ascending bits)
+_BAND4 = [3] * 9 + [2] * 4 + [1] * 5 + [0] * 7   # pieces -> band: >=18 0, 13-17 1, 9-12 2, <=8 3
 _PC12 = [0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 10, 10, 11, 11, 11, 11, 11, 11, 11]
 _BAND8 = [0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 5, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7]
 _lut = {}
@@ -1219,6 +1236,18 @@ def bucket_ids(pos, B, num_buckets):
     if num_buckets == 36:
         m = cnt(wp) + cnt(wp & k) - cnt(bp) - cnt(bp & k)
         return pc12[n] * 3 + torch.where(m < 0, 0, torch.where(m == 0, 1, 2))
+    # B and its extensions: occupancy of the central squares by the opponent (white to move)
+    central = sum(((bp >> s) & 1) << j for j, s in enumerate(_CENTRAL))
+    if num_buckets == 128:
+        return central
+    if num_buckets == 2561:
+        return (n <= 12).long() * 128 + central
+    if num_buckets == 2562:
+        return ((k & (wp | bp)) != 0).long() * 128 + central
+    if num_buckets == 512:
+        if ("band4", pos.device) not in _lut:
+            _lut[("band4", pos.device)] = torch.tensor(_BAND4, device=pos.device)
+        return _lut[("band4", pos.device)][n] * 128 + central
     raise ValueError(f"unknown bucket scheme {num_buckets}")
 
 

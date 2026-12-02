@@ -1,0 +1,95 @@
+"""Moves-left net training (train_value.py with mlh_net.MLHNet; see mlh_net.py)."""
+
+import argparse
+import os
+
+import torch
+
+import Experimental
+import mlh_net
+import lean_loop
+from train_policy import sample_count
+
+TRAIN_DATA = "/home/leaguerobin/DarkHorse/TrainingData/mlh-train.pol1.samples"
+VAL_DATA = "/home/leaguerobin/DarkHorse/TrainingData/mlh-val.pol1.samples"
+BATCH_SIZE = 8192
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--train", default=TRAIN_DATA, help="training file (POL1)")
+    ap.add_argument("--train-limit", type=int, default=0,
+                    help="train only on the first N positions of the training file (0 = all)")
+    ap.add_argument("--val", default=VAL_DATA, help="validation file (POL1)")
+    ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128, 2561, 2562, 512),
+                    help="bucket scheme (Position::bucket_index): 128 central squares (the engine's), "
+                         "1 none, 12 piece count, 32 piece bands x kings, 36 piece count x material")
+    ap.add_argument("--l1", type=int, default=128, help="accumulator half size")
+    ap.add_argument("--max-epochs", type=int, default=15)
+    ap.add_argument("--run", default=None, help="run name prefix (default value<l1>)")
+    ap.add_argument("--fast-dev", action="store_true", help="smoke test: a few batches, one epoch")
+    ap.add_argument("--resume", action="store_true", help="continue from the last checkpoint")
+    ap.add_argument("--precision", choices=("fp32", "tf32", "bf16"), default="tf32")
+    ap.add_argument("--no-rotate-epochs", dest="rotate_epochs", action="store_false",
+                    help="read every pass from the file start (default: every pass over "
+                         "the training file starts at a random record, so the shuffle-buffer "
+                         "blocks differ between epochs)")
+    ap.add_argument("--lr", type=float, default=5.0e-3, help="peak learning rate")
+    ap.add_argument("--optimizer", choices=("rangerlite", "radam", "adamw"), default="rangerlite")
+    ap.add_argument("--schedule", choices=("step", "cosine"), default="cosine",
+                    help="cosine (default, best in the 2026-11-25 stage-1 runs): per step, ends at 0.93**29 of the peak; step: x gamma per epoch (same total decay)")
+    ap.add_argument("--warmup", type=float, default=0.0,
+                    help="cosine: linear warm-up as a fraction of all steps")
+    ap.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    ap.add_argument("--buffer-size", type=int, default=5_000_000,
+                    help="shuffle buffer of the training loader (samples)")
+    ap.add_argument("--no-cudagraphs", dest="cudagraphs", action="store_false",
+                    help="compile without CUDA graphs (default: mode reduce-overhead, "
+                         "~30%% faster, same training up to GPU rounding noise)")
+    ap.add_argument("--no-compile", action="store_true",
+                    help="do not torch.compile the training loss (eager mode)")
+    ap.add_argument("--limit-batches", type=int, default=None,
+                    help="benchmark: train only this many batches per epoch, no validation")
+    ap.add_argument("--limit-val-batches", type=int, default=None)
+    args = ap.parse_args()
+    torch.set_float32_matmul_precision("highest" if args.precision == "fp32" else "high")
+
+    positions = sample_count(args.train)
+    if args.train_limit:
+        positions = min(positions, args.train_limit)
+    prefix = args.run or (f"mlh{args.l1}" + (f"_b{args.buckets}" if args.buckets != 128 else ""))
+    run = f"{prefix}_{positions / 1e6:.1f}M" + ("_fastdev" if args.fast_dev else "")
+    # the bucket scheme next to the nets: the tools tell F and G (both 256 buckets) apart by it
+    open(os.path.join("Networks", run + ".scheme"), "w").write(f"{args.buckets}\n")
+    ckpt_dir = os.path.join("Networks", run + "_ckpt")
+    print(f"run {run}: {positions:,} training positions from {args.train}"
+          + (f", {args.buckets} buckets" if args.buckets != 128 else ""))
+
+    model = mlh_net.MLHNet(run_name=os.path.join("Networks", run), l1=args.l1, num_buckets=args.buckets)
+    model.opt_name = args.optimizer
+    model.base_lr = args.lr
+    model.schedule = args.schedule
+    model.warmup_frac = args.warmup
+    lim = args.limit_batches or (20 if args.fast_dev else None)
+    steps_per_epoch = min(positions // args.batch_size, lim) if lim else positions // args.batch_size
+    model.total_steps = steps_per_epoch * (1 if args.fast_dev else args.max_epochs)
+    model.use_compile = not args.no_compile
+    model.use_cudagraphs = args.cudagraphs and not args.no_compile
+    # same compressed step schedule as the policy net: total decay 0.93**29
+    model.gamma = 0.93 ** (29 / max(1, args.max_epochs - 1))
+    print(f"lr schedule: {args.schedule}, {args.max_epochs} epochs, peak lr {args.lr:.1e}, "
+          f"final lr {args.lr * 0.93 ** 29:.2e}" + (f", gamma {model.gamma:.4f}" if args.schedule == "step" else ""))
+    data = Experimental.PolicyLitDataModule(num_buckets=args.buckets, train_data=args.train, train_limit=args.train_limit, val_data=args.val,
+                                            batch_size=args.batch_size,
+                                            buffer_size=args.buffer_size, kind="value",
+                                            rotate=args.rotate_epochs)
+    limits = {}
+    if args.fast_dev:
+        limits = dict(limit_train_batches=20, limit_val_batches=5, log_every=10)
+    if args.limit_batches:
+        limits = dict(limit_train_batches=args.limit_batches, limit_val_batches=0)
+    if args.limit_val_batches is not None:
+        limits["limit_val_batches"] = args.limit_val_batches
+    lean_loop.fit(model, data.train_dataloader(), data.val_dataloader(), run,
+                  max_epochs=1 if args.fast_dev else args.max_epochs,
+                  ckpt_dir=ckpt_dir, resume=args.resume, precision=args.precision, **limits)

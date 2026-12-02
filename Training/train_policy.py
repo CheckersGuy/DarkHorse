@@ -46,7 +46,7 @@ if __name__ == "__main__":
     ap.add_argument("--train-limit", type=int, default=0,
                     help="train only on the first N positions of the training file (0 = all)")
     ap.add_argument("--val", default=VAL_DATA, help="validation file (POL1)")
-    ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128),
+    ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128, 2561, 2562, 512),
                     help="bucket scheme (Position::bucket_index): 128 central squares (the engine's), "
                          "1 none, 12 piece count, 32 piece bands x kings, 36 piece count x material")
     ap.add_argument("--l1", type=int, default=1024, help="accumulator half size")
@@ -95,6 +95,8 @@ if __name__ == "__main__":
                           + (f"_T{args.temperature:g}" if args.label_mode == "soft" else "")
                           + (f"_b{args.buckets}" if args.buckets != 128 else ""))
     run = f"{prefix}_{positions / 1e6:.1f}M" + ("_fastdev" if args.fast_dev else "")
+    # the bucket scheme next to the nets: the tools tell F and G (both 256 buckets) apart by it
+    open(os.path.join("Networks", run + ".scheme"), "w").write(f"{args.buckets}\n")
     ckpt_dir = os.path.join("Networks", run + "_ckpt")
     print(f"run {run}: {positions:,} training positions from {args.train}"
           + (f", {args.buckets} buckets" if args.buckets != 128 else ""))
