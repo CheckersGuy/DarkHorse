@@ -24,6 +24,8 @@ next to an SPRT, as before). The queue only advances while this server runs; job
 running are detached and survive a server restart.
 """
 import argparse
+import copy
+import gzip
 import glob
 import shlex
 import math
@@ -46,6 +48,8 @@ import claude_jobs as cj  # noqa: E402
 
 ROOT = "/home/leaguerobin/DarkHorse"
 TRAIN = os.path.join(ROOT, "Training")
+REMOTE_CFG = os.path.join(TRAIN, "remote_access.json")   # phone access via tailscale serve (not in git)
+_remote_lock = threading.Lock()
 BUILD = os.path.join(ROOT, "cmake-build-debug")
 ENGINES = os.path.join(TRAIN, "Engines")
 POSITIONS = os.path.join(TRAIN, "Positions")
@@ -170,6 +174,20 @@ def binary(v):
 
 
 # ---------------- jobs ----------------
+# Draw adjudication in SPRTs (Train --adj_draw_*): a draw once both engines reported |score| <= 10
+# for their last 8 moves each, from ply 80. Default "shadow" until the rule is validated on enough
+# games (it must never fire in a game that ends decisively); then switch ADJ_DEFAULT to "on".
+ADJ_FLAGS = ["--adj_draw_count", "8", "--adj_draw_score", "10", "--adj_draw_min_ply", "80"]
+ADJ_DEFAULT = "shadow"
+# Tablebase adjudication in SPRTs and SPSA runs (Train --tb_path, Training/egdb_linux): a game
+# ends at its first position in the 8-piece Kingsrow database with the exact result (the match
+# condition of CheckerBoard with the 8-piece database). Verified 2026-12-01: 3.3M database
+# positions of real games consistent, results of adjudicated games = database values.
+TB_PATH = os.path.join(TRAIN, "TableBases", "kr_wld8")
+TB_FLAGS = ["--tb_path", TB_PATH, "--tb_pieces", "8"]
+TB_DEFAULT = "on"
+
+
 def new_sprt(f, q):
     name = f.get("name", "").strip()
     name_free(name, q, f.get("replace"))
@@ -196,6 +214,16 @@ def new_sprt(f, q):
              nodes=num(f.get("nodes", 6000), 100, 10_000_000, "nodes") if mode == "nodes" else None,
              opts1=opts(f.get("opts1"), "engine 1 options"), opts2=opts(f.get("opts2"), "engine 2 options"),
              binary=os.path.basename(src))
+    # draw adjudication of Train (ADJ_FLAGS): "shadow" only records where the rule would have ended
+    # a game and how the game really ended (printed with the final result); "on" ends those games
+    j["adj"] = f.get("adj") or ADJ_DEFAULT
+    if j["adj"] not in ("off", "shadow", "on"):
+        raise Bad("adj: off, shadow or on")
+    j["tb"] = f.get("tb") or TB_DEFAULT
+    if j["tb"] not in ("off", "shadow", "on"):
+        raise Bad("tb: off, shadow or on")
+    if j["tb"] != "off" and not os.path.isdir(TB_PATH):
+        raise Bad(f"tablebase files missing in {TB_PATH} (tb: off to run without)")
     if mode == "nodes":
         j["opts1"] = [f"nodes={j['nodes']}"] + j["opts1"]
         j["opts2"] = [f"nodes={j['nodes']}"] + j["opts2"]
@@ -292,6 +320,11 @@ def new_spsa(f, q):
              book=book(f.get("book")), extra=opts(f.get("extra"), "fixed options"),
              only=only, start_from=start_from,
              r_end=num(f.get("r_end"), 0.0001, 0.5, "r_end", float) if f.get("r_end") not in (None, "") else None)
+    j["tb"] = f.get("tb") or TB_DEFAULT
+    if j["tb"] not in ("off", "on"):
+        raise Bad("tb: off or on")
+    if j["tb"] == "on" and not os.path.isdir(TB_PATH):
+        raise Bad(f"tablebase files missing in {TB_PATH} (tb: off to run without)")
     j["state_file"] = os.path.join(TRAIN, f"spsa_{name}_state.json")
     j["log_file"] = os.path.join(TRAIN, f"spsa_{name}_log.csv")
     j["log"] = os.path.join(TRAIN, f"spsa_{name}.out")
@@ -404,14 +437,14 @@ def new_train(f, q):
              warmup=num(f.get("warmup", 0.01), 0, 0.5, "warm-up", float),
              train_limit=num(f.get("train_limit") or 0, 0, 10**12, "positions"),
              buckets=int(f.get("buckets") or 128))
-    if j["buckets"] not in (1, 12, 32, 36, 128):
+    if j["buckets"] not in (1, 12, 32, 36, 128, 2561, 2562, 512):
         raise Bad("network architecture: unknown bucket scheme")
     ts = f.get("then_sprt")
     if ts:  # after the training: SPRT of the best epoch against the embedded net
         lo, hi = num(ts.get("elo0", 0), -20, 20, "elo0", float), num(ts.get("elo1", 3), -20, 20, "elo1", float)
         if hi <= lo:
             raise Bad("SPRT bounds: elo1 must be larger than elo0")
-        j["then_sprt"] = dict(elo0=lo, elo1=hi, book=book(ts.get("book") or "mixed_70_150.book"),
+        j["then_sprt"] = dict(elo0=lo, elo1=hi, book=book(ts.get("book") or "mixed_40_100.book"),
                               mode="time" if net == "policy" else "nodes", time=20, nodes=6000)
     if net == "policy":
         lm = f.get("label_mode", "soft")
@@ -445,7 +478,7 @@ def new_suite(f, q):
     label = (f.get("name") or "").strip() or "suite"
     if not NAME_RE.match(label):
         raise Bad("label: letters, digits and _ only (max 40)")
-    suite = os.path.basename(f.get("suite") or "cb_losses.suite")
+    suite = os.path.basename(f.get("suite") or "mid_tune.suite")
     if not suite.endswith(".suite") or not os.path.isfile(os.path.join(SUITES, suite)):
         raise Bad("suite: unknown")
     budgets = f.get("budgets") or "25000,75000,150000"
@@ -772,6 +805,10 @@ def command(j):
         # every SPRT keeps its games (for mining test-suite positions, mine_suite.py)
         os.makedirs(os.path.join(TRAIN, "sprt_games"), exist_ok=True)
         cmd += ["--games_out", os.path.join(TRAIN, "sprt_games", j["name"] + ".games")]
+        if j.get("adj", "off") != "off":
+            cmd += ADJ_FLAGS + (["--adj_draw_shadow"] if j["adj"] == "shadow" else [])
+        if j.get("tb", "off") != "off":
+            cmd += TB_FLAGS + (["--tb_shadow"] if j["tb"] == "shadow" else [])
         if j["opts1"]:
             cmd += ["--opts1"] + j["opts1"]
         if j["opts2"]:
@@ -785,6 +822,7 @@ def command(j):
     cmd = ["python3", "Training/spsa.py", "--engine", j["engine"], "--iterations", str(j["iterations"]),
            "--time", str(j["time"]), "--threads", str(j["threads"]), "--book", "../Training/Positions/" + j["book"],
            "--state", os.path.relpath(j["state_file"], ROOT), "--log", os.path.relpath(j["log_file"], ROOT)]
+    cmd += ["--tb-path", TB_PATH if j.get("tb", "off") == "on" else "none"]
     if j["extra"]:
         cmd += ["--extra"] + j["extra"]
     if j["only"]:
@@ -1123,7 +1161,21 @@ def data_run(action, run_dir):
 
 
 # ---------------- status ----------------
+_st_cache = {}            # run_dir -> (time, status): shared by all open pages (each event stream asks every 3 s)
+_st_lock = threading.Lock()
+
+
 def status_data(run_dir):
+    """the status, at most 1.5 s old (a POST clears it, so an action shows at once)"""
+    with _st_lock:
+        c = _st_cache.get(run_dir)
+        if not c or time.time() - c[0] > 1.5:
+            c = (time.time(), _status_data(run_dir))
+            _st_cache[run_dir] = c
+    return copy.deepcopy(c[1])   # callers add / remove keys
+
+
+def _status_data(run_dir):
     """live status: data run, running jobs, queue and form data (sent to the page every few seconds)"""
     try:
         t = open(os.path.join(run_dir, "status.js")).read()
@@ -1148,7 +1200,8 @@ def status_data(run_dir):
         binaries=[dict(name=b, mtime=os.path.getmtime(os.path.join(BUILD, b))) for b in BINARIES
                   if os.path.exists(os.path.join(BUILD, b))],
         spsa_states=sorted(os.path.basename(p) for p in glob.glob(os.path.join(TRAIN, "spsa*_state.json"))),
-        spsa_params=engine_params(), resumable=resumable_runs(), explained=cj.explained_jobs(),
+        spsa_params=engine_params(), resumable=resumable_runs(), explained=cj.explained_jobs(), purposed=cj.purposed_jobs(),
+        param_notes=cj.param_notes()[0], param_notes_running=cj.param_notes()[1],
         can_resume={k: dict(epochs_done=v["epochs_done"], epochs=v.get("epochs"), mid_batch=v.get("mid_batch"))
                     for k, v in resumable_state(load_queue()).items()},
         bench_expected=cat.bench_expected(), paused=os.path.exists(QUEUE_PAUSED),
@@ -1255,18 +1308,60 @@ def archive_old(q):
     return [j for j in q if j not in old]
 
 
+_static_cache = {}        # (path, gzip) -> (mtime, bytes): the page's files, compressed once
+
+
+def _static_body(full, zipped):
+    mt = os.path.getmtime(full)
+    c = _static_cache.get((full, zipped))
+    if not c or c[0] != mt:
+        b = open(full, "rb").read()
+        c = (mt, gzip.compress(b, 9) if zipped else b)
+        if len(_static_cache) > 200:
+            _static_cache.clear()
+        _static_cache[(full, zipped)] = c
+    return c[1]
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "DarkHorseControl/1"
 
     def host_ok(self):
-        h = (self.headers.get("Host") or "").split(":")[0]
-        return h in ("localhost", "127.0.0.1")
+        """localhost, or a host name of Training/remote_access.json reached through `tailscale serve`
+        (tailnet only): those requests carry the Tailscale login, which must be an allowed one;
+        the first login seen is pinned (the tailnet has only the owner's devices)"""
+        h = (self.headers.get("Host") or "").split(":")[0].lower()
+        if h in ("localhost", "127.0.0.1"):
+            return True
+        cfg = cat.read_json(REMOTE_CFG, {})
+        if h not in [x.lower() for x in cfg.get("hosts", [])]:
+            return False
+        login = (self.headers.get("Tailscale-User-Login") or "").strip().lower()
+        if not login:   # not proxied by tailscale serve with an identity (e.g. funnel): refused
+            return False
+        logins = [x.lower() for x in cfg.get("logins", [])]
+        if not logins:
+            with _remote_lock:
+                cfg = cat.read_json(REMOTE_CFG, {})
+                if not cfg.get("logins"):
+                    cfg["logins"] = [login]
+                    cat.write_json(REMOTE_CFG, cfg)
+                    print(time.strftime("%F %T"), f"remote access: login {login} pinned for {h}", flush=True)
+                logins = [x.lower() for x in cfg["logins"]]
+        return login in logins
+
+    def gzip_ok(self):
+        return "gzip" in (self.headers.get("Accept-Encoding") or "")
 
     def send(self, code, body, ctype="application/json"):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
         self.send_header("Content-Type", ctype + "; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
+        if len(b) > 8192 and self.gzip_ok():   # catalog / status: 40-250 KB of JSON
+            b = gzip.compress(b, 4)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
@@ -1329,10 +1424,15 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isfile(full):
             return self.send(200, open(PAGE, "rb").read(), "text/html")  # not built yet: classic page
         types = {".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml",
-                 ".woff2": "font/woff2", ".woff": "font/woff", ".json": "application/json", ".png": "image/png"}
+                 ".woff2": "font/woff2", ".woff": "font/woff", ".json": "application/json", ".png": "image/png",
+                 ".webmanifest": "application/manifest+json"}
         ext = os.path.splitext(full)[1]
-        body = open(full, "rb").read()
+        zipped = ext in (".js", ".css", ".html", ".svg", ".json", ".webmanifest") and self.gzip_ok()
+        body = _static_body(full, zipped)
         self.send_response(200)
+        if zipped:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         self.send_header("Content-Type", types.get(ext, "application/octet-stream") + ("; charset=utf-8" if ext in (".html", ".js", ".css") else ""))
         # hashed asset files never change; index.html must always be fresh
         self.send_header("Cache-Control", "public, max-age=31536000, immutable" if "/assets/" in full else "no-store")
@@ -1379,6 +1479,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self.host_ok() or self.headers.get("X-DH") != "1":
             return self.send(403, '{"error": "forbidden"}')
         try:
+            return self._post()
+        finally:
+            with _st_lock:
+                _st_cache.clear()
+
+    def _post(self):
+        try:
             n = int(self.headers.get("Content-Length") or 0)
             f = json.loads(self.rfile.read(min(n, 100_000)) or b"{}")
             path = self.path.split("?")[0]
@@ -1389,6 +1496,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(400, json.dumps({"ok": False, "error": "job not found"}))
                 tid, cached = cj.explain(jb, fresh=bool(f.get("fresh")))
                 return self.send(200, json.dumps({"ok": True, "tid": tid, "cached": cached}))
+            if path == "/api/claude/purpose":  # read-only: why is this job in the queue
+                q = load_queue()
+                jb = next((x for x in q + read_archive() if x["id"] == f.get("id")), None)
+                if not jb:
+                    return self.send(400, json.dumps({"ok": False, "error": "job not found"}))
+                tid, cached = cj.purpose(jb, q, fresh=bool(f.get("fresh")))
+                return self.send(200, json.dumps({"ok": True, "tid": tid, "cached": cached}))
+            if path == "/api/claude/params":  # one sentence per tuning parameter (Sonnet, low effort)
+                n = cj.explain_params(engine_params(), fresh=bool(f.get("fresh")))
+                msg = ("Claude is explaining the parameters already" if n < 0 else
+                       f"Claude explains {n} parameters (about a minute)" if n else "all parameters are explained already")
+                return self.send(200, json.dumps({"ok": True, "asked": n, "message": msg}))
             if path == "/api/claude/stop":
                 cj.stop(f.get("tid"))
                 return self.send(200, json.dumps({"ok": True, "message": "stopped"}))

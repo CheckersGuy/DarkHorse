@@ -98,7 +98,7 @@ export function PastSprts() {
   const [q, setQ] = useState(""), [res, setRes] = useState("");
   const all = useMemo(() => (data?.sprt || []).map((x) => ({
     name: x.name.replace(/_sprt(_[a-z0-9]+)?$/i, ""), result: x.result, ended: x.ended, elo: x.last.elo, err: x.last.err, llr: x.last.llr,
-    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log, plan: x.merge_plan, games: x.games,
+    games: x.last.games, bounds: [x.elo0, x.elo1], limit: limitText(x), book: (x.book || "").replace(".book", ""), opts1: x.opts1, opts2: x.opts2, log: x.log, plan: x.merge_plan, recorded: x.games,
     rplan: x.remove_plan, rjob: x.remove_job })), [data]);
   const list = all.filter((r) => (!res || r.result === res) && (!q || `${r.name} ${r.opts1.join(" ")} ${r.opts2.join(" ")} ${r.book}`.toLowerCase().includes(q.toLowerCase())));
   const cols = [
@@ -113,7 +113,7 @@ export function PastSprts() {
     { id: "opts", header: "engine 1 options", enableSorting: false, meta: { align: "left", wrap: true, className: "min-w-[150px] max-w-[300px]" },
       cell: (c) => { const r = c.row.original; return <><Chips items={r.opts1} max={4} />{r.opts2?.length ? <div className="mt-1 text-xs text-muted-foreground">engine 2: <Chips items={r.opts2} max={3} /></div> : null}</>; } },
     { accessorKey: "ended", header: "ended", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
-    { id: "games", header: "games", enableSorting: false, cell: (c) => { const g = c.row.original.games; return g ? (
+    { id: "lost", header: "lost games", enableSorting: false, cell: (c) => { const g = c.row.original.recorded; return g ? (
         <Button size="sm" variant="outline" title={`${g.n} recorded games: engine 1 won ${g.won}, lost ${g.lost}, drew ${g.draw}. Opens the lost ones in the Engine tab's game analysis.`}
           onClick={() => ui.openEngineGames(g.path, "lost")}>{g.lost} lost</Button>) : null; } },
     { id: "merge", header: "merge / remove", enableSorting: false, cell: (c) => { const r = c.row.original, f = lastFail(r.log); return <>

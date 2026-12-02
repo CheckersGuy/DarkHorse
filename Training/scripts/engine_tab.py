@@ -14,6 +14,7 @@
 Only one engine task runs at a time: a new one stops the previous one.
 """
 import glob
+from collections import OrderedDict
 import os
 import re
 import subprocess
@@ -123,15 +124,13 @@ def num(v, lo, hi, what, typ=int, default=None):
 def replay(fen, moves):
     """FEN after every ply (fens[0] = start) and the moves in "a-b" form; raises Bad at an illegal move"""
     side, b = cp.parse_fen(fen)
-    fens, out = [cp.to_fen(side, b)], []
-    for i, m in enumerate(moves):
-        try:
-            side, b = cp.apply(side, b, m)
-        except ValueError as e:
-            raise Bad(f"move {i + 1} ({m}): {e}")
-        out.append(cp.norm(m))
-        fens.append(cp.to_fen(side, b))
-    return fens, out
+    try:   # an ambiguous a-b capture is resolved by the later moves (replay_moves)
+        after = cp.replay_moves(side, b, list(moves))
+    except ValueError as e:
+        i = e.args[0] if e.args and isinstance(e.args[0], int) else 0
+        raise Bad(f"move {i + 1} ({moves[i] if i < len(moves) else '?'}): {e.args[-1]}")
+    fens = [cp.to_fen(side, b)] + [cp.to_fen(s, x) for s, x in after]
+    return fens, [cp.norm(m) for m in moves]
 
 
 def game_obj(fen, moves, **meta):
@@ -268,9 +267,39 @@ def _analyzer(f):
         return a
 
 
+_ana_cache = OrderedDict()   # (engine, nets, fen) -> answer: the analysis is deterministic
+_ana_lock = threading.Lock()
+
+
+def _mt(p):
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return 0
+
+
 def analyze(f):
-    import json
+    """static eval + policy / child values of a position; answers are kept (LRU, 20,000 positions),
+    keyed by the engine build and the net files including their modification times"""
+    import copy
     fen = check_fen(f.get("fen"))
+    exe, no = engine_for(f), net_opts(f)
+    key = (exe, _mt(exe), tuple(no), tuple(_mt(x) for x in no if x.endswith(".quant")), fen)
+    with _ana_lock:
+        d = _ana_cache.get(key)
+        if d is not None:
+            _ana_cache.move_to_end(key)
+            return copy.deepcopy(d)
+    d = _analyze(f, fen)
+    with _ana_lock:
+        _ana_cache[key] = copy.deepcopy(d)
+        while len(_ana_cache) > 20000:
+            _ana_cache.popitem(last=False)
+    return d
+
+
+def _analyze(f, fen):
+    import json
     line = ""
     for attempt in range(2):  # a dead process (e.g. rebuilt binary) is replaced once
         a = _analyzer(f)
@@ -548,7 +577,8 @@ USER_SUITE = os.path.join(SUITE_DIR, "user.suite")
 
 def suite_files():
     out = []
-    for p in sorted(glob.glob(os.path.join(SUITE_DIR, "**", "*.suite"), recursive=True)):
+    # the suites of Training/testsuite (the mining folders hold the working copies: not listed)
+    for p in sorted(glob.glob(os.path.join(SUITE_DIR, "*.suite"))):
         n = sum(1 for l in open(p, errors="ignore") if l.strip() and not l.startswith("#"))
         out.append(dict(path=p, name=os.path.relpath(p, SUITE_DIR), positions=n, mtime=os.path.getmtime(p)))
     return out

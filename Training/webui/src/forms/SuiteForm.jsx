@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { FormGrid, Field, TextF, SelF , buildOptions } from "./FormKit";
 
 export default function SuiteForm({ c, onDone }) {
-  const [v, set] = useState({ name: "", suite: "cb_losses.suite", binary: "MainEngine-avx512", budgets: "25000,75000,150000", options: "" });
+  const [v, set] = useState({ name: "", suite: "mid_tune.suite", binary: "MainEngine-avx512", budgets: "25000,75000,150000", options: "" });
   const submit = async (e) => { e.preventDefault(); if ((await post("/api/queue/suite", v)).ok) onDone(); };
   return (
     <form onSubmit={submit}>

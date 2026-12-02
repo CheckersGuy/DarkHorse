@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { Pill, ResultPill, Chips } from "@/components/common";
 import { timeline } from "@/lib/timeline";
-import { ExplainButton } from "@/components/ClaudePanel";
+import { PurposeButton, ExplainButton } from "@/components/ClaudePanel";
 import { fromJob as sprtFrom } from "@/forms/SprtForm";
 import { fromJob as spsaFrom } from "@/forms/SpsaForm";
 import { fromJob as trainFrom } from "@/forms/TrainForm";
@@ -20,16 +20,20 @@ const STATE_TONE = { running: "good", queued: "info", done: "none", cancelled: "
 
 // network architecture of a training: L1 x2 -> L2 -> L3 -> outputs, bucket scheme
 // (L2 = L3 = 32 in Experimental.py; value 1 output, policy 128)
-const SCHEME = { 128: "B: central squares", 1: "A: no buckets", 12: "C: piece count", 32: "D: piece bands × kings", 36: "E: piece count × material" };
+const SCHEME = { 128: "B: central squares", 1: "A: no buckets", 12: "C: piece count", 32: "D: piece bands × kings", 36: "E: piece count × material",
+  2561: "F: central squares × phase", 2562: "G: central squares × kings", 512: "I: central squares × 4 piece bands" };
+const COUNT = { 2561: 256, 2562: 256 };   // scheme ID -> bucket count (the others: the ID)
 function archText(j) {
-  const nb = j.buckets || 128, out = j.net === "policy" ? 128 : 1;
-  return `${j.net} net ${j.l1}×2 → 32 → 32 → ${out} · ${nb} bucket${nb === 1 ? "" : "s"} (${SCHEME[nb] || "custom"})`;
+  const id = j.buckets || 128, nb = COUNT[id] || id, out = j.net === "policy" ? 128 : 1;
+  return `${j.net} net ${j.l1}×2 → 32 → 32 → ${out} · ${nb} bucket${nb === 1 ? "" : "s"} (${SCHEME[id] || "custom"})`;
 }
 
 function settings(j) {
   if (j.kind === "eval") return `policy eval · ${j.path.split("/").pop()}`;
   if (j.kind === "suite") return <>{j.suite} · {j.budgets}<div className="mt-1"><Chips items={j.options || []} /></div></>;
   if (j.kind === "build") return "build 3 engines + bench";
+  if (j.kind === "remove") return <>Claude removes {(j.names || []).join(", ") || "the switch"} (H0 of {(j.sprt_log || j.name || "").split("/").pop().replace(/\.log$/, "")}); you review the diff</>;
+  if (j.kind === "merge") return <>merge the tested values into the engine, bench check{j.changes?.length ? `: ${j.changes.map((c) => c.name).join(", ")}` : ""}</>;
   if (j.kind === "train") return <><span className="font-semibold">{archText(j)}</span><br />{j.epochs} epochs · lr {j.lr} {j.schedule}{j.resume ? " · resume" : ""}<div className="text-muted-foreground"><span className="whitespace-nowrap">{(j.train || "").split("/").pop()}</span>{j.train_limit ? ` · first ${n(j.train_limit)} positions` : ""}</div>
     {j.then_sprt && <div className="mt-0.5 text-xs font-semibold text-primary">then: SPRT of the best epoch [{j.then_sprt.elo0}, {j.then_sprt.elo1}]{j.then_note ? <span className="block font-normal text-muted-foreground">{j.then_note}</span> : null}</div>}</>;
   if (j.kind === "spsa") return <>{n(j.iterations)} iterations · {j.time} ms · {j.book}{j.only?.length ? <div className="text-muted-foreground">only {j.only.join(", ")}</div> : null}</>;
@@ -131,6 +135,8 @@ function QueueTable({ q, tl, stop, edit, canResume, emptyText = "empty" }) {
                     {j.state === "running" && <IconBtn tip="stop" danger onClick={() => stop(j)}><Square /></IconBtn>}
                     {canResume?.(j) && <IconBtn tip="resume (queue with --resume)" onClick={() => post("/api/queue/resume", { name: j.name })}><RotateCcw /></IconBtn>}
                     {FROM[j.kind] && <IconBtn tip="duplicate" onClick={() => edit(j, false)}><Copy /></IconBtn>}
+                    <PurposeButton job={j} onOpen={ui.openPurpose} />
+                    {j.kind === "remove" && /^review ready/.test(j.result || "") && <Button size="sm" className="h-7 px-2.5" onClick={() => ui.openRemoval(j.id)}>review</Button>}
                     {j.state === "done" && /^(failed|not merged|BUILD FAILED|bench MISMATCH|stopped|review ready, warning)/.test(j.result || "") && <ExplainButton job={j} onOpen={ui.openExplain} />}
                   </div></td>
                 </tr>

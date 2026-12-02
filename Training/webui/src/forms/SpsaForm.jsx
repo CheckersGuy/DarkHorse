@@ -5,9 +5,10 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Lightbulb, RotateCcw } from "lucide-react";
 import { FormGrid, Field, TextF, NumF, SelF, startAtToEpoch, StartAt, buildOptions } from "./FormKit";
 
-const DEF = { name: "", binary: "MainEngine-avx512", iterations: 3000, time: 10, threads: 14, book: "mixed_70_150.book", start_from: "", start_at: "", extra: "" };
+const DEF = { name: "", binary: "MainEngine-avx512", iterations: 3000, time: 10, threads: 14, book: "mixed_40_100.book", start_from: "", start_at: "", extra: "" };
 export const fromJob = (j) => ({ ...DEF, ...j, extra: (j.extra || []).join(" "), only: j.only || [], start_at: "" });
 
 export default function SpsaForm({ c, st, prefill, editId, nonce, onDone }) {
@@ -21,7 +22,10 @@ export default function SpsaForm({ c, st, prefill, editId, nonce, onDone }) {
     setSel(prefill?.only?.length ? new Set(prefill.only) : new Set(defSel));
   }, [nonce, defSel]);
   const isDefault = sel.size === defSel.size && [...sel].every((x) => defSel.has(x));
-  const shown = params.filter((p) => !filter || p.name.toLowerCase().includes(filter.toLowerCase()));
+  // one sentence per parameter by Claude (Sonnet, low effort), stored per name on the server
+  const notes = c.param_notes || {}, explaining = !!c.param_notes_running;
+  const missing = params.filter((p) => !notes[p.name]).length;
+  const shown = params.filter((p) => !filter || `${p.name} ${notes[p.name] || ""}`.toLowerCase().includes(filter.toLowerCase()));
   const pick = (mode) => {
     if (mode === "default") return setSel(new Set(defSel));
     const s = new Set(sel);
@@ -55,8 +59,12 @@ export default function SpsaForm({ c, st, prefill, editId, nonce, onDone }) {
         </FormGrid>
         <div className="mb-2 mt-5 flex flex-wrap items-center justify-between gap-2.5">
           <span className="text-[13px] text-muted-foreground"><span className="lbl">parameters to tune</span> · {sel.size} of {params.length} selected{isDefault ? " (default)" : ""}</span>
-          <span className="flex items-center gap-1.5">
-            <Input className="h-8 w-44 text-[13px]" placeholder="filter, e.g. LMR" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          <span className="flex flex-wrap items-center gap-1.5">
+            {missing > 0 || explaining
+              ? <Button type="button" size="sm" variant="outline" disabled={explaining} title="Claude explains each parameter in one sentence (Sonnet, read-only; stored)"
+                  onClick={() => post("/api/claude/params", {})}><Lightbulb className="h-3.5 w-3.5" />{explaining ? "Claude is explaining…" : `explain ${missing === params.length ? "parameters" : `${missing} new`}`}</Button>
+              : <Button type="button" size="sm" variant="ghost" title="explain all parameters again (Claude, Sonnet)" onClick={() => post("/api/claude/params", { fresh: true })}><RotateCcw className="h-3.5 w-3.5" /> explain again</Button>}
+            <Input className="h-8 w-44 text-[13px]" placeholder="filter, e.g. LMR or pruning" value={filter} onChange={(e) => setFilter(e.target.value)} />
             {["default", "all", "none"].map((m) => <Button key={m} size="sm" variant="outline" onClick={() => pick(m)}>{m}</Button>)}
           </span>
         </div>
@@ -67,7 +75,8 @@ export default function SpsaForm({ c, st, prefill, editId, nonce, onDone }) {
               {shown.map((p) => (
                 <tr key={p.name} className="hover:bg-primary/[.04]">
                   <td className="w-9 border-b px-2.5 py-1.5"><Checkbox checked={sel.has(p.name)} onCheckedChange={(on) => toggle(p.name, on)} /></td>
-                  <td className="border-b px-2.5 py-1.5 text-left">{p.name}{p.scale && <span className="text-muted-foreground"> (net scale)</span>}</td>
+                  <td className="border-b px-2.5 py-1.5 text-left">{p.name}{p.scale && <span className="text-muted-foreground"> (net scale)</span>}
+                    {notes[p.name] && <div className="max-w-[520px] whitespace-normal text-[12px] leading-snug text-muted-foreground">{notes[p.name]}</div>}</td>
                   <td className="border-b px-2.5 py-1.5 text-right">{p.default}</td>
                   <td className="border-b px-2.5 py-1.5 text-right text-muted-foreground">{p.min} – {p.max}</td>
                   <td className="border-b px-2.5 py-1.5 text-right text-muted-foreground">{p.c_end}</td>

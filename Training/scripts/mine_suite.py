@@ -2,6 +2,7 @@
 """Mine test-suite positions from played games (CheckerBoard PDN, Train --games_out).
 
     mine_suite.py collect OUT.jsonl [--pdn FILE --player NAME]... [--games FILE]... [--decisive-only]
+                          [--min-pieces N] [--sample N --seed S]
         every position where the chosen side was to move (DarkHorse in PDN games, both sides
         in .games files), de-duplicated, forced moves (one legal move) skipped
     mine_suite.py screen IN.jsonl OUT.jsonl [--nodes 1000000] [--workers 4] [--min-loss 50]
@@ -25,7 +26,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from checkers_pdn import parse_fen, to_fen, apply, legal_moves, norm, parse_pdn  # noqa: E402
+from checkers_pdn import parse_fen, to_fen, apply, legal_moves, norm, parse_pdn, replay_moves  # noqa: E402
 from testsuite import search  # noqa: E402
 
 ENGINE = "/home/leaguerobin/DarkHorse/cmake-build-debug/MainEngine-avx512"
@@ -47,6 +48,8 @@ def collect(a):
 
     def add_game(fen0, moves, sides, source):
         side, b = parse_fen(fen0)
+        # whole game first: an ambiguous a-b capture is resolved by the later moves
+        after = replay_moves(side, b, moves)
         for i, m in enumerate(moves):
             legal = legal_moves(side, b)
             fen = to_fen(side, b)
@@ -54,19 +57,30 @@ def collect(a):
                 seen.add(fen)
                 out.append(dict(fen=fen, played=norm(m), source=f"{source} ply {i}", ply=i,
                                 pieces=len(b), cat=category(i, len(b))))
-            side, b = apply(side, b, m)
+            side, b = after[i]
 
     for path, player in zip(a.pdn or [], a.player or []):
         for gi, g in enumerate(parse_pdn(path)):
             sides = {c for c, name in (("B", g["black"]), ("W", g["white"])) if player in name}
             if sides:
                 add_game(g["fen"], g["moves"], sides, f"{os.path.basename(path)} g{gi + 1}")
+    bad = []
     for path in a.games or []:
         for gi, line in enumerate(open(path)):
             fen, first, moves, res = line.rstrip("\n").split(";")
             if a.decisive_only and res == "1/2":
                 continue
-            add_game(fen, moves.split(), {"B", "W"}, f"{os.path.basename(path)} g{gi + 1}")
+            try:
+                add_game(fen, moves.split(), {"B", "W"}, f"{os.path.basename(path)} g{gi + 1}")
+            except ValueError as e:   # a game that cannot be replayed: skipped (counted)
+                bad.append(f"{os.path.basename(path)} g{gi + 1}: {e}")
+    if bad:
+        print(f"{len(bad)} games skipped (not replayable), e.g. {bad[0]}")
+    if a.min_pieces:   # e.g. 11: beyond the 10-piece endgame databases
+        out = [p for p in out if p["pieces"] >= a.min_pieces]
+    if a.sample and len(out) > a.sample:   # a random sample (fixed seed) of a large pool
+        import random
+        out = random.Random(a.seed).sample(out, a.sample)
     with open(a.out, "w") as f:
         for p in out:
             f.write(json.dumps(p) + "\n")
@@ -121,6 +135,9 @@ def screen(a):
 def reference(a):
     cands = [json.loads(l) for l in open(a.inp) if l.strip()]
     cands = [p for p in cands if p.get("candidate")]
+    if a.max and len(cands) > a.max:   # a random sample (fixed seed): the deep search takes ~1 min each
+        import random
+        cands = random.Random(a.seed).sample(cands, a.max)
     log = a.prefix + "_reference.jsonl"
     done = done_set(log)
     ms = [int(x) for x in a.ms.split(",")]
@@ -170,6 +187,9 @@ def main():
     c.add_argument("--player", action="append")
     c.add_argument("--games", action="append")
     c.add_argument("--decisive-only", action="store_true")
+    c.add_argument("--min-pieces", type=int, default=0, help="only positions with at least N pieces")
+    c.add_argument("--sample", type=int, default=0, help="keep a random sample of N positions")
+    c.add_argument("--seed", type=int, default=1)
     s = sub.add_parser("screen")
     s.add_argument("inp")
     s.add_argument("out")
@@ -182,6 +202,8 @@ def main():
     r.add_argument("--ms", default="15000,30000")
     r.add_argument("--threads", type=int, default=8)
     r.add_argument("--gap", type=int, default=50)
+    r.add_argument("--max", type=int, default=0, help="search at most N candidates (random sample)")
+    r.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     {"collect": collect, "screen": screen, "reference": reference}[a.cmd](a)
 

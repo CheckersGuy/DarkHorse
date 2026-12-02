@@ -379,7 +379,7 @@ function PolicyPanel({ ana, ana2, info, nets, setNets, play, repeats = () => [] 
               {moves.map((m) => {
                 const v = vp[key(m)], showP = dist !== "value", showV = dist !== "policy";
                 return (
-                  <button key={m.move} onClick={() => play(key(m))} className="grid w-full grid-cols-[4.5rem_1fr_4.8rem_6.5rem_5.5rem] items-center gap-3 rounded-md px-2 py-1 text-left text-[13.5px] tnum hover:bg-muted" title="play this move">
+                  <button key={m.move} onClick={() => play(key(m))} className="grid w-full grid-cols-[4.5rem_1fr_4.8rem_6.5rem_5.5rem] items-center gap-3 rounded-md max-md:min-h-[44px] max-md:grid-cols-[3.4rem_minmax(48px,1fr)_3.6rem_4.9rem_auto] max-md:gap-2 px-2 py-1 text-left text-[13.5px] tnum hover:bg-muted" title="play this move">
                     <span className="font-mono font-semibold">{m.move}</span>
                     <span className="relative h-4">
                       {showP && <span className={cn("absolute left-0 rounded-sm grad", showV ? "inset-y-0 bottom-[7px]" : "inset-y-0")} style={{ width: `${Math.max(0.5, 100 * (m.prob ?? 0))}%` }} />}
@@ -687,7 +687,8 @@ function PlayPanel({ info, nets, setNets, g, setG, ana, fen, atEnd, newGame, tak
 function SuitePanel({ fen, played, sel, setSel, load, build }) {
   const { data: files } = useQuery({ queryKey: ["suites"], queryFn: () => fetch("/api/engine/suites").then((r) => r.json()), refetchInterval: 30000 });
   const [file, setFile] = useState("");
-  useEffect(() => { if (!file && files?.length) setFile(files[files.length - 1].path); }, [files?.length]);
+  // default: mid_tune.suite (>= 11 pieces, beyond the endgame databases), else the last file
+  useEffect(() => { if (!file && files?.length) setFile((files.find((f) => f.name === "mid_tune.suite") || files[files.length - 1]).path); }, [files?.length]);
   const { data: suite, refetch } = useQuery({ queryKey: ["suite", file], queryFn: () => fetch(`/api/engine/suite?file=${encodeURIComponent(file)}`).then((r) => r.json()), enabled: !!file });
   const [note, setNote] = useState("");
   const [task, setTask] = useState(null);
@@ -766,7 +767,7 @@ function SuitePanel({ fen, played, sel, setSel, load, build }) {
           </div>
         </div>
       )}
-      <p className="mt-3 text-xs text-muted-foreground">Click a position to load it. On the board: green = reference best move, red dashed = the move played in the game. Mined suites (cb_tune / cb_holdout) appear here when the reference search has finished.</p>
+      <p className="mt-3 text-xs text-muted-foreground">Click a position to load it. On the board: green = reference best move, red dashed = the move played in the game. mid_tune / mid_holdout (default): >= 11 pieces, mined from SPRT games; cb_tune / cb_holdout: endgames from the CheckerBoard games; both checked by a deep reference search.</p>
     </div>
   );
 }

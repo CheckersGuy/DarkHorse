@@ -24,7 +24,7 @@ DEFAULT_VAL = "/mnt/c/TrainingData/new.val.children.samples"
 EMBEDDED = {"policy": "policy_500M_40ep.quant", "value": "value2048_1B40.quant"}
 # loadable sizes of .quant files: Network<1024,32,32,128,128> policy, Network<2048,32,32,1,128> value
 SIZES = {5443584: "policy", 9548288: "value"}
-BUCKET_COUNTS = (128, 1, 12, 32, 36)   # Position::bucket_index schemes
+BUCKET_COUNTS = (128, 1, 12, 32, 36, 256, 512)   # bucket counts of the Position::bucket_index schemes
 ENGINE_L1 = {"value": 2048, "policy": 1024}   # the engine's net widths (Network<...> in GameLogic)
 _arch_cache = {}
 
@@ -55,14 +55,38 @@ def quant_arch(path):
     return res
 
 
+def net_scheme(path):
+    """bucket scheme ID of a net (Position::bucket_index): from <run>.scheme next to the nets
+    (written by the training), else from the file size (the count is the ID, except for the
+    two 256-bucket schemes F 2561 / G 2562: None without the file)"""
+    a = quant_arch(path)
+    if not a:
+        return None
+    run = re.sub(r"_\d+\.quant$", "", os.path.basename(path))
+    try:
+        txt = open(os.path.join(os.path.dirname(path) or NETS, run + ".scheme")).read().strip()
+    except OSError:
+        txt = ""
+    try:
+        sc = int(txt)
+        if (256 if sc in (2561, 2562) else sc) == a[2]:
+            return sc
+    except ValueError:
+        pass
+    return None if a[2] == 256 else a[2]
+
+
 def eval_binary(path):
-    """engine build that can load this net (None: no engine build for this L1)"""
+    """engine build that can load this net (None: no engine build for this L1 / scheme)"""
     a = quant_arch(path)
     if not a or a[1] != ENGINE_L1[a[0]]:
         return None
-    if a[2] == 128:
+    sc = net_scheme(path)
+    if sc is None:
+        return None
+    if sc == 128:
         return ENGINE_BIN
-    return os.path.join(ROOT, "cmake-build-debug", f"MainEngine-avx512-{'vb' if a[0] == 'value' else 'pb'}{a[2]}")
+    return os.path.join(ROOT, "cmake-build-debug", f"MainEngine-avx512-{'vb' if a[0] == 'value' else 'pb'}{sc}")
 
 
 def read_json(path, default):
@@ -181,28 +205,51 @@ def file_hash(p):
     return h
 
 
+_vl_lock = threading.Lock()
+_vl_busy = False
+_vl_last = {}             # run -> time of its last re-read (throttles runs that are still training)
+
+
+def _vl_refresh(stale):
+    global _vl_busy
+    try:
+        res = subprocess.run([VENV_PY, os.path.join(TRAIN, "scripts", "tb_scalars.py")] +
+                             [os.path.join(LIGHTNING, r) for r, _ in stale],
+                             capture_output=True, text=True, timeout=300)
+        data = json.loads(res.stdout or "{}")
+        with _vl_lock:
+            cache = read_json(TB_CACHE, {})
+            for r, key in stale:
+                cache[r] = dict(key=key, epochs=data.get(r, []))
+            write_json(TB_CACHE, cache)
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        print(time.strftime("%F %T"), "tb_scalars failed:", e, flush=True)
+    finally:
+        _vl_busy = False
+
+
 def val_losses(runs):
-    """{run_full: [[epoch, val_loss, mae_cp], ...]} from TensorBoard, re-read only when the events change"""
+    """{run_full: [[epoch, val_loss, mae_cp], ...]} from TensorBoard. Never blocks: changed runs are
+    re-read in the background (one TensorBoard process for all of them) and show up on the next
+    request; a run that is still training (log written in the last 10 min) at most every 3 min"""
+    global _vl_busy
     cache = read_json(TB_CACHE, {})
-    stale = []
+    stale, now = [], time.time()
     for r in runs:
         ev = glob.glob(os.path.join(LIGHTNING, r, "**", "events.*"), recursive=True)
         if not ev:
             continue
         key = max(os.path.getmtime(f) for f in ev)
-        if (cache.get(r) or {}).get("key") != key:
-            stale.append((r, key))
-    if stale:
-        try:
-            res = subprocess.run([VENV_PY, os.path.join(TRAIN, "scripts", "tb_scalars.py")] +
-                                 [os.path.join(LIGHTNING, r) for r, _ in stale],
-                                 capture_output=True, text=True, timeout=300)
-            data = json.loads(res.stdout or "{}")
-            for r, key in stale:
-                cache[r] = dict(key=key, epochs=data.get(r, []))
-            write_json(TB_CACHE, cache)
-        except (OSError, subprocess.SubprocessError, ValueError) as e:
-            print(time.strftime("%F %T"), "tb_scalars failed:", e, flush=True)
+        if (cache.get(r) or {}).get("key") == key:
+            continue
+        if now - key < 600 and r in cache and now - _vl_last.get(r, 0) < 180:
+            continue
+        stale.append((r, key))
+    if stale and not _vl_busy:
+        _vl_busy = True
+        for r, _ in stale:
+            _vl_last[r] = now
+        threading.Thread(target=_vl_refresh, args=(stale,), daemon=True).start()
     return {r: (cache.get(r) or {}).get("epochs", []) for r in runs}
 
 
@@ -237,10 +284,19 @@ def train_metrics(run_full):
     # re-read when an epoch has finished (a new .quant: the validation is written before the
     # export), not on every change of the event files (training values every 50 steps)
     nq = len(glob.glob(os.path.join(NETS, glob.escape(run_full) + "_[0-9]*.quant")))
+    # finished epochs: exported nets, or epoch checkpoints (also counts runs without an export)
+    nq = max(nq, len(glob.glob(os.path.join(NETS, glob.escape(run_full) + "_ckpt", "epoch=*.ckpt"))))
     key = (nq, os.path.isdir(os.path.join(NETS, run_full + "_ckpt")))
     with _metric_lock:
         c = _metric_cache.get(run_full)
         stale = not c or c[0] != key
+        # the validation of an epoch can reach the event file a little after its .quant (the
+        # writer flushes later): while the data has fewer epochs than there are nets and the
+        # file changed since the last read, read again (at most once a minute)
+        if c and not stale and c[2] is not None:
+            got = max((len(v) for k, v in c[2].items() if k.startswith("val/")), default=0)
+            if got < nq and max(os.path.getmtime(f) for f in ev) > c[1] and time.time() - c[1] > 60:
+                stale = True
         if stale and run_full not in _metric_busy:
             _metric_busy.add(run_full)
             threading.Thread(target=_read_metrics, args=(run_full, d, key), daemon=True).start()
@@ -259,7 +315,7 @@ def run_files(key):
     m = re.match(r"(.+)_([\d.]+)M$", key)
     name = m.group(1) if m else key
     files = sorted(glob.glob(os.path.join(NETS, glob.escape(key) + "_[0-9]*.quant")))
-    for p in (os.path.join(NETS, key + "_ckpt"), os.path.join(LIGHTNING, key)):
+    for p in (os.path.join(NETS, key + "_ckpt"), os.path.join(LIGHTNING, key), os.path.join(NETS, key + ".scheme")):
         if os.path.exists(p):
             files.append(p)
     others = [p for p in glob.glob(os.path.join(NETS, glob.escape(name) + "_*M_*")) if not os.path.basename(p).startswith(key + "_")]
@@ -344,7 +400,7 @@ def nets():
         files.sort()
         kind = net_kind(files[-1][1])
         arch = quant_arch(files[-1][1])
-        out.append(dict(run=run, kind=kind, l1=arch[1] if arch else None, buckets=arch[2] if arch else None,
+        out.append(dict(run=run, kind=kind, l1=arch[1] if arch else None, buckets=net_scheme(files[-1][1]) if arch else None,
                         mtime=max(os.path.getmtime(p) for _, p in files),
                         files=[dict(epoch=e, path=p, eval=(cache.get(p) or {}).get("metrics")) for e, p in files]))
     # value nets: validation loss per epoch from the training's TensorBoard log

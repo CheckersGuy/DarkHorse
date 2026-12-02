@@ -18,4 +18,4 @@ export const hours = (h) => (h == null ? "–" : h < 1 ? `${Math.round(h * 60)} 
 export const signed = (x, digits = 1) => (x > 0 ? "+" : "") + x.toFixed(digits);
 export const shortOpt = (o) => o.replace(/=(\/[^ ]*\/)([^/]+)$/, "=…/$2");
 export const boundsName = (lo, hi) => ({ "0,3": "normal", "-3,1": "non-regression", "0,2": "stage 2" })[`${+lo},${+hi}`] || "custom";
-export const KIND_LABEL = { sprt: "SPRT", spsa: "Tuning", train: "Training", eval: "Evaluation", suite: "Test suite", build: "Build" };
+export const KIND_LABEL = { sprt: "SPRT", spsa: "Tuning", train: "Training", eval: "Evaluation", suite: "Test suite", build: "Build", remove: "Removal", merge: "Merge" };

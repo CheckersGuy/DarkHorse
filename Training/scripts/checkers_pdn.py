@@ -46,17 +46,23 @@ def promotes(col, sq):
     return (col == "B" and rc(sq)[0] == 7) or (col == "W" and rc(sq)[0] == 0)
 
 
-def jump_paths(board, sq, col, king, captured):
-    """all jump sequences from sq: list of (end square, captured squares)"""
+def jump_sequences(board, sq, col, king, captured=frozenset(), path=()):
+    """all jump sequences from sq: list of (end square, captured squares, landing squares)"""
     res = []
     r, c = rc(sq)
     for dr, dc in dirs(col, king):
         mid, dst = SQ.get((r + dr, c + dc)), SQ.get((r + 2 * dr, c + 2 * dc))
         if mid and dst and mid in board and board[mid][0] != col and mid not in captured \
                 and dst not in board:
-            sub = [] if (not king and promotes(col, dst)) else jump_paths(board, dst, col, king, captured | {mid})
-            res += sub if sub else [(dst, captured | {mid})]
+            sub = [] if (not king and promotes(col, dst)) else \
+                jump_sequences(board, dst, col, king, captured | {mid}, path + (dst,))
+            res += sub if sub else [(dst, captured | {mid}, path + (dst,))]
     return res
+
+
+def jump_paths(board, sq, col, king, captured):
+    """all jump sequences from sq: list of (end square, captured squares)"""
+    return [(d, cap) for d, cap, _ in jump_sequences(board, sq, col, king, captured)]
 
 
 def legal_moves(side, board):
@@ -78,8 +84,24 @@ def legal_moves(side, board):
     return sorted(set(caps)) if caps else quiet
 
 
-def apply(side, board, mv):
-    """play mv (a-b or axb) and return (side to move, board); raises ValueError if illegal"""
+def capture_choices(side, board, mv):
+    """number of different captures that mv can mean: a multiple capture written as a-b (only
+    start and end) is ambiguous when two jump paths with different captured pieces join the
+    same squares; a full path (axcxb) is never ambiguous"""
+    sqs = [int(x) for x in re.split(r"[-x]", mv)]
+    if sqs[0] not in board:
+        return 0
+    b = dict(board)
+    col, king = b.pop(sqs[0])
+    seqs = [q for q in jump_sequences(b, sqs[0], col, king) if q[0] == sqs[-1]
+            and (len(sqs) == 2 or list(q[2]) == sqs[1:])]
+    return len({q[1] for q in seqs})
+
+
+def apply(side, board, mv, choice=0):
+    """play mv (a-b or axb) and return (side to move, board); raises ValueError if illegal.
+    Captures: the landing squares of a full path (axcxb) pick the jump sequence; for an
+    ambiguous a-b capture `choice` picks one of the possible captured sets (see replay_moves)"""
     sqs = [int(x) for x in re.split(r"[-x]", mv)]
     frm, to = sqs[0], sqs[-1]
     if frm not in board or board[frm][0] != side:
@@ -91,17 +113,50 @@ def apply(side, board, mv):
         if to in b:
             raise ValueError(f"target occupied ({mv})")
     else:  # a jump (possibly multiple)
-        paths = [p for p in jump_paths(b, frm, col, king, frozenset()) if p[0] == to]
-        if not paths:
+        seqs = [q for q in jump_sequences(b, frm, col, king) if q[0] == to
+                and (len(sqs) == 2 or list(q[2]) == sqs[1:])]
+        sets = sorted({q[1] for q in seqs}, key=sorted)   # different captured sets, fixed order
+        if not sets:
             raise ValueError(f"illegal capture {mv}")
-        for s in paths[0][1]:
+        if choice >= len(sets):
+            raise ValueError(f"capture {mv}: no option {choice}")
+        for s in sets[choice]:
             del b[s]
     b[to] = (col, king or promotes(col, to))
     return ("W" if side == "B" else "B"), b
 
 
+def replay_moves(side, board, moves):
+    """play a whole move list: [(side, board) after every ply]. An ambiguous capture written as
+    a-b is resolved by the rest of the game (the option under which every later move is legal);
+    raises ValueError(ply, message) if no option works"""
+    import sys
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * len(moves) + 100))
+
+    def rec(i, side, b):
+        if i == len(moves):
+            return []
+        n = max(1, capture_choices(side, b, moves[i]))
+        err = None
+        for c in range(n):
+            try:
+                s2, b2 = apply(side, b, moves[i], c)
+            except ValueError as e:
+                err = err or ValueError(i, str(e))
+                continue
+            try:
+                return [(s2, b2)] + rec(i + 1, s2, b2)
+            except ValueError as e:
+                err = e if (err is None or e.args[0] > err.args[0]) else err
+        raise err
+
+    return rec(0, side, board)
+
+
 def norm(m):
-    return re.sub(r"[x-]", "-", m)
+    """a move as "a-b" (start-end; a full capture path axcxb is reduced to its ends)"""
+    sq = re.split(r"[x-]", m)
+    return f"{sq[0]}-{sq[-1]}"
 
 
 def parse_pdn(path):

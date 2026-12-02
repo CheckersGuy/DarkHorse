@@ -44,9 +44,9 @@ def events_path(tid):
     return os.path.join(LOGS, f"claude_{tid}.jsonl")
 
 
-def run_claude(tid, prompt, allowed, state):
+def run_claude(tid, prompt, allowed, state, model=None, effort=None):
     """runs `claude -p` and appends simplified events to events_path(tid); `state` (dict) gets
-    proc / result / cost / error; returns the final text"""
+    proc / result / cost / error; returns the final text. model / effort: None = the defaults"""
     os.makedirs(LOGS, exist_ok=True)
     out = open(events_path(tid), "a")
 
@@ -57,6 +57,10 @@ def run_claude(tid, prompt, allowed, state):
 
     cmd = [CLAUDE, "-p", prompt, "--output-format", "stream-json", "--verbose", "--no-session-persistence",
            "--strict-mcp-config", "--allowedTools", *allowed, "--disallowedTools", *NEVER]
+    if model:
+        cmd += ["--model", model]
+    if effort:
+        cmd += ["--effort", effort]
     p = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     state["proc"] = p
     final = ""
@@ -144,6 +148,113 @@ Say clearly if you are not sure.
     return tid, False
 
 
+PURPOSED = os.path.join(LOGS, "claude_purpose.json")   # job id -> task id of its purpose note
+PURPOSE_MODEL, PURPOSE_EFFORT = "sonnet", "low"         # "why is this job here": cheap and quick
+
+
+def purpose(job, queue=(), fresh=False):
+    """read-only: why is this job in the queue (idea, what is tested, what the result decides);
+    one answer per job is kept on disk, unless `fresh` a second request returns it"""
+    known = cat.read_json(PURPOSED, {})
+    old = known.get(job.get("id"))
+    if old and not fresh and (old in TASKS or os.path.exists(events_path(old))):
+        return old, True
+    tid = f"p{int(time.time() * 1000)}"
+    known[job.get("id")] = tid
+    cat.write_json(PURPOSED, known)
+    skip = ("cmd", "log_tail", "history", "argv")
+    info = {k: v for k, v in job.items() if k not in skip}
+    others = [f"{j.get('kind')} {j.get('name')} ({j.get('state')}{', ' + str(j.get('result')) if j.get('result') else ''})"
+              for j in queue if j.get("id") != job.get("id")][-40:]
+    prompt = f"""A job in the queue of the DarkHorse control page (Training/scripts/control_server.py).
+Explain to the owner WHY it is there: the idea behind it, what exactly it tests, and what its
+result will decide. Do not change any file.
+
+Sources (read what is needed, briefly): Training/notes/project_context.md and
+Training/notes/session_notes.md (decisions and history), the SPRT/training logs it refers to,
+`git log --oneline -30`, and the other jobs in the queue (jobs of one experiment usually come
+as a series: compare their settings to see what differs).
+
+Job: {json.dumps(info, default=str)[:4000]}
+Other jobs in the queue (oldest first): {json.dumps(others)[:3000]}
+
+Answer in at most ~150 words, three short parts:
+**Idea** (why this experiment / change), **What is tested** (the setup: what differs from the
+baseline, which baseline), **What the result decides** (what happens on success / failure).
+If the notes and logs do not state the reason, say so and mark the answer as inferred from the
+settings.
+
+""" + FORMAT
+    state = TASKS[tid] = dict(id=tid, kind="purpose", job=job.get("name"), state="running", started=time.time())
+
+    def body():
+        try:
+            # a short summary from notes and settings: the cheaper model at low effort is enough
+            run_claude(tid, prompt, READ_ONLY, state, model=PURPOSE_MODEL, effort=PURPOSE_EFFORT)
+            state["state"] = "done"
+        except Exception as e:  # noqa
+            state.update(state="error", error=str(e))
+        state["ended"] = time.time()
+    threading.Thread(target=body, daemon=True).start()
+    return tid, False
+
+
+def purposed_jobs():
+    return cat.read_json(PURPOSED, {})
+
+
+PARAM_NOTES = os.path.join(LOGS, "claude_param_notes.json")   # parameter name -> one sentence
+_param_task = {}
+
+
+def param_notes():
+    """{name: sentence} and whether an explanation run is going on"""
+    return cat.read_json(PARAM_NOTES, {}), bool(_param_task.get("running"))
+
+
+def explain_params(params, fresh=False):
+    """one Claude run (Sonnet, low effort, read-only) explains the tuning parameters in one short
+    sentence each; only the ones without a stored sentence unless `fresh`. Returns the count asked."""
+    known = {} if fresh else cat.read_json(PARAM_NOTES, {})
+    todo = [p for p in params if p["name"] not in known]
+    if _param_task.get("running"):
+        return -1          # a run is going on already
+    if not todo:
+        return 0
+    lst = "\n".join(f"{p['name']} (default {p['default']}, range {p['min']}..{p['max']})" for p in todo)
+    prompt = f"""Explain the tunable search parameters of the DarkHorse checkers engine for the tuning page.
+Look them up in Checkers/CheckerEngineX/Params.h, types.h and where they are used (grep). Do not
+change any file. For EACH parameter write ONE short sentence (at most ~20 words, plain English)
+saying what it controls in the search and in which direction a larger value acts (e.g. "larger =
+prunes less"). Suffixes: _X4 / _X8 / _X16 / _X100 = value scaled by 4 / 8 / 16 / 100, _FP = fixed point / 1024.
+
+Parameters:
+{lst}
+
+Answer with ONLY a JSON object {{"NAME": "sentence", ...}} covering every parameter above, no other text."""
+    tid = f"q{int(time.time() * 1000)}"
+    state = TASKS[tid] = dict(id=tid, kind="params", state="running", started=time.time())
+    _param_task.update(running=True, tid=tid)
+
+    def body():
+        try:
+            out = run_claude(tid, prompt, READ_ONLY, state, model=PURPOSE_MODEL, effort=PURPOSE_EFFORT)
+            txt = out.strip()
+            txt = txt[txt.find("{"): txt.rfind("}") + 1]
+            notes = json.loads(txt)
+            cur = {} if fresh else cat.read_json(PARAM_NOTES, {})
+            cur.update({k: str(v).strip() for k, v in notes.items() if isinstance(v, str)})
+            cat.write_json(PARAM_NOTES, cur)
+            state["state"] = "done"
+        except Exception as e:  # noqa
+            state.update(state="error", error=str(e))
+        finally:
+            _param_task["running"] = False
+            state["ended"] = time.time()
+    threading.Thread(target=body, daemon=True).start()
+    return len(todo)
+
+
 def task_view(tid):
     st = TASKS.get(tid) or dict(id=tid)  # after a server restart: from the events file
     evs = []
@@ -220,17 +331,36 @@ Finish with a short summary of what you removed: Markdown bullet points ("- "), 
 no headings, no preamble."""
 
 
+ENGINE_PATHS = ["Checkers", "CMakeLists.txt"]   # what a removal may change
+
+
+def _diff_outside():
+    """{file: hash of its diff} for uncommitted changes outside the engine sources"""
+    import hashlib
+    files = subprocess.run(["git", "diff", "--name-only", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.split()
+    out = {}
+    for f in files:
+        if any(f == p or f.startswith(p + "/") for p in ENGINE_PATHS):
+            continue
+        d = subprocess.run(["git", "diff", "HEAD", "--", f], cwd=ROOT, capture_output=True).stdout
+        out[f] = hashlib.sha1(d).hexdigest()
+    return out
+
+
 def remove_job(spec_path):
     spec = json.load(open(spec_path))
     tid = spec["tid"]
     review = spec_path.replace(".json", ".review.json")
     bench_ref = cat.bench_expected()
-    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, capture_output=True,
-                           text=True).stdout.strip()
+    # the removal changes engine code only: other uncommitted work (page, scripts) may stay,
+    # uncommitted engine changes would end up in the review diff
+    dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no", "--"] + ENGINE_PATHS, cwd=ROOT,
+                           capture_output=True, text=True).stdout.strip()
     if dirty:
-        print("FAILED: uncommitted changes in the working tree (the diff must contain only the removal):\n" + dirty, flush=True)
+        print("FAILED: uncommitted changes in the engine sources (the diff must contain only the removal):\n" + dirty, flush=True)
         sys.exit(1)
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    outside_before = _diff_outside()
     print(f"claude: removing {', '.join(spec['names'])} (bench must stay {bench_ref})", flush=True)
     state = {}
     summary = run_claude(tid, remove_prompt(spec, bench_ref), EDITING, state)
@@ -243,9 +373,15 @@ def remove_job(spec_path):
             o = subprocess.run([os.path.join(BUILD, x), "--bench"], cwd=BUILD, capture_output=True, text=True).stdout
             m = re.search(r"bench nodes (\d+)", o)
             benches[x] = int(m.group(1)) if m else None
-    diff = subprocess.run(["git", "diff"], cwd=ROOT, capture_output=True, text=True).stdout
-    stat = subprocess.run(["git", "diff", "--stat"], cwd=ROOT, capture_output=True, text=True).stdout
-    ok = b.returncode == 0 and benches and all(v == bench_ref for v in benches.values()) and bool(diff.strip())
+    diff = subprocess.run(["git", "diff", "--"] + ENGINE_PATHS, cwd=ROOT, capture_output=True, text=True).stdout
+    stat = subprocess.run(["git", "diff", "--stat", "--"] + ENGINE_PATHS, cwd=ROOT, capture_output=True, text=True).stdout
+    # anything Claude changed outside the engine is not part of the review: shown, and blocks the commit
+    outside = sorted(f for f, h in _diff_outside().items() if outside_before.get(f) != h)
+    if outside:
+        stat += "\nALSO CHANGED OUTSIDE THE ENGINE (not in this review, check by hand): " + ", ".join(outside)
+        summary = (summary or "") + "\n\n**Warning:** also changed outside the engine sources: " + ", ".join(outside)
+    ok = (b.returncode == 0 and benches and all(v == bench_ref for v in benches.values()) and bool(diff.strip())
+          and not outside)
     json.dump(dict(state="pending", head=head, names=spec["names"], sprt=spec["name"], sprt_log=spec.get("log"),
                    summary=summary, diff=diff[:400_000], stat=stat, build_ok=b.returncode == 0,
                    build_tail=(b.stdout + b.stderr)[-3000:] if b.returncode else "", benches=benches,

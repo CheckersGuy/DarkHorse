@@ -39,8 +39,13 @@ export const useConnection = () => {
 };
 
 // ---------- catalog parts, loaded only by the tabs that show them ----------
+// The last answer is kept in the browser (localStorage): after a reload the tab shows it at once
+// and the fresh answer replaces it a moment later (it counts as stale, so it is asked for at once).
+const saved = (part) => { try { return JSON.parse(localStorage.getItem(`dh-cat-${part}`)) ?? undefined; } catch { return undefined; } };
+const save = (part, d) => { try { localStorage.setItem(`dh-cat-${part}`, JSON.stringify(d)); } catch { /* full or blocked */ } return d; };
 export const useCatalog = (part, ms = 30000) =>
-  useQuery({ queryKey: ["catalog", part], queryFn: () => fetch(`/api/catalog/${part}`).then((r) => r.json()), refetchInterval: ms });
+  useQuery({ queryKey: ["catalog", part], queryFn: () => fetch(`/api/catalog/${part}`).then((r) => r.json()).then((d) => save(part, d)),
+    refetchInterval: ms, initialData: () => saved(part), initialDataUpdatedAt: 0 });
 
 // ---------- actions ----------
 export async function post(path, body, { quiet } = {}) {

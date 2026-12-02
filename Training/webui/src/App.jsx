@@ -1,7 +1,10 @@
-import EngineTab from "./engine/EngineTab";
 import StyleLab, { useStyleLabFlag } from "./StyleLab";
-import { Component, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bell } from "lucide-react";
+import { Component, Suspense, lazy, useEffect, useRef, useState } from "react";
+// the Engine tab (board, analysis) loads on first use
+const EngineTab = lazy(() => import("./engine/EngineTab"));
+import { AlertTriangle, Bell, Activity, Swords, BrainCircuit, ListOrdered, Menu, Database, SlidersHorizontal, Network, Cpu, Gauge, X } from "lucide-react";
+import { useIsPhone } from "@/lib/mobile";
+import NowTab from "@/tabs/NowTab";
 import { toast } from "sonner";
 import { useStatus, useConnection, useHash } from "@/lib/api";
 import { useUI } from "@/lib/store";
@@ -25,7 +28,7 @@ class TabBoundary extends Component {
   }
 }
 
-const TABS = [["run", "Data run"], ["sprt", "SPRT"], ["spsa", "Tuning"], ["train", "Training"], ["queue", "Queue"],
+const TABS = [["now", "Now"], ["run", "Data run"], ["sprt", "SPRT"], ["spsa", "Tuning"], ["train", "Training"], ["queue", "Queue"],
               ["nets", "Network"], ["engine", "Engine"], ["machine", "Machine"]];
 
 function ThemeSwitch() {
@@ -44,6 +47,56 @@ function ThemeSwitch() {
         <button key={k} onClick={() => setT(k)} className={cn("rounded-[7px] px-2.5 py-1 text-[12.5px] font-semibold capitalize text-muted-foreground hover:text-foreground", t === k && "bg-card text-foreground shadow-card")}>{k}</button>
       ))}
     </div>
+  );
+}
+
+// phones: bottom tab bar (the four most used tabs + "more"), like an app
+const BOTTOM = [["now", "Now", Activity], ["sprt", "SPRT", Swords], ["train", "Training", BrainCircuit], ["queue", "Queue", ListOrdered]];
+const MORE = [["run", "Data run", Database], ["spsa", "Tuning", SlidersHorizontal], ["nets", "Network", Network], ["engine", "Engine", Cpu], ["machine", "Machine", Gauge]];
+
+function BottomBar({ cur, live, waiting, notifyAsk }) {
+  const [more, setMore] = useState(false);
+  const ui = useUI();
+  const item = (k, label, Icon, extra) => (
+    <a key={k} href={"#" + k} onClick={() => { ui.closeAll(); setMore(false); scrollTo(0, 0); }}
+      className={cn("relative flex min-h-[56px] flex-1 flex-col items-center justify-center gap-0.5 text-[11px] font-semibold", cur === k ? "text-primary" : "text-muted-foreground")}>
+      <span className="relative"><Icon className="h-[22px] w-[22px]" strokeWidth={cur === k ? 2.4 : 1.9} />
+        {live?.[k] && <span className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-good ring-2 ring-card" />}
+        {extra ? <span className="absolute -right-2.5 -top-1.5 min-w-[17px] rounded-full bg-primary px-1 text-center text-[10px] leading-[17px] text-white">{extra}</span> : null}</span>
+      {label}
+    </a>
+  );
+  const inMore = MORE.some(([k]) => k === cur);
+  return (
+    <>
+      {more && (
+        <div className="fixed inset-0 z-40 bg-black/30" onClick={() => setMore(false)}>
+          <div className="absolute inset-x-0 bottom-0 rounded-t-2xl border-t bg-card p-4 pb-[calc(76px+env(safe-area-inset-bottom))] shadow-lift" onClick={(e) => e.stopPropagation()}>
+            <div className="mb-3 flex items-center"><span className="flex-1 text-[15px] font-semibold">More</span>
+              <button className="grid h-10 w-10 place-items-center rounded-full text-muted-foreground" onClick={() => setMore(false)} aria-label="close"><X className="h-5 w-5" /></button></div>
+            <div className="grid grid-cols-3 gap-2">
+              {MORE.map(([k, label, Icon]) => (
+                <a key={k} href={"#" + k} onClick={() => { ui.closeAll(); setMore(false); scrollTo(0, 0); }}
+                  className={cn("flex min-h-[72px] flex-col items-center justify-center gap-1.5 rounded-xl border text-[12.5px] font-semibold", cur === k ? "border-primary bg-primary/10 text-primary" : "bg-muted text-foreground")}>
+                  <span className="relative"><Icon className="h-6 w-6" />{live?.[k] && <span className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-good ring-2 ring-card" />}</span>{label}
+                </a>
+              ))}
+            </div>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <span className="text-[13px] text-muted-foreground">theme</span><ThemeSwitch />
+              {notifyAsk && <button onClick={askNotify} className="inline-flex min-h-[40px] items-center gap-1.5 text-[13px] font-semibold text-primary"><Bell className="h-4 w-4" /> notify me when jobs end</button>}
+            </div>
+          </div>
+        </div>
+      )}
+      <nav className="fixed inset-x-0 bottom-0 z-50 flex border-t bg-card/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl">
+        {BOTTOM.map(([k, label, Icon]) => item(k, label, Icon, k === "queue" && waiting ? waiting : null))}
+        <button onClick={() => setMore(!more)} className={cn("relative flex min-h-[56px] flex-1 flex-col items-center justify-center gap-0.5 text-[11px] font-semibold", more || inMore ? "text-primary" : "text-muted-foreground")}>
+          <span className="relative"><Menu className="h-[22px] w-[22px]" />{MORE.some(([k]) => live?.[k]) && <span className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-good ring-2 ring-card" />}</span>
+          {inMore ? MORE.find(([k]) => k === cur)[1] : "More"}
+        </button>
+      </nav>
+    </>
   );
 }
 
@@ -86,6 +139,12 @@ if (/[?&]checkoverflow/.test(location.search)) setInterval(() => {
   const bad = [...document.querySelectorAll("div,table")].filter((e) => e.scrollWidth > e.clientWidth + 2 && getComputedStyle(e).overflowX !== "visible")
     .map((e) => `${e.tagName}.${(e.className || "").toString().slice(0, 40)} ${e.scrollWidth}>${e.clientWidth}`);
   bad.push(`page ${document.documentElement.scrollWidth}>${document.documentElement.clientWidth}`);
+  // the deepest elements reaching past the right edge of the window (the cause of a page overflow)
+  const vw = document.documentElement.clientWidth;
+  const out = [...document.querySelectorAll("body *")].filter((e) => e.getBoundingClientRect().right > vw + 1 && e.getBoundingClientRect().width > 0);
+  const leaves = out.filter((e) => !out.some((c) => c !== e && e.contains(c))).slice(0, 12)
+    .map((e) => `<${e.tagName.toLowerCase()} ${(e.className?.baseVal ?? e.className ?? "").toString().slice(0, 50)}> ${Math.round(e.getBoundingClientRect().right)}: ${(e.textContent || "").slice(0, 30)}`);
+  bad.push("OUT: " + leaves.join(" || "));
   document.body.dataset.overflow = bad.join(" | ");
 }, 1000);
 
@@ -94,7 +153,9 @@ export default function App() {
   const { connected, ageSec } = useConnection();
   const hash = useHash();
   const ui = useUI();
-  const [tab, sub] = (hash || "run").split("/");
+  const phone = useIsPhone();
+  // start page: "Now" on phones, the data run on the desktop
+  const [tab, sub] = (hash || (phone ? "now" : "run")).split("/");
   const cur = TABS.some(([k]) => k === tab) ? tab : tab === "control" ? "queue" : tab === "history" ? "sprt" : "run";
   useJobNotifications(st);
   useEffect(() => { if (sub === "new" && ["sprt", "spsa", "train"].includes(cur)) { ui.openForm(cur); history.replaceState(null, "", "#" + cur); } }, [sub, cur]);
@@ -104,7 +165,7 @@ export default function App() {
   const waiting = q.filter((j) => j.state === "queued").length;
   const thr = st?.throttle || {};
   const gen = !st ? "" : st.state === "PAUSED" ? "generation paused" : st.state === "running" ? (thr.active === 0 ? "generation idle" : `generating (${thr.active}/${thr.max})`) : `data run ${st.state}`;
-  const live = { run: st?.state === "running" && thr.active > 0, sprt: jobs.some((j) => j.kind === "sprt" && j.running), spsa: jobs.some((j) => j.kind === "spsa" && j.running), train: jobs.some((j) => j.kind === "train" && j.running) };
+  const live = { now: false, run: st?.state === "running" && thr.active > 0, sprt: jobs.some((j) => j.kind === "sprt" && j.running), spsa: jobs.some((j) => j.kind === "spsa" && j.running), train: jobs.some((j) => j.kind === "train" && j.running) };
   const stale = st && (!connected || ageSec > 30);
   const [, bump] = useState(0);
   useEffect(() => { const f = () => bump((x) => x + 1); addEventListener("dh-notify", f); return () => removeEventListener("dh-notify", f); }, []);
@@ -114,16 +175,16 @@ export default function App() {
   return (
     <>
       <div className="dh-top sticky top-0 z-30 border-b bg-background/75 backdrop-blur-xl backdrop-saturate-150">
-        <div className="mx-auto max-w-[1360px] px-5 pt-3">
-          <header className="flex flex-wrap items-center gap-x-3.5 gap-y-2">
+        <div className="mx-auto max-w-[1360px] px-5 pt-3 max-md:px-3 max-md:pt-[calc(10px+env(safe-area-inset-top))]">
+          <header className="flex flex-wrap items-center gap-x-3.5 gap-y-2 max-md:flex-nowrap max-md:gap-x-2.5 max-md:pb-2.5">
             <div className="dh-logo grad-135 grid h-[34px] w-[34px] place-items-center rounded-[10px] text-[13px] font-extrabold text-white shadow-[0_4px_14px_rgb(67_89_232/.35)]">DH</div>
             <h1 className="text-[19px] font-bold tracking-tight">DarkHorse</h1>
-            {st && <span className="text-[13px] text-muted-foreground">{running} job{running === 1 ? "" : "s"} running · {waiting} waiting · {gen}</span>}
-            <span className="flex-1" />
-            {notifyAsk && <button onClick={askNotify} className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-muted-foreground hover:text-foreground"><Bell className="h-3.5 w-3.5" /> notify me when jobs end</button>}
-            <ThemeSwitch />
+            {st && <span className="text-[13px] text-muted-foreground max-md:min-w-0 max-md:truncate max-md:text-[12px]">{running} job{running === 1 ? "" : "s"} running · {waiting} waiting · {gen}</span>}
+            <span className="flex-1 max-md:hidden" />
+            {notifyAsk && <button onClick={askNotify} className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-muted-foreground hover:text-foreground max-md:hidden"><Bell className="h-3.5 w-3.5" /> notify me when jobs end</button>}
+            <span className="max-md:hidden"><ThemeSwitch /></span>
           </header>
-          <nav className="dh-nav mt-3 flex gap-0.5 overflow-x-auto [scrollbar-width:none]">
+          <nav className="dh-nav mt-3 flex gap-0.5 overflow-x-auto [scrollbar-width:none] max-md:hidden">
             {TABS.map(([k, label]) => (
               <a key={k} href={"#" + k} onClick={() => ui.closeAll()}
                 className={cn("dh-tab relative inline-flex items-center gap-2 whitespace-nowrap rounded-t-[9px] px-3.5 pb-[11px] pt-[9px] text-sm font-semibold text-muted-foreground transition-colors hover:bg-muted hover:text-foreground", cur === k && "dh-tab-on text-foreground")}>
@@ -136,7 +197,8 @@ export default function App() {
         </div>
       </div>
       {styleLab && <StyleLab />}
-      <main className="mx-auto max-w-[1360px] px-5 pb-12 pt-[22px]">
+      {phone && <BottomBar cur={cur} live={live} waiting={waiting} notifyAsk={notifyAsk} />}
+      <main className="mx-auto max-w-[1360px] px-5 pb-12 pt-[22px] max-md:px-3 max-md:pt-3">
         {stale && (
           <div className="mb-[18px] flex items-center gap-2.5 rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-sm text-warn">
             <AlertTriangle className="h-4 w-4" /> The control server does not answer{ageSec < Infinity ? ` (last update ${Math.round(ageSec)} s ago)` : ""}. The values shown may be old; it reconnects automatically.
@@ -144,14 +206,15 @@ export default function App() {
         )}
         <TabBoundary tab={cur}>
         {!st ? <div className="text-sm text-muted-foreground">Connecting to the control server…</div>
+          : cur === "now" ? <NowTab st={st} />
           : cur === "run" ? <DataRun st={st} />
           : ["sprt", "spsa", "train"].includes(cur) ? <JobTab st={st} kind={cur} />
           : cur === "queue" ? <QueueTab st={st} />
           : cur === "nets" ? <NetworkTab st={st} />
-          : cur === "engine" ? <EngineTab />
+          : cur === "engine" ? <Suspense fallback={<div className="text-sm text-muted-foreground">loading the Engine tab…</div>}><EngineTab /></Suspense>
           : <MachineTab st={st} />}
         </TabBoundary>
-        <footer className="mt-7 border-t pt-4 text-xs text-muted-foreground">
+        <footer className="mt-7 border-t pt-4 text-xs text-muted-foreground max-md:hidden">
           {st && <>Data of {date(st.updated)} (data run) · live updates from the control server · </>}classic page: <a className="text-primary" href="/classic">/classic</a>
         </footer>
       </main>

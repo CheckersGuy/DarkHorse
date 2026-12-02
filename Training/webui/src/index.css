@@ -109,3 +109,46 @@
 .md th, .md td { border: 1px solid rgb(var(--border)); padding: .25em .6em; text-align: left; }
 .md th { background: rgb(var(--card)); font-weight: 650; }
 .md hr { border-color: rgb(var(--border)); }
+
+/* ------------------------------------------------------------------ phones (< 768 px)
+   Tables become cards: no sideways scrolling. Each row is a card, the first cell its title,
+   the other cells "label / value" in two columns (labels from the table head, lib/mobile.js). */
+@media (max-width: 767px) {
+  main .overflow-x-auto:has(> table) { overflow: visible; border: 0; border-radius: 0; }
+  main table { display: block; border-spacing: 0; }
+  main table > thead { display: none; }
+  main table > tbody { display: flex; flex-direction: column; gap: 8px; }
+  main table > tbody > tr {
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 14px;
+    padding: 10px 12px; border: 1px solid rgb(var(--border)); border-radius: var(--r-lg); background: rgb(var(--card));
+  }
+  main table > tbody > tr > td:not(.hidden) {
+    display: block; min-width: 0 !important; max-width: none !important; padding: 0 !important; border: 0 !important;
+    text-align: left !important; white-space: normal !important; overflow-wrap: anywhere;
+  }
+  main table > tbody > tr > td::before {
+    content: attr(data-label); display: block; margin-bottom: 1px;
+    font-size: 10.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: rgb(var(--muted-fg));
+  }
+  main table > tbody > tr > td[data-label=""]::before, main table > tbody > tr > td:first-child::before { display: none; }
+  main table > tbody > tr > td:first-child, main table > tbody > tr > td[colspan] { grid-column: 1 / -1; }
+  main table > tbody > tr > td:first-child { font-size: 14.5px; }
+  /* cells without a column name (buttons): a full row, buttons to the left */
+  main table > tbody > tr > td[data-label=""]:not(:first-child) { grid-column: 1 / -1; }
+  main table > tbody > tr > td [class*="justify-end"] { justify-content: flex-start; max-width: none; }
+  main table > tbody > tr > td:empty { display: none !important; }
+
+  /* touch: bigger targets (44 px is the usual minimum for a finger) */
+  main button, main [role="button"], main select, main input:not([type="checkbox"]):not([type="radio"]) { min-height: 40px; }
+  main input[type="checkbox"], main input[type="radio"] { width: 20px; height: 20px; }
+  main .h-7.w-7 { height: 36px; width: 36px; }
+
+  /* room for the bottom tab bar (and the iPhone home indicator) */
+  main { padding-bottom: calc(84px + env(safe-area-inset-bottom)); }
+}
+@media (max-width: 767px) {
+  /* a row whose first cell is only a checkbox (compare runs): the checkbox goes to the card's corner */
+  main table > tbody > tr { position: relative; }
+  main table > tbody > tr > td:first-child:has(> input[type="checkbox"]:only-child),
+  main table > tbody > tr > td:first-child:has(> button[role="checkbox"]:only-child) { position: absolute; top: 10px; right: 12px; }
+}

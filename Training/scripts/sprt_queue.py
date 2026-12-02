@@ -34,7 +34,7 @@ def result(log):
 
 def run(engine, log, bounds, opts1, opts2):
     cmd = ["./Train", "--match", "--engines", engine, engine, "--time", "20", "20",
-           "--threads", "14", "--book", "../Training/Positions/mixed_70_150.book",
+           "--threads", "14", "--book", "../Training/Positions/mixed_40_100.book",
            "--sprt", str(bounds[0]), str(bounds[1])]
     if opts1:
         cmd += ["--opts1"] + opts1

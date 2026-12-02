@@ -269,7 +269,7 @@ def spsa_info(pid, argv, cwd, outp, start):
     return j
 
 
-TRAIN_SCRIPTS = ("train_policy.py", "train_value.py")
+TRAIN_SCRIPTS = ("train_policy.py", "train_value.py", "train_mlh.py")   # train_mlh.py: moves-left net (shown as a value-type net)
 
 
 def train_args(argv):
@@ -324,6 +324,10 @@ def train_info(pid, argv, cwd, logp, start):
         left = (j["max_epochs"] - done_ep) * nb - cur
         sec_per_epoch_extra = sum(e[2] - e[1] / e[3] for e in j["epochs"][-3:]) / len(j["epochs"][-3:])  # validation
         j["eta_min"] = max(0, left / rate + (j["max_epochs"] - done_ep) * sec_per_epoch_extra) / 60
+    elif j["step"] and j["step"][3] > 0:
+        # first epoch still running: the current speed (validation time not known yet)
+        ep, cur, nb, rate = j["step"]
+        j["eta_min"] = max(0, (j["max_epochs"] - ep) * nb - cur) / rate / 60
     j["log_tail"] = [l for l in clean_tail(logp, 60) if "UserWarning" not in l and "_C._set_float32" not in l][-25:]
     return j
 

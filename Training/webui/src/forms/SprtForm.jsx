@@ -13,7 +13,7 @@ export const PRESETS = {
   stage2: { label: "stage 2 [0, 2], 20 ms", mode: "time", time: 20, elo0: 0, elo1: 2 },
   nodes: { label: "value net [0, 3], 6000 nodes", mode: "nodes", nodes: 6000, elo0: 0, elo1: 3 },
 };
-const DEF = { name: "", binary: "MainEngine-avx512", mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_70_150.book", start_at: "", opts1: "", opts2: "", from_spsa: "", spsa_name: "", spsa_done: false };
+const DEF = { name: "", binary: "MainEngine-avx512", mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_40_100.book", start_at: "", opts1: "", opts2: "", from_spsa: "", spsa_name: "", spsa_done: false };
 const presetOf = (v) => Object.keys(PRESETS).find((k) => Object.entries(PRESETS[k]).every(([f, x]) => f === "label" || String(v[f]) === String(x))) || "custom";
 
 export function fromJob(j) {

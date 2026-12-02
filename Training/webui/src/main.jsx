@@ -6,6 +6,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { UIProvider } from "@/lib/store";
 import App from "./App";
 import "./index.css";
+import { startTableLabels } from "@/lib/mobile";
+
+startTableLabels();   // phones: tables as cards need the column names in each cell
 
 const qc = new QueryClient({ defaultOptions: { queries: { staleTime: 10000, refetchOnWindowFocus: true } } });
 ReactDOM.createRoot(document.getElementById("root")).render(

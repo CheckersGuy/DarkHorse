@@ -117,6 +117,14 @@ export function TrainView({ j }) {
             <span className="text-right font-semibold">{s ? `${((100 * s[1]) / s[2]).toFixed(1)} %` : "–"}</span>
           </div>
           {s && <div className="mt-1 text-[13px] text-muted-foreground">step {n(s[1])} / {n(s[2])}</div>}
+          {(() => {
+            // time per epoch: measured on the finished epochs (incl. validation), else from the current speed
+            const perEp = E.length ? E.slice(-3).reduce((a, e) => a + e[2], 0) / Math.min(3, E.length) : s && s[3] > 0 ? s[2] / s[3] : null;
+            const left = s && s[3] > 0 ? (s[2] - s[1]) / s[3] : null;
+            if (!perEp) return null;
+            return <div className="text-[13px] text-muted-foreground">≈ {dur(perEp / 60)} per epoch{E.length ? "" : " (estimate)"}
+              {left != null && j.running ? <> · this one ends in ~{dur(left / 60)} ({date(Date.now() / 1000 + left).slice(-5)})</> : null}</div>;
+          })()}
         </Stat>
         <Stat label="speed" value={s ? s[3].toFixed(1) : E.length ? E[E.length - 1][3].toFixed(1) : "–"} sub={`batches per second${s ? " (now)" : " (last epoch)"}`} />
         <Stat label="validation loss" value={E.length ? E[E.length - 1][4].toFixed(4) : "–"} sub={best ? `best ${best[4].toFixed(4)} (epoch ${best[0]})` : null} />

@@ -655,7 +655,7 @@ function sprtForm(c) {
     <label>elo0<input name="elo0" type="number" step="0.5" value="0"></label>
     <label>elo1<input name="elo1" type="number" step="0.5" value="3"></label>
     <label>parallel games<input name="threads" type="number" value="14" min="1"></label>
-    <label>book${sel("book", books, "mixed_70_150.book")}</label>${startAt()}</div>
+    <label>book${sel("book", books, "mixed_40_100.book")}</label>${startAt()}</div>
     <label class="wide">engine 1 options<input name="opts1" placeholder="the change under test, e.g. SE_MARGIN_X16=16 FORCING_LMP=1"></label>
     <label class="wide">engine 2 options<input name="opts2" placeholder="usually empty = defaults"></label>
     <div class="row" style="margin-top:14px"><label class="preset">preset
@@ -714,7 +714,7 @@ function spsaForm(c) {
     <label>iterations<input name="iterations" type="number" value="3000" min="10"></label>
     <label>ms per move<input name="time" type="number" value="10" min="1"></label>
     <label>parallel games<input name="threads" type="number" value="14" min="1"></label>
-    <label>book${sel("book", books, "mixed_70_150.book")}</label>
+    <label>book${sel("book", books, "mixed_40_100.book")}</label>
     <label>start from${sel("start_from", [""].concat(c.spsa_states || []), "")}</label>${startAt()}</div>
     <label class="wide">fixed options<input name="extra" placeholder="both sides, e.g. POLICY_SCALE_X100=224"></label>
     <input type="hidden" name="only" value="">
@@ -790,7 +790,7 @@ document.addEventListener("click", (e) => {
   else if (a === "unlink") linkSpsa($("f-sprt"), "", "", false);
   else if (a === "sprtfromspsa") {
     const nm = b.dataset.name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 32) + "_verify";
-    fillForm({kind: "sprt", name: nm, mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_70_150.book",
+    fillForm({kind: "sprt", name: nm, mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_40_100.book",
               opts1: [], opts2: [], from_spsa: b.dataset.state, spsa_name: b.dataset.name, spsa_done: b.dataset.done === "1"}, false);
     setTimeout(() => { const f = $("f-sprt"); if (f) f.elements.name.value = nm; }, 80);
   }
@@ -806,7 +806,7 @@ document.addEventListener("click", (e) => {
   else if (a === "netsprt") {
     const pol = b.dataset.kind === "policy";
     fillForm({kind: "sprt", name: b.dataset.name.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 36), binary: "MainEngine-avx512",
-      mode: pol ? "time" : "nodes", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_70_150.book",
+      mode: pol ? "time" : "nodes", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_40_100.book",
       opts1: pol ? [`policy_file=${b.dataset.path}`, "POLICY_SCALE_X100=224"] : [`value_file=${b.dataset.path}`], opts2: []}, false);
   }
 });
@@ -988,7 +988,7 @@ function suiteForm(c) {
   const bins = (c.binaries || []).map((b) => b.name);
   return `<form class="card" id="f-suite"><h2>Test suite</h2>
     <div class="fg"><label>label<input name="name" required pattern="[A-Za-z0-9_]{1,40}" placeholder="e.g. se16_forcing"></label>
-    <label>suite${sel("suite", c.suites || [], "cb_losses.suite")}</label>
+    <label>suite${sel("suite", c.suites || [], "mid_tune.suite")}</label>
     <label>engine build${sel("binary", bins, "MainEngine-avx512")}</label>
     <label>node budgets<input name="budgets" value="25000,75000,150000"></label></div>
     <label class="wide">engine options<input name="options" placeholder="empty = embedded nets and defaults, e.g. SE_MARGIN_X16=16"></label>

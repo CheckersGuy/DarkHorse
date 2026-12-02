@@ -21,6 +21,9 @@ export const BUCKET_SCHEMES = [
   { value: "12", label: "C · 12 buckets", hint: "piece count" },
   { value: "32", label: "D · 32 buckets", hint: "piece bands × kings" },
   { value: "36", label: "E · 36 buckets", hint: "piece count × material" },
+  { value: "2561", label: "F · 256 buckets", hint: "central squares × phase (≥13 / ≤12 pieces)" },
+  { value: "2562", label: "G · 256 buckets", hint: "central squares × kings on the board" },
+  { value: "512", label: "I · 512 buckets", hint: "central squares × 4 piece bands" },
 ];
 const schemeLabel = (n) => BUCKET_SCHEMES.find((x) => +x.value === +n)?.label || `${n} buckets`;
 const fmtPos = (p) => (p >= 1e9 ? `${(p / 1e9).toFixed(2)}B` : `${(p / 1e6).toFixed(p >= 1e8 ? 0 : 1)}M`);
@@ -89,7 +92,7 @@ export default function TrainForm({ c, st, prefill, editId, nonce, onDone }) {
     const m = lim.match(/^(\d+(?:\.\d+)?)([kKmMbB]?)$/);
     if (lim && !m) return toast.error("positions: a number, e.g. 250M or 250000000");
     const train_limit = m ? Math.round(parseFloat(m[1]) * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1)) : 0;
-    const then_sprt = v.then === "sprt" ? { elo0: v.then_bounds === "normal" ? 0 : -3, elo1: v.then_bounds === "normal" ? 3 : 1, book: "mixed_70_150.book" } : undefined;
+    const then_sprt = v.then === "sprt" ? { elo0: v.then_bounds === "normal" ? 0 : -3, elo1: v.then_bounds === "normal" ? 3 : 1, book: "mixed_40_100.book" } : undefined;
     const d = { ...v, buckets: +v.buckets, resume: mode === "continue", train_limit, not_before: startAtToEpoch(v.start_at), replace: editId || undefined, then_sprt };
     if ((await post("/api/queue/train", d)).ok) onDone();
   };
@@ -168,7 +171,7 @@ export default function TrainForm({ c, st, prefill, editId, nonce, onDone }) {
                 options={[{ value: "normal", label: "normal [0, 3]" }, { value: "nr", label: "non-regression [-3, 1]" }]} />}
             </div>
             {v.then === "sprt" && <p className="mt-1.5 text-xs text-muted-foreground">
-              {(v.net === "value" ? "6,000 nodes per move" : `20 ms per move, POLICY_SCALE_X100 = current default`)} · mixed_70_150 · against the embedded net</p>}
+              {(v.net === "value" ? "6,000 nodes per move" : `20 ms per move, POLICY_SCALE_X100 = current default`)} · mixed_40_100 · against the embedded net</p>}
           </Field>
           <Field label="start at" wide><StartAt v={v} set={set} st={st} kind="train" /></Field>
         </FormGrid>
