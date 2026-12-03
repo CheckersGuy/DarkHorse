@@ -8,6 +8,7 @@ import { Tip } from "@/components/ui/tooltip";
 import { LineChartBox, Sparkline } from "@/components/charts";
 import { DataTable } from "@/components/DataTable";
 import TrainMetrics from "./TrainMetrics";
+import TrainLoss from "./TrainLoss";
 import { LogButton } from "@/components/LogButton";
 import { Grid, KV, LogCard, Pill, Chips } from "@/components/common";
 
@@ -130,6 +131,7 @@ export function TrainView({ j }) {
         <Stat label="validation loss" value={E.length ? E[E.length - 1][4].toFixed(4) : "–"} sub={best ? `best ${best[4].toFixed(4)} (epoch ${best[0]})` : null} />
         <Stat label="expected end" value={<span className="text-[22px]">{fin ? date(fin) : "–"}</span>} sub={fin ? `in ~${dur(j.eta_min)}` : null} />
       </Grid>
+      <TrainLoss j={j} />
       <TrainMetrics run={j.run_full} epochsDone={E.length} />
       <Card><CardTitle>Settings</CardTitle>
         <KV rows={[["training data", `${a.train || "–"}${a.train_limit ? ` (first ${n(+a.train_limit)} positions)` : j.positions ? ` (${n(j.positions)} positions)` : ""}`], ["validation data", a.val || "–"], ["L1", a.l1 || "default"],

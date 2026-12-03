@@ -165,7 +165,9 @@ def name_free(name, q, ignore=None):
 
 
 def binary(v):
-    if v not in BINARIES:
+    # the three release builds, or an experiment build MainEngine-avx512-<suffix> (CMakeLists.txt:
+    # bucket schemes -vbN/-pbN, widths -vlN, dual activation -dual) that exists in the build folder
+    if v not in BINARIES and not re.fullmatch(r"MainEngine-avx512-[a-z0-9]+", v or ""):
         raise Bad("engine build: unknown")
     p = os.path.join(BUILD, v)
     if not os.path.isfile(p):

@@ -76,8 +76,21 @@ def net_scheme(path):
     return None if a[2] == 256 else a[2]
 
 
+def is_dual_value(path):
+    """value net 2048 wide, 128 buckets, with the dual activation (train_value.py --dual-act: the
+    second hidden layer has 2*32 inputs); the file size identifies it"""
+    l1, nb = 2048, 128
+    size = 120 * 2 * l1 * 2 + 2 * l1 * 2 + nb * (l1 * 32 + 128 + 64 * 32 + 128 + 32 + 4)
+    try:
+        return os.path.getsize(path) == size
+    except OSError:
+        return False
+
+
 def eval_binary(path):
     """engine build that can load this net (None: no engine build for this L1 / scheme)"""
+    if is_dual_value(path):
+        return os.path.join(ROOT, "cmake-build-debug", "MainEngine-avx512-dual")
     a = quant_arch(path)
     if not a or a[1] != ENGINE_L1[a[0]]:
         return None

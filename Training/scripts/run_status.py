@@ -288,7 +288,8 @@ def train_info(pid, argv, cwd, logp, start):
     a = train_args(argv)
     j = dict(kind="train", id=f"train-{pid}", pid=pid, started=start, log=logp, args=a, argv=argv[1:],
              net=a["net"], max_epochs=int(a.get("max_epochs") or (30 if a["net"] == "policy" else 15)),
-             epochs=[], step=None, run_full=None, positions=None, quants=0, last_quant=None)
+             epochs=[], step=None, run_full=None, positions=None, quants=0, last_quant=None,
+             train_loss=[])   # [[epoch position (epoch + fraction), mean training loss], ...]
     j["name"] = a.get("run") or (f"{a['net']}{a.get('l1', '')}")
     try:
         text = open(logp, errors="ignore").read().replace("\r", "\n")
@@ -300,13 +301,20 @@ def train_info(pid, argv, cwd, logp, start):
             e = [int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4)), float(m.group(5))]
             j["epochs"] = [x for x in j["epochs"] if x[0] != e[0]] + [e]
             continue
-        m = re.match(r"epoch (\d+) step (\d+)/(\d+)\s+([\d.]+) it/s", line)
+        m = re.match(r"epoch (\d+) step (\d+)/(\d+)\s+([\d.]+) it/s(?:\s+loss ([-\d.eE+]+))?", line)
         if m:
             j["step"] = [int(m.group(1)), int(m.group(2)), int(m.group(3)), float(m.group(4))]
+            if m.group(5):
+                x = round(int(m.group(1)) + int(m.group(2)) / int(m.group(3)), 5)
+                # a resumed run repeats steps: the later line replaces the earlier one
+                j["train_loss"] = [p for p in j["train_loss"] if p[0] < x] + [[x, float(m.group(5))]]
             continue
         m = re.match(r"run (\S+): ([\d,]+) training positions from (\S+)", line)
         if m:
             j["run_full"], j["positions"] = m.group(1), int(m.group(2).replace(",", ""))
+    if len(j["train_loss"]) > 1500:   # long runs: at most ~1500 points for the page
+        k = -(-len(j["train_loss"]) // 1500)
+        j["train_loss"] = j["train_loss"][::k] + ([j["train_loss"][-1]] if (len(j["train_loss"]) - 1) % k else [])
     if j["step"] and j["epochs"] and j["step"][0] <= j["epochs"][-1][0]:
         j["step"] = None  # progress line older than the last finished epoch
     if j["run_full"]:
