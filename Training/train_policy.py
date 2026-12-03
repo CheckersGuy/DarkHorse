@@ -46,6 +46,9 @@ if __name__ == "__main__":
     ap.add_argument("--train-limit", type=int, default=0,
                     help="train only on the first N positions of the training file (0 = all)")
     ap.add_argument("--val", default=VAL_DATA, help="validation file (POL1)")
+    ap.add_argument("--ft8", action="store_true",
+                    help="8-bit input layer: accumulator weights limited to int8 (engine: int8 updates); "
+                         "pass it again with --resume")
     ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128, 2561, 2562, 512),
                     help="bucket scheme (Position::bucket_index): 128 central squares (the engine's), "
                          "1 none, 12 piece count, 32 piece bands x kings, 36 piece count x material")
@@ -106,6 +109,7 @@ if __name__ == "__main__":
                                        l1=args.l1, label_mode=args.label_mode,
                                        temperature=args.temperature, num_buckets=args.buckets)
     model.opt_name = args.optimizer
+    model.ft8 = args.ft8
     model.base_lr = args.lr
     model.schedule = args.schedule
     model.warmup_frac = args.warmup

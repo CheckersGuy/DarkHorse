@@ -552,6 +552,14 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
     # the int8 net the engine runs. qat = False gives the plain float forward
     # (analysis / tests only).
     qat = True
+    # 8-bit input layer (--ft8): the accumulator weights are limited to [-1, 1] (= int8
+    # -127..127 after the x127 scaling), so the engine can store them as int8 (Network.h
+    # g_ft8_allowed: used automatically when every weight fits). Biases stay int16.
+    ft8 = False
+    # dual activation (--dual-act, value net): the second hidden layer gets [c, (c*c) >> 7] of the
+    # first hidden layer's clipped outputs c (0..127), i.e. 2*L2 inputs (Stockfish-style). SPRT on
+    # 3-epoch nets: +0.9 +- 1.5 (H0); kept for the 4B net by the owner's decision (2026-12-03).
+    dual_act = False
 
     @staticmethod
     def _ste(v, q):
@@ -573,7 +581,7 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         (a_x * a_y) >> 7; hidden layers: int8 weights round(64 w), sum >> 6, clamp
         0..127; output: sum / 64 (truncated, value net) or >> 6 (policy net).
         Returns the output in the float units of forward() (engine int / 127)."""
-        W = self.accu.weight * 127.0
+        W = (torch.clamp(self.accu.weight, -1.0, 1.0) if self.ft8 else self.accu.weight) * 127.0
         b = self.accu.bias * 127.0
         acc = F.linear(x, self._ste(W, torch.round(W)), self._ste(b, torch.round(b)))
         a = torch.clamp(acc, 0.0, 127.0)
@@ -585,6 +593,9 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         for layer in (self.layer_one, self.layer_sec):
             y = self._qat_block_layer(layer, h, blk_bucket) / 64.0
             h = torch.clamp(self._ste(y, torch.floor(y)), 0.0, 127.0)
+            if self.dual_act and layer is self.layer_one:
+                sq = h * h / 128.0
+                h = torch.cat([h, self._ste(sq, torch.floor(sq))], dim=-1)
         y = self._qat_block_layer(self.output, h, blk_bucket) / 64.0
         y = self._ste(y, torch.trunc(y) if self.n_out == 1 else torch.floor(y)) / 127.0
         return y.reshape(-1, y.shape[-1])[pos]
@@ -822,6 +833,8 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
                      torch.norm(torch.stack(norms), 2), on_step=True)
 
     def _log_weight_stats(self):
+        if self.ft8:
+            self.log("weights/ft_saturated", (self.accu.weight.detach().abs() >= 1.0 - 1e-6).float().mean())
         for name, layer in (("l1", self.layer_one), ("l2", self.layer_sec), ("out", self.output)):
             w = layer.weight.detach()
             self.log(f"weights/{name}_saturated",
@@ -860,7 +873,7 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         weights = layer.weight.detach().numpy().flatten("F")
         weights = weights * 127.0
         weights = np.round(weights)
-        weights = np.clip(weights, min16, max16)
+        weights = np.clip(weights, -127, 127) if self.ft8 else np.clip(weights, min16, max16)
         weights = weights.astype(np.int16)
         bias = layer.bias.detach().numpy().flatten("F")
         bias = bias * 127.0
@@ -910,10 +923,12 @@ class ValueNetwork(PolicyNetwork):
 
     EVAL_SCALE = 127.0
 
-    def __init__(self, run_name, l1=2048, num_buckets=128):
+    def __init__(self, run_name, l1=2048, num_buckets=128, dual_act=False):
+        """dual_act: the second hidden layer gets [c, (c*c) >> 7] (2*L2 inputs, engine DH_VALUE_DUAL)"""
         pl.LightningModule.__init__(self)
         self.save_hyperparameters()
         self.l1 = l1
+        self.dual_act = dual_act
         self.run_name = run_name
         self.gamma = 0.93
         self.bucket_scheme = num_buckets              # scheme ID (BUCKET_SCHEMES)
@@ -925,7 +940,7 @@ class ValueNetwork(PolicyNetwork):
         self.n_out = 1
         self.accu = nn.Linear(120, 2 * l1)
         self.layer_one = BucketLinear(l1, L2, self.num_buckets)
-        self.layer_sec = BucketLinear(L2, L3, self.num_buckets)
+        self.layer_sec = BucketLinear(2 * L2 if dual_act else L2, L3, self.num_buckets)
         self.output = BucketLinear(L3, 1, self.num_buckets)
         self.layers = [self.accu, self.layer_one, self.layer_sec, self.output]
 

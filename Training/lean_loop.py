@@ -31,6 +31,8 @@ class _MetricCollector:
         self.mode = None          # "train", "val" or "epoch"
         self.pending = []         # (name, tensor/float) of the current logging step
         self.acc = {}             # val: name -> (weighted sum, weight)
+        self.loss_sum = 0.0       # train/loss of the logging steps since the last progress line
+        self.loss_n = 0
 
     def __call__(self, name, value, on_step=None, on_epoch=None, prog_bar=False,
                  batch_size=None, **kwargs):
@@ -50,6 +52,9 @@ class _MetricCollector:
             floats = torch.stack([v.cpu() for v in vals]).tolist()   # one sync
             for (name, _), f in zip(self.pending, floats):
                 self.writer.add_scalar(name, f, step)
+                if name == "train/loss":
+                    self.loss_sum += f
+                    self.loss_n += 1
         self.pending = []
 
     def flush_val(self, step):
@@ -161,7 +166,10 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
             if (i + 1) % print_every == 0:
                 torch.cuda.synchronize()
                 now = time.time()
-                print(f"epoch {epoch} step {i + 1}/{n_train}  {(i + 1 - s_last) / (now - t_last):.1f} it/s",
+                # mean training loss of the logging steps since the last line (control page chart)
+                tl = f"  loss {log.loss_sum / log.loss_n:.6g}" if log.loss_n else ""
+                log.loss_sum, log.loss_n = 0.0, 0
+                print(f"epoch {epoch} step {i + 1}/{n_train}  {(i + 1 - s_last) / (now - t_last):.1f} it/s{tl}",
                       flush=True)
                 t_last, s_last = now, i + 1
         torch.cuda.synchronize()

@@ -37,6 +37,12 @@ if __name__ == "__main__":
     ap.add_argument("--train-limit", type=int, default=0,
                     help="train only on the first N positions of the training file (0 = all)")
     ap.add_argument("--val", default=VAL_DATA, help="validation file (POL1)")
+    ap.add_argument("--dual-act", action="store_true",
+                    help="dual activation: the second hidden layer gets [c, c*c >> 7] of the first's outputs "
+                         "(engine build DH_VALUE_DUAL); pass it again with --resume")
+    ap.add_argument("--ft8", action="store_true",
+                    help="8-bit input layer: accumulator weights limited to int8 (engine: int8 updates); "
+                         "pass it again with --resume")
     ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128, 2561, 2562, 512),
                     help="bucket scheme (Position::bucket_index): 128 central squares (the engine's), "
                          "1 none, 12 piece count, 32 piece bands x kings, 36 piece count x material")
@@ -81,7 +87,9 @@ if __name__ == "__main__":
     print(f"run {run}: {positions:,} training positions from {args.train}"
           + (f", {args.buckets} buckets" if args.buckets != 128 else ""))
 
-    model = Experimental.ValueNetwork(run_name=os.path.join("Networks", run), l1=args.l1, num_buckets=args.buckets)
+    model = Experimental.ValueNetwork(run_name=os.path.join("Networks", run), l1=args.l1, num_buckets=args.buckets,
+                                      dual_act=args.dual_act)
+    model.ft8 = args.ft8
     model.opt_name = args.optimizer
     model.base_lr = args.lr
     model.schedule = args.schedule
