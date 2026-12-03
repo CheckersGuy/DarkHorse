@@ -69,6 +69,17 @@ new piece was already 56 % duplicates (rising); 8B unique would have needed ~21-
 (~5-6 more days). Expected (regret fit on new.val, 125M..1B): 4B ~10.1-10.5, 8B ~9.4-10.1
 (1B40: 11.58); 8B is maybe 2-4 Elo more. A 1B epoch takes ~21 min (value2048, 1B40 run).
 
+**4B run, 2026-12-03:** generation finished (177 pieces, 8.85e9 positions). The single dedup
+needed a 15.9 GB Bloom filter in the 16 GB WSL VM and swapped (44M positions in 3 h); replaced by a
+split dedup (16 parts by position hash, `Training/tools/partition_samples`): **4,077,281,485 unique**,
+first 4e9 kept as `gen.samples` (copy on the Linux disk `TrainingData/vrun_moved/`, symlink on C:).
+The rescoring then filled C: (three 72 GB copies + the pieces); fixed by deleting the pieces and a
+helper (`TrainingData/vrun_moved/space.sh`) that moves no-longer-read copies off C: and deletes
+rescored raw chunks. Script fixes for later runs: `cloud_generate.sh` splits the dedup by itself
+when one filter does not fit into a third of the free RAM (`movegen partition`, `dedup ... skip=N`
+for excluded positions; DEDUP_PARTS=N forces it); `cloud_rescore.sh` deletes inputs it no longer
+reads by default (DELETE_INPUTS=1) and checks the free disk space before the chunk split and merges.
+
 ## Tablebases on Linux and tablebase adjudication (2026-12-01)
 
 - `Training/egdb_linux/`: Ed Gilbert's Kingsrow driver (github.com/eygilbert/egdb_8x8, Boost
@@ -172,6 +183,61 @@ new piece was already 56 % duplicates (rising); 8B unique would have needed ~21-
   game ended) is mostly noise. 64 wide 15.54, 32 wide 15.75 (MAE +0.25 / +0.5 plies); nets in
   `Networks/mlh{128,64,32}_qat_b32k_384.0M_9.quant`. A table by pieces/kings/material is far worse
   (MAE 33-37). The MLH net costs ~6 % of the search time. Engine option `--mlh_file FILE`.
+
+## Plan for the 4B value net (owner, 2026-12-03)
+
+`train_value.py --l1 2048 --ft8 --dual-act --max-epochs 15 --lr 5e-3 --schedule cosine --warmup 0.01`
+on the 4B rescored set (vrun/rescore/train.children.samples, copied to the Linux disk), validation
+on the run's new validation set (tablebase labels: not comparable with new.val). ~80 min per epoch,
+15 epochs ~20 h. The dual activation is kept although its 3-epoch SPRT was H0 (+0.9 +- 1.5): free at
+run time, -2.3 % val loss. Engine: build `MainEngine-avx512-dual` (DH_VALUE_DUAL=1); when the net is
+embedded, DH_VALUE_DUAL becomes the default (also for the CheckerBoard DLL). Then: permutation,
+NetPack (`.dhn`), SPRT vs the embedded net, VALUE_SCALE tune. Expected: +3..8 Elo from the data,
++5 from 8 bits.
+
+## 8-bit input layer and engine speed (2026-12-02)
+
+- **Decision (owner): the 4B value net is trained with `--ft8`.** `train_value.py` / `train_policy.py
+  --ft8` limit the accumulator (input-layer) weights to int8 (-127..127 after x127; QAT forward
+  clamps them, export clips them); biases stay int16, file format, NetPack and permutations unchanged.
+  The engine (Network.h, `g_ft8_allowed`) checks at load time whether every input weight fits into
+  int8 and then updates the accumulator from an int8 copy (AVX-512 and AVX2 paths, bit-identical to
+  the int16 path; `MainEngine --ft16` forces int16 for checks). Nets that do not fit (all current
+  embedded nets) keep the int16 path, bench unchanged.
+- Speed (identical trees): +13.5 % nodes/s on one core, +19.6 % with 14 engines in parallel.
+- 1B set, 3 epochs, same settings as Test_B: val loss 0.009174 / 0.008194 / 0.007806 vs
+  0.009063 / 0.008115 / 0.007732 (+1.0..1.2 %), value accuracy / regret equal. Net
+  `Networks/value2048_ft8_998.5M_2.quant` (1.05 % of the input weights at the limit).
+  **SPRT vs Test_B (20 ms, [0,3], 8-piece tablebase): H1 +5.2 +- 3.8** (4,112 games).
+- The policy net could follow (8.7 % of its input weights out of range, max 2,461; estimated
+  +3..5 % speed); needs a policy retraining, not planned yet.
+- Policy cache (removed again, 2026-12-02): exact cache of the policy outputs per thread (full
+  position compare, all listed moves stored), bench identical, but slower: -0.9..-1.9 % one core,
+  -2.2 % with 14 engines (24 % fewer policy evaluations, but the skipped accumulator updates come
+  back as +9 % changed features per update, and the table lookups miss the caches). The hash size
+  therefore stays the transposition table alone ("hash is hash", owner: any future per-thread
+  cache counts against the hash size; tablebases excluded).
+- No gain expected / measured: structured sparsity by game phase (each phase uses nearly all 2,048
+  neurons, ~100 active per position), int4 for the hidden layers, Tcheran's sparsity loss
+  (our value net: 4.35 % active neurons, 11 % non-zero blocks after permutation; Tcheran 33-48 %).
+- Net size (8-bit, speed measured with exactly equivalent nets = identical trees, one core / 14
+  engines in parallel): accumulator 4096 wide -31 % / -46 %; hidden layers 64/64 -17 % / -33 %
+  (the first hidden layer, 8 MB per process, is expensive). Narrower: 1536 wide +5.5 % / +16 %
+  (different trees), but val loss +2.3 % after epoch 1 (run stopped, `Networks/value1536_ft8_998.5M_0`);
+  L2 = 16: +4.1 % after epoch 1 (stopped, removed). Decision: keep 2048/32/32. Engine experiment
+  builds `MainEngine-avx512-vl{1024,1536,4096}` (DH_VALUE_L1, need --value_file) remain.
+- Dual activation (Stockfish/Tcheran style: the next layer gets [c, (c*c) >> 7] of a hidden layer's
+  clipped outputs; removed again): free at run time (+0.1 % nodes/s, measured with an equivalent net).
+  After the first hidden layer: val loss -2.3 % after 3 epochs (0.007628 vs 0.007806), but SPRT
+  vs the 8-bit reference **H0 +0.9 +- 1.5** (24,560 games; below +1.0, no second stage). After both
+  hidden layers: -2.9 % (0.007577), SPRT **H0 -0.8 +- 3.0** (6,445 games). Loss differences of a
+  few % are worth ~1 Elo or less at 20 ms. Kept: `scripts/check_value_engine.py` (engine vs QAT
+  forward pass on the loader's own positions; 0 mismatches = bit-exact).
+- Accumulator starting point (not built): the side-to-move accumulator continues from the last
+  position evaluated with the same side to move: 5.88 changed features per update (bench depth 20).
+  Best of that / last at the same ply / two plies up: 4.90 (-17 %), + four plies up 4.82. That is
+  only ~10 % less memory traffic per update (the whole accumulator is read and written anyway),
+  ~1 % speed, plus extra cache footprint for per-ply accumulators: not worth the complexity.
 
 ## Opening book (drop-out expansion, 2026-11-30)
 
