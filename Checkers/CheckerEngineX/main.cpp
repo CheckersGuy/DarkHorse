@@ -267,6 +267,7 @@ NETWORKS (the embedded nets are the default)
   --value_file FILE         load a value net (.quant, Network<2048,32,32,1,128>)
   --value_perm FILE         test: reload the embedded value net with a neuron
                             permutation (result must be bit-exact)
+  --ft16                    always use int16 input-layer weights (check of the int8 path)
   --mlh_file FILE           load a moves-left net (.quant, Network<128,32,32,1,128>)
   --policy_file FILE        load a policy net (.quant, Network<1024,32,32,128,128>)
   --policy_perm FILE        neuron permutation for --policy_file
@@ -355,7 +356,7 @@ int main(int argl, const char **argc) {
   netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
   // the embedded nets have 128 buckets: a build with another bucket scheme needs
   // --value_file / --policy_file (checked after the options are parsed)
-  if constexpr (VALUE_BUCKETS == EMBEDDED_BUCKETS) {
+  if constexpr (VALUE_EMBEDDED) {
     network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
     netpack::load_packed(network, gnetworkData, gnetworkSize);
   }
@@ -415,7 +416,7 @@ int main(int argl, const char **argc) {
   // test option: reload the embedded value net with a neuron permutation
   // (raw size_t[2*L1], see load_permutation); the result must be bit-exact
   if (parser.has_option("value_perm")) {
-    if constexpr (VALUE_BUCKETS == EMBEDDED_BUCKETS) {
+    if constexpr (VALUE_EMBEDDED) {
       network.load_permutation(parser.as<std::string>("value_perm"));
       netpack::load_packed(network, gnetworkData, gnetworkSize);
     }
@@ -425,6 +426,9 @@ int main(int argl, const char **argc) {
     mlh_net.load_permutation(parser.as<std::string>("mlh_perm"));
     netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
   }
+  // check option: always use the int16 input-layer weights (see g_ft8_allowed)
+  if (parser.has_option("ft16"))
+    g_ft8_allowed = false;
   // replaces the embedded MLH net (same architecture: Network<128, 32, 32, 1, 128>),
   // e.g. for SPRTs of a newly trained net (Training/train_mlh.py)
   if (parser.has_option("mlh_file"))
@@ -433,9 +437,10 @@ int main(int argl, const char **argc) {
   // e.g. for SPRTs of a newly trained net (Training/train_value.py)
   if (parser.has_option("value_file"))
     network.load_bucket(parser.as<std::string>("value_file"));
-  else if constexpr (VALUE_BUCKETS != EMBEDDED_BUCKETS) {
-    std::cerr << "this build uses " << VALUE_BUCKETS << " value-net buckets: the embedded "
-              << "value net has " << EMBEDDED_BUCKETS << ", give --value_file NET.quant" << std::endl;
+  else if constexpr (!VALUE_EMBEDDED) {
+    std::cerr << "this build's value net (" << VALUE_L1 << " wide, " << VALUE_BUCKETS
+              << " buckets" << (VALUE_DUAL ? ", dual activation" : "") << ") differs from the embedded one (2048, "
+              << EMBEDDED_BUCKETS << "): give --value_file NET.quant" << std::endl;
     return 1;
   }
   // --value_dump FILE [--value_dump_n N]: prints the value net's eval (side to move)

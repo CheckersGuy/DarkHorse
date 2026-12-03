@@ -33,7 +33,7 @@ Value glob_current_score = -SCORE_INFINITE;
 uint64_t last_nodes_per_second = 0ull;
 SearchGlobal glob;
 
-Network<2048, 32, 32, 1, VALUE_BUCKETS> network;
+Network<VALUE_L1, 32, 32, 1, VALUE_BUCKETS, VALUE_DUAL> network;
 
 Network<128, 32, 32, 1, 128> mlh_net;
 

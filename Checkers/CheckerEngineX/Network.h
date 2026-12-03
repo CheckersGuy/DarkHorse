@@ -63,6 +63,13 @@ Value tempo_black(Position pos);
 constexpr static size_t ALIGNMENT = 64;
 
 // Feature-transformer weights: loaded once, shared read-only by all threads.
+// 8-bit input layer: when every input-layer weight of a loaded net fits into int8
+// (nets trained with train_value.py / train_policy.py --ft8), the accumulator updates read
+// an int8 copy of the weights (half the memory traffic, ~13-20 % more nodes/s) and widen
+// it to int16; the result is bit-identical to the int16 path. false (MainEngine --ft16)
+// forces the int16 path (check).
+inline bool g_ft8_allowed = true;
+
 template <int OutDim> struct Accumulator {
   constexpr static int out_dimension = OutDim;
   static inline uint32_t num_trials = 0; // used to compute the average
@@ -73,6 +80,9 @@ template <int OutDim> struct Accumulator {
 
   int16_t *ft_biases{nullptr};
   int16_t *ft_weights{nullptr};
+  int8_t *ft_weights8{nullptr}; // int8 copy, only if every weight fits (else nullptr)
+
+  bool use_int8() const { return ft_weights8 != nullptr && g_ft8_allowed; }
 
   Accumulator() = default;
   Accumulator(const Accumulator &) = delete; // single owner of ft_* buffers
@@ -105,7 +115,9 @@ template <int OutDim> struct alignas(64) AccumulatorState {
                    const Position &next);
 };
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS> struct Network {
+// DUAL: dual activation of the first hidden layer (training --dual-act): the second hidden layer
+// gets [c, (c*c) >> 7] of the clipped outputs c, i.e. 2*L2 inputs
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false> struct Network {
 
   int max_units{0};
   Network() {
@@ -117,7 +129,7 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS> struct Network {
   // NUM_BUCKETS is the bucket scheme ID (Position::bucket_index); the layers get its count
   static constexpr int BUCKET_COUNT = Position::bucket_count(NUM_BUCKETS);
   using FirstLayer = SparseLayer<L1, L2, BUCKET_COUNT>;
-  using SecondLayer = QLayer<L2, L3, Activation::SqRelu, BUCKET_COUNT>;
+  using SecondLayer = QLayer<DUAL ? 2 * L2 : L2, L3, Activation::SqRelu, BUCKET_COUNT>;
   using OutLayer = QLayer<L3, Out, Activation::Id, BUCKET_COUNT>;
 
   // ---- weights: shared read-only by all threads ----
@@ -133,7 +145,7 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS> struct Network {
   // ---- per-thread evaluation state (accumulators + layer scratch buffers) ----
   struct State {
     AccumulatorState<2 * L1> acc;
-    alignas(64) uint8_t input[(L1 + L2 + L3 + Out) + 128] = {0};
+    alignas(64) uint8_t input[(L1 + 2 * L2 + L3 + Out) + 128] = {0};
     alignas(64) int32_t first_buffer[FirstLayer::PadOutDim] = {0};
     alignas(64) int32_t second_buffer[SecondLayer::PadOutDim] = {0};
     alignas(64) int32_t out_buffer[OutLayer::PadOutDim] = {0};
@@ -193,6 +205,10 @@ void Accumulator<OutDim>::load_weights(std::istream &stream,
     return;
   }
 
+  std_aligned_free(ft_weights); // a reload (e.g. --value_file) replaces the old net
+  std_aligned_free(ft_biases);
+  std_aligned_free(ft_weights8);
+  ft_weights8 = nullptr;
   ft_weights =
       (int16_t *)std_aligned_alloc(ALIGNMENT, (120 * OutDim) * sizeof(int16_t));
   ft_biases = (int16_t *)std_aligned_alloc(ALIGNMENT, OutDim * sizeof(int16_t));
@@ -220,11 +236,21 @@ void Accumulator<OutDim>::load_weights(std::istream &stream,
 
   free(col_buffer);
   free(buffer_biases);
+
+  bool fits8 = true;
+  for (size_t i = 0; i < size_t(120) * OutDim && fits8; ++i)
+    fits8 = ft_weights[i] >= -128 && ft_weights[i] <= 127;
+  if (fits8) {
+    ft_weights8 = (int8_t *)std_aligned_alloc(ALIGNMENT, size_t(120) * OutDim);
+    for (size_t i = 0; i < size_t(120) * OutDim; ++i)
+      ft_weights8[i] = static_cast<int8_t>(ft_weights[i]);
+  }
 }
 
 template <int OutDim> Accumulator<OutDim>::~Accumulator() {
   std_aligned_free(ft_biases);
   std_aligned_free(ft_weights);
+  std_aligned_free(ft_weights8);
 }
 
 
@@ -342,6 +368,28 @@ void AccumulatorState<OutDim>::apply(const Accumulator<OutDim> &w, Color perp,
   // 512-bit path (MainEngine-avx512): 32 int16 per register
   {
     constexpr int regs512 = OutDim / 32 >= 16 ? 16 : OutDim / 32;
+    if (w.use_int8()) {
+      for (int k = 0; k < OutDim / 32; k += regs512) {
+        __m512i r[regs512];
+        for (int i = 0; i < regs512; ++i)
+          r[i] = _mm512_load_si512(input + (k + i) * 32);
+        for (int f = 0; f < num_active; ++f) {
+          const int8_t *col = w.ft_weights8 + OutDim * active_features[f] + k * 32;
+          for (int i = 0; i < regs512; ++i)
+            r[i] = _mm512_add_epi16(
+                r[i], _mm512_cvtepi8_epi16(_mm256_load_si256((const __m256i *)(col + i * 32))));
+        }
+        for (int f = 0; f < num_removed; ++f) {
+          const int8_t *col = w.ft_weights8 + OutDim * removed_features[f] + k * 32;
+          for (int i = 0; i < regs512; ++i)
+            r[i] = _mm512_sub_epi16(
+                r[i], _mm512_cvtepi8_epi16(_mm256_load_si256((const __m256i *)(col + i * 32))));
+        }
+        for (int i = 0; i < regs512; ++i)
+          _mm512_store_si512(input + (k + i) * 32, r[i]);
+      }
+      return;
+    }
     for (int k = 0; k < OutDim / 32; k += regs512) {
       __m512i r[regs512];
       for (int i = 0; i < regs512; ++i)
@@ -367,6 +415,31 @@ void AccumulatorState<OutDim>::apply(const Accumulator<OutDim> &w, Color perp,
   constexpr int OutRegisters = OutDim / 16; // each register can hold 16 int16_t
   constexpr int num_chunks =
       OutRegisters / num_regs; // we have 16 avx2 registers
+
+  if (w.use_int8()) {
+    // int8 weights: 16 int8 per 128-bit load, widened to 16 int16
+    for (auto k = 0; k < num_chunks; ++k) {
+      __m256i regs[num_regs];
+      for (auto i = 0; i < num_regs; ++i)
+        regs[i] = _mm256_load_si256(accu + i + k * num_regs);
+      const int8_t *chunk_weights = w.ft_weights8 + k * num_regs * 16;
+      for (auto i = 0; i < num_active; ++i) {
+        const __m128i *weights = reinterpret_cast<const __m128i *>(
+            chunk_weights + OutDim * active_features[i]);
+        for (auto j = 0; j < num_regs; ++j)
+          regs[j] = _mm256_add_epi16(_mm256_cvtepi8_epi16(_mm_load_si128(weights + j)), regs[j]);
+      }
+      for (auto i = 0; i < num_removed; ++i) {
+        const __m128i *weights = reinterpret_cast<const __m128i *>(
+            chunk_weights + OutDim * removed_features[i]);
+        for (auto j = 0; j < num_regs; ++j)
+          regs[j] = _mm256_sub_epi16(regs[j], _mm256_cvtepi8_epi16(_mm_load_si128(weights + j)));
+      }
+      for (auto i = 0; i < num_regs; ++i)
+        _mm256_store_si256(accu + i + k * num_regs, regs[i]);
+    }
+    return;
+  }
 
   for (auto k = 0; k < num_chunks; ++k) {
     __m256i regs[num_regs];
@@ -456,8 +529,8 @@ std::pair<float, float> Accumulator<OutDim>::get_activation_stats() {
   return std::make_pair(f_nnz, f_nnz_blocks);
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS>
-void Network<L1, L2, L3, Out, NUM_BUCKETS>::load_permutation(std::string file) {
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_permutation(std::string file) {
   std::filesystem::path p(file);
   const auto file_size = std::filesystem::file_size(p);
   const auto num_items = file_size / sizeof(size_t);
@@ -473,8 +546,8 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS>::load_permutation(std::string file) {
   permutation = result;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS>
-void Network<L1, L2, L3, Out, NUM_BUCKETS>::load_permutation_from_array(
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_permutation_from_array(
     const unsigned char *data, size_t size) {
   memstream stream(data, size);
   const auto file_size = size;
@@ -485,8 +558,8 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS>::load_permutation_from_array(
   permutation = result;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS>
-void Network<L1, L2, L3, Out, NUM_BUCKETS>::load_bucket(std::string file) {
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_bucket(std::string file) {
 
   std::ifstream stream(file, std::ios::binary);
   if (!stream.good()) {
@@ -505,8 +578,8 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS>::load_bucket(std::string file) {
     std::exit(-1);
   }
 }
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS>
-void Network<L1, L2, L3, Out, NUM_BUCKETS>::load_from_array(
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_from_array(
     const unsigned char *data, size_t size) {
   memstream stream(data, size);
   accumulator.load_weights(stream, permutation);
@@ -523,14 +596,14 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS>::load_from_array(
   }
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS>
-void Network<L1, L2, L3, Out, NUM_BUCKETS>::refresh(State &st) const {
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::refresh(State &st) const {
   st.acc.refresh(accumulator);
   st.ready = true;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS>
-int32_t *Network<L1, L2, L3, Out, NUM_BUCKETS>::compute_incre_forward_pass(
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
+int32_t *Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::compute_incre_forward_pass(
     State &st, Position next) const {
 
   auto bucket_index = next.bucket_index<NUM_BUCKETS>();
@@ -539,13 +612,19 @@ int32_t *Network<L1, L2, L3, Out, NUM_BUCKETS>::compute_incre_forward_pass(
   int32_t *output = nullptr;
 
   out = first_layer.forward(out, bucket_index, st.first_buffer, st.nnz);
+  if constexpr (DUAL) {
+    // [c, (c*c) >> 7]: the squared copy right behind the L2 clipped outputs (the second layer
+    // reads 2*L2 bytes and writes its own output behind them)
+    for (int i = 0; i < L2; ++i)
+      out[L2 + i] = static_cast<uint8_t>((int(out[i]) * int(out[i])) >> 7);
+  }
   out = second_layer.forward(out, bucket_index, st.second_buffer);
   output = out_layer.forward(out, bucket_index, st.out_buffer);
   return output;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS>
-int Network<L1, L2, L3, Out, NUM_BUCKETS>::evaluate(State &st, Position pos,
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
+int Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::evaluate(State &st, Position pos,
                                                     int ply,
                                                     int shuffle) const {
 
@@ -554,9 +633,9 @@ int Network<L1, L2, L3, Out, NUM_BUCKETS>::evaluate(State &st, Position pos,
   return nnue;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS>
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
 int32_t *
-Network<L1, L2, L3, Out, NUM_BUCKETS>::get_raw_eval(State &st,
+Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::get_raw_eval(State &st,
                                                     Position pos) const {
 
   return compute_incre_forward_pass(st, pos);

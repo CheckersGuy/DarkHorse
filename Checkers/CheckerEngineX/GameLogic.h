@@ -179,10 +179,24 @@ std::array<float, 40> get_probability_distribution(MoveListe &liste,
 #ifndef DH_POLICY_BUCKETS
 #define DH_POLICY_BUCKETS 128
 #endif
+// width of the value net's accumulator half (L1, compile time): 2048 = the embedded net;
+// other widths (experiment builds MainEngine-avx512-vlN) need --value_file
+#ifndef DH_VALUE_L1
+#define DH_VALUE_L1 2048
+#endif
+// dual activation of the value net's first hidden layer (Network DUAL; experiment build -dual;
+// becomes the default once a dual 4B net is embedded)
+#ifndef DH_VALUE_DUAL
+#define DH_VALUE_DUAL 0
+#endif
 constexpr int VALUE_BUCKETS = DH_VALUE_BUCKETS;
 constexpr int POLICY_BUCKETS = DH_POLICY_BUCKETS;
 constexpr int EMBEDDED_BUCKETS = 128;
-extern Network<2048, 32, 32, 1, VALUE_BUCKETS> network;
+constexpr int VALUE_L1 = DH_VALUE_L1;
+constexpr bool VALUE_DUAL = DH_VALUE_DUAL != 0;
+// the embedded value net can be used (128 buckets, 2048 wide, no dual activation)
+constexpr bool VALUE_EMBEDDED = VALUE_BUCKETS == EMBEDDED_BUCKETS && VALUE_L1 == 2048 && !VALUE_DUAL;
+extern Network<VALUE_L1, 32, 32, 1, VALUE_BUCKETS, VALUE_DUAL> network;
 
 extern Network<128, 32, 32, 1, 128> mlh_net;
 

@@ -97,6 +97,21 @@ set_target_properties(MainEngine-avx512 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${C
 # 32 (piece bands x kings), 36 (piece count x material); scheme IDs 2561 (F: B x phase,
 # 256 buckets), 2562 (G: B x kings on the board, 256), 512 (I: B x 4 piece bands). They need --value_file /
 # --policy_file with a net of that scheme (the embedded nets have 128 buckets).
+# Value-net width experiments: MainEngine-avx512-vlN with a value net N wide (accumulator half,
+# default 2048); they need --value_file with a net of that width (train_value.py --l1 N).
+foreach(l1 1024 1536 4096)
+  set(tgt MainEngine-avx512-vl${l1})
+  add_executable(${tgt} ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
+  target_compile_options(${tgt} PRIVATE ${AVX512_FLAGS})
+  target_compile_definitions(${tgt} PUBLIC "USEDB" "DH_VALUE_L1=${l1}")
+  set_target_properties(${tgt} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
+endforeach()
+# Dual-activation build: MainEngine-avx512-dual (value net trained with --dual-act, needs --value_file;
+# kept for the 4B net, owner 2026-12-03)
+add_executable(MainEngine-avx512-dual ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
+target_compile_options(MainEngine-avx512-dual PRIVATE ${AVX512_FLAGS})
+target_compile_definitions(MainEngine-avx512-dual PUBLIC "USEDB" "DH_VALUE_DUAL=1")
+set_target_properties(MainEngine-avx512-dual PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cmake-build-debug")
 foreach(nb 1 12 32 36 2561 2562 512)
   foreach(kind vb pb)
     set(tgt MainEngine-avx512-${kind}${nb})
