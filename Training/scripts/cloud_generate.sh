@@ -120,6 +120,54 @@ for round in $(seq 1 20); do
     FP=1e-4; [ "$EXP" -gt 1500000000 ] && FP=1e-3      # Bloom filter RAM: ~2.4 vs ~1.8 bytes/entry
     log "deduplicating $ACCN kept + $(echo $NEWP | wc -w) new pieces$([ "$NEX" -gt 0 ] && echo " against $NEX excluded positions") ($EXP positions)"
     rm -f "$OUT.tmp"
+    # One Bloom filter for everything must fit into RAM (the 4B run: 8.85e9 positions needed
+    # 15.9 GB in a 16 GB VM and swapped for hours). Otherwise: split by position hash into
+    # PARTS parts (identical positions land in the same part) and dedup them one by one.
+    FILTER=$(( EXP * $([ "$FP" = 1e-4 ] && echo 24 || echo 18) / 10 ))
+    MEMAV=$(( $(awk '/MemAvailable/ {print $2}' /proc/meminfo) * 1024 ))
+    PARTS=${DEDUP_PARTS:-1}
+    if [ -z "${DEDUP_PARTS:-}" ]; then
+      while [ $(( FILTER / PARTS )) -gt $(( MEMAV / 3 )) ]; do PARTS=$(( PARTS * 2 )); done
+    fi
+  fi
+  if [ -n "$NEWP" ] && [ "$PARTS" -gt 1 ]; then
+    log "dedup in $PARTS parts (one filter: $(( FILTER / 1000000000 )) GB, available RAM $(( MEMAV / 1000000000 )) GB)"
+    PD=$PIECES/parts; rm -rf "$PD"; mkdir -p "$PD"
+    INB=0; for f in $NEWP; do INB=$(( INB + $(stat -c %s "$f") )); done
+    [ -s "$ACC" ] && INB=$(( INB + $(stat -c %s "$ACC") ))
+    AV=$(df --output=avail -B1 "$PIECES" | tail -1)
+    [ "$AV" -ge $(( INB + NEX * 18 )) ] ||
+      fail "the split dedup needs $(( (INB + NEX * 18) / 1000000000 )) GB free next to the pieces, only $(( AV / 1000000000 )) GB"
+    # excluded positions: their own parts, read first in every part (they win) and skipped
+    if [ "$NEX" -gt 0 ]; then
+      k=0; XF=()
+      for x in $EXCLUDE_POL1; do "$MOVEGEN" pol2samples "$x" "$PD/excl$k.samples" > /dev/null || fail "pol2samples $x failed"; XF+=("$PD/excl$k.samples"); k=$(( k + 1 )); done
+      "$MOVEGEN" partition "$PD/x" "$PARTS" "${XF[@]}" > "$PD/x.log" || fail "split of the excluded positions failed"
+      rm -f "${XF[@]}"
+    fi
+    SD_IN=(); [ -s "$ACC" ] && SD_IN+=("$ACC"); for f in $NEWP; do SD_IN+=("$f"); done
+    "$MOVEGEN" partition "$PD/n" "$PARTS" "${SD_IN[@]}" > "$PD/n.log" || fail "split dedup: partition failed"
+    [ "$(grep -o "partition done: [0-9]*" "$PD/n.log" | grep -o "[0-9]*$")" -eq $(( INB / 18 )) ] ||
+      fail "split dedup: the parts do not hold every input record"
+    for f in $NEWP; do rm -f "$f" && touch "${f%.samples}.used"; done
+    : > "$OUT.tmp"; SD_R=0; SD_W=0
+    for i in $(seq 0 $(( PARTS - 1 ))); do
+      NX=0; [ -f "$PD/x$i.samples" ] && NX=$(( $(stat -c %s "$PD/x$i.samples") / 18 ))
+      NN=$(( $(stat -c %s "$PD/n$i.samples") / 18 ))
+      if [ $(( NX + NN )) -eq 0 ]; then rm -f "$PD/x$i.samples" "$PD/n$i.samples"; continue; fi   # empty part
+      { [ "$NX" -gt 0 ] && cat "$PD/x$i.samples"; cat "$PD/n$i.samples"; } |
+        "$MOVEGEN" dedup /dev/stdin "$PD/d$i.samples" $(( NX + NN )) "$FP" skip=$NX > "$PD/d$i.log" ||
+        fail "split dedup: part $i failed"
+      grep -aq "dedup done" "$PD/d$i.log" || fail "split dedup: part $i failed (see $PD/d$i.log)"
+      cat "$PD/d$i.samples" >> "$OUT.tmp" || fail "split dedup: join failed"
+      SD_R=$(( SD_R + NN )); SD_W=$(( SD_W + $(stat -c %s "$PD/d$i.samples") / 18 ))
+      rm -f "$PD/x$i.samples" "$PD/n$i.samples" "$PD/d$i.samples"
+    done
+    rm -rf "$PD"
+    echo "dedup done: $SD_R read, $SD_W written to $OUT.tmp ($PARTS parts)" > "$OUT.dedup.log"
+    [ -s "$OUT.tmp" ] || fail "dedup produced no new positions"
+    mv "$OUT.tmp" "$ACC"
+  elif [ -n "$NEWP" ]; then
     # stream: [excluded positions] [kept positions] [new pieces] -> dedup (keeps first
     # occurrences, so excluded positions win) -> drop the excluded prefix again
     {

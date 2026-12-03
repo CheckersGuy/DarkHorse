@@ -32,7 +32,10 @@
 #   VALUE_ONLY=1         value-net data: movegen vrescore (root value only, no child
 #                        searches; ~10x faster) instead of movegen rescore. Same POL1
 #                        format, every sample has an empty child list.
-#   DELETE_INPUTS=1      delete each unrescored chunk after it is rescored
+#   DELETE_INPUTS=0      keep the inputs that are no longer read: the training input copy
+#                        (WORKDIR/train_input.samples, after the chunk split) and every
+#                        unrescored chunk after it is rescored (default since 2026-12-03: 1 =
+#                        delete them; the 4B run filled its disk with three copies of 72 GB)
 #   DELETE_CHUNKS=1      delete the rescored chunks once train.children.samples is ready
 #   CHUNK_POS=N          chunk size in positions (tests)
 #   VAL_POS=N            size of the new validation set (default 2500000, 0 = none)
@@ -87,11 +90,21 @@ else
 fi
 log "endgame database for rescoring: $TB_SIG"
 
+# need_space BYTES WHAT: stop with a clear message before a step that would fill the disk
+need_space() {
+  local avail; avail=$(df --output=avail -B1 "$W" | tail -1)
+  [ "$avail" -ge "$1" ] ||
+    fail "$2 needs $(( $1 / 1000000000 )) GB on $(df --output=target "$W" | tail -1), only $(( avail / 1000000000 )) GB free (free space, then rerun)"
+}
+
 # merge + shuffle chunk files into a training file: build_file NAME CHUNK_FILES...
 build_file() {
   local name=$1; shift
   local f=$W/$name.children.samples
   [ -f "$W/$name.ready" ] && return 0
+  # merge + shuffled copy exist at the same time: twice the chunks' size (+5 %)
+  local bytes=0 c; for c in "$@"; do bytes=$(( bytes + $(stat -c %s "$c") )); done
+  need_space $(( bytes * 21 / 10 )) "$name (merge + shuffle)"
   log "$name: merging $# chunks"
   rm -f "$f" "$f.tmp" "$f.shuf" "$f.shuf.part"*
   python3 "$R/scripts/merge_policy_files.py" "$f.tmp" "$@" >> "$LOG" 2>&1 || fail "$name: merge failed"
@@ -153,9 +166,11 @@ if [ ! -f "$W/chunks.done" ]; then
   n=$(( (total + per - 1) / per ))
   log "splitting $IN ($total positions) into $n random chunks"
   rm -f "$W"/data.c*.samples
+  # the chunks plus, later, the rescored chunks (+6 %) and the merge of the early block
+  need_space $(( $(stat -c %s "$TRAIN_IN") * 21 / 10 )) "the chunk split and the rescored chunks"
   "$MOVEGEN" chunks "$TRAIN_IN" "$W/data." "$n" random >> "$LOG" 2>&1 || fail "chunk split failed"
   echo "$n" > "$W/chunks.done"
-  [ "${DELETE_INPUTS:-0}" = 1 ] && [ "$TRAIN_IN" != "$IN" ] && rm -f "$TRAIN_IN"
+  [ "${DELETE_INPUTS:-1}" = 1 ] && [ "$TRAIN_IN" != "$IN" ] && rm -f "$TRAIN_IN"
 fi
 N=$(cat "$W/chunks.done")
 [ "${N:-0}" -ge 1 ] 2>/dev/null ||
@@ -169,7 +184,7 @@ for i in $(seq 1 "$N"); do
   if [ ! -f "$out" ] && [ ! -f "$W/train.ready" ]; then
     [ -f "$src" ] || fail "missing input chunk $src"
     rescore_file "$src" "$out" "chunk $i/$N"
-    [ "${DELETE_INPUTS:-0}" = 1 ] && rm -f "$src"
+    [ "${DELETE_INPUTS:-1}" = 1 ] && rm -f "$src"
   fi
   if [ "$BLOCK" -gt 0 ] && [ "$i" -eq "$BLOCK" ] && [ "$BLOCK" -lt "$N" ]; then
     files=(); for j in $(seq 1 "$BLOCK"); do files+=("$W/data.c$j.children.samples"); done

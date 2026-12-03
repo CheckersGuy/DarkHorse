@@ -1393,6 +1393,12 @@ impl<'a> Generator<'a> {
 /// |value| < 15000); a Bloom filter sized for `expected` positions with
 /// false-positive rate `fp` (1e-4 for ~400M entries is about 1 GB).
 pub fn dedup_samples(input: &str, output: &str, expected: usize, fp: f64) -> std::io::Result<(u64, u64)> {
+    dedup_samples_skip(input, output, expected, fp, 0)
+}
+
+/// As dedup_samples, but the first `skip` input records are only added to the filter, never
+/// written (positions that must not be produced again, e.g. an existing data set's positions).
+pub fn dedup_samples_skip(input: &str, output: &str, expected: usize, fp: f64, skip: u64) -> std::io::Result<(u64, u64)> {
     let mut filter = Bloom::new_for_fp_rate(expected, fp);
     let mut reader = BufReader::with_capacity(1 << 22, File::open(input)?);
     let mut writer = BufWriter::with_capacity(1 << 22, File::create(output)?);
@@ -1413,12 +1419,64 @@ pub fn dedup_samples(input: &str, output: &str, expected: usize, fp: f64) -> std
             continue;
         }
         filter.set(&sample.position);
+        if read <= skip {
+            continue;
+        }
         sample.write_fen(&mut writer)?;
         written += 1;
     }
     writer.flush()?;
     println!("dedup done: {} read, {} written to {}", read, written, output);
     Ok((read, written))
+}
+
+/// Splits 18-byte sample files into `parts` files `<prefix><i>.samples` (i = 0..parts-1) by a
+/// hash of the position bytes (wp, bp, k, colour), keeping the input order within every part.
+/// Identical positions always land in the same part, so the parts can be deduplicated one by
+/// one with small Bloom filters (dedup of 8.85e9 positions needed one 15.9 GB filter).
+/// Returns the records per part.
+pub fn partition_samples(inputs: &[String], prefix: &str, parts: usize) -> std::io::Result<Vec<u64>> {
+    use std::io::Read;
+    const REC: usize = 18;
+    fn mix(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d049bb133111eb);
+        x ^ (x >> 31)
+    }
+    let mut writers = Vec::with_capacity(parts);
+    for i in 0..parts {
+        writers.push(BufWriter::with_capacity(1 << 21, File::create(format!("{}{}.samples", prefix, i))?));
+    }
+    let mut counts = vec![0u64; parts];
+    let mut buf = vec![0u8; REC * (1 << 20)];
+    for input in inputs {
+        let mut f = File::open(input)?;
+        let len = f.metadata()?.len();
+        if len % REC as u64 != 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: size not a multiple of 18", input)));
+        }
+        let mut left = len as usize;
+        while left > 0 {
+            let n = left.min(buf.len());
+            f.read_exact(&mut buf[..n])?;
+            for s in buf[..n].chunks_exact(REC) {
+                let wp = u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as u64;
+                let bp = u32::from_le_bytes([s[4], s[5], s[6], s[7]]) as u64;
+                let k = u32::from_le_bytes([s[8], s[9], s[10], s[11]]) as u64;
+                let h = mix((wp << 32 | bp) ^ mix(k << 8 | s[12] as u64));
+                let p = (h % parts as u64) as usize;
+                writers[p].write_all(s)?;
+                counts[p] += 1;
+            }
+            left -= n;
+        }
+    }
+    for w in writers.iter_mut() {
+        w.flush()?;
+    }
+    Ok(counts)
 }
 
 /// Splits a sample file into `chunks` contiguous files `<prefix>c<i>.samples`

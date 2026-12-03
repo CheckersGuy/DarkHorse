@@ -37,7 +37,9 @@ use crate::Sample::OldSample;
 
 fn main() -> anyhow::Result<()> {
     // Data steps for the chunked policy rescoring (one call per step):
-    //   movegen dedup   <in> <out> [expected] [fp]  (Bloom filter sized for the input file,
+    //   movegen partition <out_prefix> <parts> <in...>  (split by position hash, for dedups
+    //                                               too large for one Bloom filter)
+    //   movegen dedup   <in> <out> [expected] [fp] [skip=N]  (Bloom filter sized for the input file,
     //                                               fp 1e-4 by default)
     //   movegen split   <in> <train_out> <val_out> <val_fraction>
     //   movegen chunks  <in> <prefix> <n> [random [seed]] -> <prefix>c1..cN.samples
@@ -86,7 +88,18 @@ fn main() -> anyhow::Result<()> {
                     expected, fp,
                     expected as f64 * -fp.ln() / (2f64.ln().powi(2)) / 8e9
                 );
-                Data::dedup_samples(&args[2], &args[3], expected, fp)?;
+                // optional 6th argument skip=N: the first N input records only fill the filter
+                let skip: u64 = args.iter().skip(6).find_map(|a| a.strip_prefix("skip=")).map(|v| v.parse()).transpose()?.unwrap_or(0);
+                Data::dedup_samples_skip(&args[2], &args[3], expected, fp, skip)?;
+            }
+            "partition" => {
+                // movegen partition <out_prefix> <parts> <in1> [in2 ...]: split by position hash
+                let parts: usize = args[3].parse()?;
+                let counts = Data::partition_samples(&args[4..].to_vec(), &args[2], parts)?;
+                for (i, c) in counts.iter().enumerate() {
+                    println!("part {}: {}", i, c);
+                }
+                println!("partition done: {} records", counts.iter().sum::<u64>());
             }
             "split" => {
                 let frac: f64 = args[5].parse()?;
