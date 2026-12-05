@@ -37,6 +37,14 @@ if __name__ == "__main__":
     ap.add_argument("--train-limit", type=int, default=0,
                     help="train only on the first N positions of the training file (0 = all)")
     ap.add_argument("--val", default=VAL_DATA, help="validation file (POL1)")
+    ap.add_argument("--residual", action="store_true",
+                    help="residual hidden stack: four 32-wide layers with [squared, clipped] activations, "
+                         "residual averaging, output over all layers (engine DH_VALUE_RES); pass it again with --resume")
+    ap.add_argument("--res-depth", type=int, default=4,
+                    help="--residual: activation steps (D - 1 residual layers; engine DH_VALUE_RES_DEPTH)")
+    ap.add_argument("--res-buckets", type=int, default=None,
+                    help="--residual: buckets of the residual layers, output and activation biases "
+                         "(default: the net's 128; 8 = piece-count bands, engine DH_VALUE_RES=8)")
     ap.add_argument("--dual-act", action="store_true",
                     help="dual activation: the second hidden layer gets [c, c*c >> 7] of the first's outputs "
                          "(engine build DH_VALUE_DUAL); pass it again with --resume")
@@ -73,6 +81,12 @@ if __name__ == "__main__":
     ap.add_argument("--limit-batches", type=int, default=None,
                     help="benchmark: train only this many batches per epoch, no validation")
     ap.add_argument("--limit-val-batches", type=int, default=None)
+    ap.add_argument("--avg", action="store_true",
+                    help="also keep EMA and SWA weights; validated and exported as "
+                         "<run>-ema_<epoch>.quant / <run>-swa_<epoch>.quant next to the normal ones")
+    ap.add_argument("--ema-half", type=int, default=5000, help="--avg: EMA half-life in steps")
+    ap.add_argument("--swa-start", type=float, default=0.67,
+                    help="--avg: SWA averages from this fraction of all steps on (0.8 = last 20 %%)")
     args = ap.parse_args()
     torch.set_float32_matmul_precision("highest" if args.precision == "fp32" else "high")
 
@@ -88,7 +102,8 @@ if __name__ == "__main__":
           + (f", {args.buckets} buckets" if args.buckets != 128 else ""))
 
     model = Experimental.ValueNetwork(run_name=os.path.join("Networks", run), l1=args.l1, num_buckets=args.buckets,
-                                      dual_act=args.dual_act)
+                                      dual_act=args.dual_act, residual=args.residual,
+                                      res_buckets=args.res_buckets, res_depth=args.res_depth)
     model.ft8 = args.ft8
     model.opt_name = args.optimizer
     model.base_lr = args.lr
@@ -116,4 +131,5 @@ if __name__ == "__main__":
         limits["limit_val_batches"] = args.limit_val_batches
     lean_loop.fit(model, data.train_dataloader(), data.val_dataloader(), run,
                   max_epochs=1 if args.fast_dev else args.max_epochs,
-                  ckpt_dir=ckpt_dir, resume=args.resume, precision=args.precision, **limits)
+                  ckpt_dir=ckpt_dir, resume=args.resume, precision=args.precision, avg=args.avg,
+                  avg_opts=dict(ema_half=args.ema_half, swa_start=args.swa_start), **limits)

@@ -33,9 +33,15 @@ class _MetricCollector:
         self.acc = {}             # val: name -> (weighted sum, weight)
         self.loss_sum = 0.0       # train/loss of the logging steps since the last progress line
         self.loss_n = 0
+        self.epoch_loss_sum = 0.0  # train/loss of the logging steps of the current epoch
+        self.epoch_loss_n = 0
+
+    rename = None   # e.g. ("val", "val_ema"): validation of the averaged weights under another name
 
     def __call__(self, name, value, on_step=None, on_epoch=None, prog_bar=False,
                  batch_size=None, **kwargs):
+        if self.rename and name.split("/")[0] in ("val", "val_by"):
+            name = name.replace(self.rename[0], self.rename[1], 1)
         if self.mode == "val":
             w = float(batch_size) if batch_size is not None else 1.0
             v = value.detach().float() if torch.is_tensor(value) else float(value)
@@ -55,6 +61,8 @@ class _MetricCollector:
                 if name == "train/loss":
                     self.loss_sum += f
                     self.loss_n += 1
+                    self.epoch_loss_sum += f
+                    self.epoch_loss_n += 1
         self.pending = []
 
     def flush_val(self, step):
@@ -79,9 +87,51 @@ def _on_sigterm(signum, frame):
     _stop_requested = True
 
 
+class _WeightAverages:
+    """Averaged copies of the weights (--avg): EMA over every step (half-life ema_half steps)
+    and SWA = equal-weight mean of the weights every swa_every steps from swa_start (a fraction
+    of all steps). Validated and exported next to the normal weights at every epoch end."""
+
+    def __init__(self, model, total_steps, ema_half=5000, swa_start=0.67, swa_every=50):
+        self.params = [p for p in model.parameters()]
+        self.ema = [p.detach().clone() for p in self.params]
+        self.swa = [p.detach().clone() for p in self.params]
+        self.decay = 0.5 ** (1.0 / ema_half)
+        self.swa_from = int(total_steps * swa_start)
+        self.swa_every = swa_every
+        self.swa_n = 0
+
+    @torch.no_grad()
+    def update(self, step):
+        cur = [p.detach() for p in self.params]
+        torch._foreach_lerp_(self.ema, cur, 1.0 - self.decay)
+        if step >= self.swa_from and step % self.swa_every == 0:
+            self.swa_n += 1
+            torch._foreach_lerp_(self.swa, cur, 1.0 / self.swa_n)   # running mean
+
+    def state(self):
+        return {"ema": self.ema, "swa": self.swa, "swa_n": self.swa_n}
+
+    def load(self, st):
+        for d, s in zip(self.ema, st["ema"]):
+            d.copy_(s)
+        for d, s in zip(self.swa, st["swa"]):
+            d.copy_(s)
+        self.swa_n = st["swa_n"]
+
+    @torch.no_grad()
+    def swap(self, which):
+        """exchange the model's weights with the average `which` (call again to swap back)"""
+        avg = self.ema if which == "ema" else self.swa
+        for p, a in zip(self.params, avg):
+            tmp = p.detach().clone()
+            p.copy_(a)
+            a.copy_(tmp)
+
+
 def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False,
         log_every=50, precision="tf32", print_every=2000, limit_train_batches=None,
-        limit_val_batches=None):
+        limit_val_batches=None, avg=False, avg_opts=None):
     dev = torch.device("cuda")
     model.to(dev)
     optimizers, schedulers = model.configure_optimizers()
@@ -121,6 +171,9 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
                 else torch.autocast("cuda", enabled=False))
 
     n_train = len(train_loader) if limit_train_batches is None else min(len(train_loader), limit_train_batches)
+    averages = _WeightAverages(model, max_epochs * n_train, **(avg_opts or {})) if avg else None
+    if averages and resume and "averages" in ck:
+        averages.load(ck["averages"])
     for epoch in range(start_epoch, max_epochs):
         # iter() per epoch like Lightning: ThreadedBatchLoader yields len() batches per
         # iter() and keeps its thread/stream across epochs (prefetched batches carry over)
@@ -141,6 +194,8 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
             loss.backward()
             model.on_before_optimizer_step(opt)        # grad norm on logging steps
             opt.step()
+            if averages:
+                averages.update(global_step)
             if interval == "step":
                 sched.step()
             if logging_step:
@@ -187,12 +242,19 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
                 model.validation_step(vb, j)
                 n_val += 1
         val_loss = log.acc.get("val/loss", (0.0, 1.0))
+        # mean training loss of the epoch (logging steps), stored next to the validation metrics
+        train_epoch = log.epoch_loss_sum / log.epoch_loss_n if log.epoch_loss_n else float("nan")
+        log.epoch_loss_sum, log.epoch_loss_n = 0.0, 0
+        if log.acc and train_epoch == train_epoch:
+            log.acc["val/train_loss"] = (train_epoch, 1.0)
         log.flush_val(global_step - 1)
 
         # ---- epoch end: weight statistics, LR step, .quant export, checkpoint
         log.mode = "epoch"
         model._log_weight_stats()                       # weights/*_saturated, *_delta_ratio
-        for name, layer in (("l1", model.layer_one), ("l2", model.layer_sec), ("out", model.output)):
+        hidden = [("l2", model.layer_sec)] if hasattr(model, "layer_sec") else \
+            [(f"res{i}", l) for i, l in enumerate(model.res_layers)]   # residual value net
+        for name, layer in [("l1", model.layer_one), *hidden, ("out", model.output)]:
             writer.add_histogram(f"weights/{name}", layer.weight.detach().float().cpu(), epoch)
         log.pending.append(("epoch", float(epoch)))
         log.flush(global_step - 1)
@@ -201,15 +263,42 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
             sched.step()
         model.save_quantized_bucket(f"{model.run_name}_{epoch}.quant")
         model.to(dev)
+        avg_losses = {}
+        if averages:
+            # validate + export the averaged weights: val_ema/*, val_swa/* and <run>-ema_<epoch>.quant,
+            # <run>-swa_<epoch>.quant (SWA only once it has samples)
+            for which in ("ema", "swa"):
+                if which == "swa" and averages.swa_n == 0:
+                    continue
+                averages.swap(which)
+                log.rename = ("val", f"val_{which}")
+                log.mode = "val"
+                with torch.no_grad(), autocast:
+                    for j, vb in enumerate(val_loader):
+                        if limit_val_batches is not None and j >= limit_val_batches:
+                            break
+                        model.validation_step(vb, j)
+                a = log.acc.get(f"val_{which}/loss", (0.0, 1.0))
+                avg_losses[which] = float(a[0] / a[1]) if a[1] else float("nan")
+                log.flush_val(global_step - 1)
+                log.rename, log.mode = None, None
+                model.save_quantized_bucket(f"{model.run_name}-{which}_{epoch}.quant")
+                model.to(dev)
+                averages.swap(which)
+            model.train()
         ck = {"epoch": epoch, "global_step": global_step, "state_dict": model.state_dict(),
               "optimizer_states": [opt.state_dict()], "lr_schedulers": [sched.state_dict()],
               "hyper_parameters": dict(model.hparams), "loop": "lean"}
+        if averages:
+            ck["averages"] = averages.state()
         torch.save(ck, os.path.join(ckpt_dir, f"epoch={epoch}.ckpt"))
         torch.save(ck, last)
         writer.flush()
         vl = float(val_loss[0] / val_loss[1]) if val_loss[1] else float("nan")
         print(f"epoch {epoch} done: {n_train} batches in {train_time:.0f} s "
-              f"({(n_train - first) / train_time:.1f} it/s), {n_val} val batches, val/loss {vl:.4f}", flush=True)
+              f"({(n_train - first) / train_time:.1f} it/s), {n_val} val batches, val/loss {vl:.4f}"
+              + (f", train/loss {train_epoch:.6f}" if train_epoch == train_epoch else "")
+              + "".join(f", {k} {v:.6f}" for k, v in avg_losses.items()), flush=True)
     writer.close()
     for loader in (train_loader, val_loader):     # clean thread shutdown (see close())
         if hasattr(loader, "close"):

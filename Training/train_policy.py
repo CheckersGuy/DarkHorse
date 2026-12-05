@@ -46,6 +46,16 @@ if __name__ == "__main__":
     ap.add_argument("--train-limit", type=int, default=0,
                     help="train only on the first N positions of the training file (0 = all)")
     ap.add_argument("--val", default=VAL_DATA, help="validation file (POL1)")
+    ap.add_argument("--limit-val-batches", type=int, default=None)
+    ap.add_argument("--residual", action="store_true",
+                    help="residual hidden stack (as train_value.py; engine DH_POLICY_RES); pass it again with --resume")
+    ap.add_argument("--res-buckets", type=int, default=None,
+                    help="--residual: buckets of the residual part (default 128; 8 = piece-count bands)")
+    ap.add_argument("--res-depth", type=int, default=4, help="--residual: activation steps")
+    ap.add_argument("--avg", action="store_true",
+                    help="also keep EMA and SWA weights, validated and exported per epoch")
+    ap.add_argument("--ema-half", type=int, default=5000, help="--avg: EMA half-life in steps")
+    ap.add_argument("--swa-start", type=float, default=0.67, help="--avg: SWA from this fraction of all steps")
     ap.add_argument("--ft8", action="store_true",
                     help="8-bit input layer: accumulator weights limited to int8 (engine: int8 updates); "
                          "pass it again with --resume")
@@ -107,7 +117,8 @@ if __name__ == "__main__":
     # .quant files are written as Networks/<run>_<epoch>.quant at each epoch end
     model = Experimental.PolicyNetwork(run_name=os.path.join("Networks", run),
                                        l1=args.l1, label_mode=args.label_mode,
-                                       temperature=args.temperature, num_buckets=args.buckets)
+                                       temperature=args.temperature, num_buckets=args.buckets,
+                                       residual=args.residual, res_buckets=args.res_buckets, res_depth=args.res_depth)
     model.opt_name = args.optimizer
     model.ft8 = args.ft8
     model.base_lr = args.lr
@@ -137,10 +148,12 @@ if __name__ == "__main__":
             limits = dict(limit_train_batches=20, limit_val_batches=5, log_every=10)
         if args.limit_batches:
             limits = dict(limit_train_batches=args.limit_batches, limit_val_batches=0)
+        if args.limit_val_batches is not None:
+            limits["limit_val_batches"] = args.limit_val_batches
         lean_loop.fit(model, data.train_dataloader(), data.val_dataloader(), run,
                       max_epochs=1 if args.fast_dev else args.max_epochs,
                       ckpt_dir=ckpt_dir, resume=args.resume, precision=args.precision,
-                      **limits)
+                      avg=args.avg, avg_opts=dict(ema_half=args.ema_half, swa_start=args.swa_start), **limits)
         raise SystemExit(0)
 
     logger = TensorBoardLogger(save_dir="lightning_logs", name=run)

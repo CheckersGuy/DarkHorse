@@ -505,8 +505,10 @@ def bucket_blocks_gpu(buckets, num_buckets=128, rows=BLOCK_ROWS):
 class PolicyNetwork(BucketedMixin, pl.LightningModule):
 
     def __init__(self, run_name, l1=256, label_mode="soft", temperature=50.0,
-                 tie_tol=10.0, blunder_cp=50.0, num_buckets=128):
-        """l1 = width of ONE accumulator half (the C++ template's L1)."""
+                 tie_tol=10.0, blunder_cp=50.0, num_buckets=128, residual=False, res_buckets=None,
+                 res_depth=4):
+        """l1 = width of ONE accumulator half (the C++ template's L1). residual / res_buckets /
+        res_depth: the residual hidden stack as in ValueNetwork (engine DH_POLICY_RES)."""
         super().__init__()
         assert label_mode in ("soft", "hard")
         self.save_hyperparameters()
@@ -526,8 +528,19 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
 
         self.accu = nn.Linear(120, 2 * l1)
         self.layer_one = BucketLinear(l1, L2, self.num_buckets)
-        self.layer_sec = BucketLinear(L2, L3, self.num_buckets)
         self.n_out = 128
+        self.residual = residual
+        if residual:
+            self.res_buckets = rb = res_buckets or self.num_buckets
+            assert rb == self.num_buckets or rb == len(self.RES_BAND_EDGES) + 1
+            self.res_depth = D = res_depth
+            self.res_layers = nn.ModuleList([BucketLinear(2 * L2, L2, rb) for _ in range(D - 1)])
+            self.output = BucketLinear(D * 2 * L2, self.n_out, rb)
+            self.act_shared_bias = nn.Parameter(torch.zeros(D, 2, L2))
+            self.act_delta_bias = nn.Parameter(torch.zeros(rb, D, 2, L2))
+            self.layers = [self.accu, self.layer_one, *self.res_layers, self.output]
+            return
+        self.layer_sec = BucketLinear(L2, L3, self.num_buckets)
         self.output = BucketLinear(L3, self.n_out, self.num_buckets)
         self.layers = [self.accu, self.layer_one, self.layer_sec, self.output]
         # init_layers() removed, see the note at the end
@@ -574,6 +587,54 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         b = self._ste(b, torch.round(b))                            # int32 biases
         return torch.baddbmm(b.unsqueeze(1), X, W.transpose(1, 2))
 
+    # residual buckets by piece count (--res-buckets 8): <=4, 5-6, 7-8, 9-10, 11-12, 13-15, 16-19, >=20
+    # (engine: Network::res_bucket)
+    RES_BAND_EDGES = (4, 6, 8, 10, 12, 15, 19)
+
+    def _qat_row_layer(self, layer, X, cb):
+        """layer with per-row bucket cb [nblk, rows] (few buckets: all computed, then selected)"""
+        W = torch.clamp(layer.shared_weight.unsqueeze(0) + layer.delta_weight,
+                        self.min_weight_hidden, self.max_weight_hidden) * 64.0
+        W = self._ste(W, torch.round(W))                                    # [k, out, in]
+        b = (layer.shared_bias.unsqueeze(0) + layer.delta_bias) * (127.0 * 64.0)
+        b = self._ste(b, torch.round(b))                                    # [k, out]
+        Y = torch.einsum("nri,koi->nrko", X, W) + b                         # [nblk, rows, k, out]
+        idx = cb.unsqueeze(-1).unsqueeze(-1).expand(-1, -1, 1, Y.shape[-1])
+        return torch.gather(Y, 2, idx).squeeze(2)
+
+    def _forward_residual(self, h, blk_bucket, cb=None):
+        """Residual hidden stack (value net, --residual; after Stockfish's 16/32-wide residual NNUE).
+        Integer units like the rest of _forward_qat (127 = 1.0). With W = L2:
+          s0 = first hidden layer output (sum >> 6, not clipped), per layer i = 0..3:
+          a_i = [sq_i, lin_i]  sq = min((clamp(s + bsq_i, -127, 127))^2 >> 7, 127),
+                               lin = clamp(s + blin_i, 0, 127)       (own biases per branch)
+          s_{i+1} = (s_i + (W_i a_i + b_i) >> 6) >> 1                 (residual average, i < 3)
+          output = (W_out [a_0, a_1, a_2, a_3] + b_out) / 64         (reads all four layers)"""
+        y = self._qat_block_layer(self.layer_one, h, blk_bucket) / 64.0
+        s = self._ste(y, torch.floor(y))
+        coarse = cb is not None
+        abt = self.act_shared_bias.unsqueeze(0) + self.act_delta_bias          # [nb_res, 4, 2, W]
+        ab = (abt[cb] if coarse else abt[blk_bucket]) * 127.0
+        ab = self._ste(ab, torch.round(ab))
+        if not coarse:
+            ab = ab.unsqueeze(1)                                                # [nblk, 1, 4, 2, W]
+        acts = []
+        depth = getattr(self, "res_depth", 4)
+        for i in range(depth):
+            sq_in = torch.clamp(s + ab[:, :, i, 0], -127.0, 127.0)
+            sq = sq_in * sq_in / 128.0
+            sq = torch.clamp(self._ste(sq, torch.floor(sq)), 0.0, 127.0)
+            lin = torch.clamp(s + ab[:, :, i, 1], 0.0, 127.0)
+            a = torch.cat([sq, lin], dim=-1)
+            acts.append(a)
+            if i < depth - 1:
+                d = (self._qat_row_layer(self.res_layers[i], a, cb) if coarse
+                     else self._qat_block_layer(self.res_layers[i], a, blk_bucket)) / 64.0
+                d = self._ste(d, torch.floor(d))
+                t = (s + d) / 2.0
+                s = self._ste(t, torch.floor(t))
+        return torch.cat(acts, dim=-1)
+
     def _forward_qat(self, x, blocks):
         """Engine arithmetic (Network.h / Layer.h / LinearSparse.h / Simd.h), computed
         in integer units so every intermediate value is exact in fp32:
@@ -590,6 +651,17 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         h = self._ste(p, torch.floor(p))
         blk_rows, blk_bucket, pos = blocks
         h = torch.cat([h, h.new_zeros(1, h.shape[1])])[blk_rows]
+        if getattr(self, "residual", False):
+            cb = None
+            if self.res_buckets != self.num_buckets:   # residual part with its own piece-count buckets
+                band = torch.bucketize(x.sum(dim=1), torch.tensor(self.RES_BAND_EDGES, device=x.device, dtype=x.dtype))
+                cb = torch.cat([band, band.new_zeros(1)])[blk_rows]
+            h = self._forward_residual(h, blk_bucket, cb)
+            y = (self._qat_row_layer(self.output, h, cb) if cb is not None
+                 else self._qat_block_layer(self.output, h, blk_bucket)) / 64.0
+            # value net: truncated (sum / 64), policy net: floor (sum >> 6), as the engine's QLayer
+            y = self._ste(y, torch.trunc(y) if self.n_out == 1 else torch.floor(y)) / 127.0
+            return y.reshape(-1, y.shape[-1])[pos]
         for layer in (self.layer_one, self.layer_sec):
             y = self._qat_block_layer(layer, h, blk_bucket) / 64.0
             h = torch.clamp(self._ste(y, torch.floor(y)), 0.0, 127.0)
@@ -835,7 +907,9 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
     def _log_weight_stats(self):
         if self.ft8:
             self.log("weights/ft_saturated", (self.accu.weight.detach().abs() >= 1.0 - 1e-6).float().mean())
-        for name, layer in (("l1", self.layer_one), ("l2", self.layer_sec), ("out", self.output)):
+        named = (("l1", self.layer_one), ("l2", self.layer_sec), ("out", self.output)) if hasattr(self, "layer_sec") \
+            else (("l1", self.layer_one), *((f"res{i}", l) for i, l in enumerate(self.res_layers)), ("out", self.output))
+        for name, layer in named:
             w = layer.weight.detach()
             self.log(f"weights/{name}_saturated",
                      (w.abs() >= self.max_weight_hidden - 1e-6).float().mean())
@@ -894,16 +968,22 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
             bias = torch.round(bias)
 
             size = layer.weight.size()
-            rows = size[0]//self.num_buckets
-            cols = len(layer.bias)//self.num_buckets
+            nbl = getattr(layer, "num_buckets", self.num_buckets)   # residual layers may have fewer
+            rows = size[0]//nbl
+            cols = len(layer.bias)//nbl
             bucket_weights = torch.split(weights, rows)
             bucket_bias = torch.split(bias, cols)
-            for i in range(self.num_buckets):
+            for i in range(nbl):
                 hidden_buf.extend(bucket_weights[i].numpy(
                 ).flatten().astype(np.int8).tobytes())
                 hidden_buf.extend(bucket_bias[i].numpy(
                 ).flatten().astype(np.int32).tobytes())
 
+        if getattr(self, "residual", False):
+            # activation biases of the residual stack: int32 [bucket][layer 0..3][sq, lin][W],
+            # integer units (x127), after all layers
+            ab = (self.act_shared_bias.unsqueeze(0) + self.act_delta_bias).detach() * 127.0
+            hidden_buf.extend(torch.round(ab).numpy().astype(np.int32).tobytes())
         file.write(ft_weights_buf)
         file.write(ft_bias_buf)
         file.write(hidden_buf)
@@ -923,12 +1003,15 @@ class ValueNetwork(PolicyNetwork):
 
     EVAL_SCALE = 127.0
 
-    def __init__(self, run_name, l1=2048, num_buckets=128, dual_act=False):
-        """dual_act: the second hidden layer gets [c, (c*c) >> 7] (2*L2 inputs, engine DH_VALUE_DUAL)"""
+    def __init__(self, run_name, l1=2048, num_buckets=128, dual_act=False, residual=False, res_buckets=None,
+                 res_depth=4):
+        """dual_act: the second hidden layer gets [c, (c*c) >> 7] (2*L2 inputs, engine DH_VALUE_DUAL).
+        residual: L2-wide residual stack of four layers (see _forward_residual; engine DH_VALUE_RES)"""
         pl.LightningModule.__init__(self)
         self.save_hyperparameters()
         self.l1 = l1
         self.dual_act = dual_act
+        self.residual = residual
         self.run_name = run_name
         self.gamma = 0.93
         self.bucket_scheme = num_buckets              # scheme ID (BUCKET_SCHEMES)
@@ -940,6 +1023,18 @@ class ValueNetwork(PolicyNetwork):
         self.n_out = 1
         self.accu = nn.Linear(120, 2 * l1)
         self.layer_one = BucketLinear(l1, L2, self.num_buckets)
+        if residual:
+            # buckets of the residual part: the net's own (default) or piece-count bands (8)
+            self.res_buckets = rb = res_buckets or self.num_buckets
+            assert rb == self.num_buckets or rb == len(self.RES_BAND_EDGES) + 1
+            # depth D: D activation steps, D - 1 residual layers, output over D activation pairs
+            self.res_depth = D = res_depth
+            self.res_layers = nn.ModuleList([BucketLinear(2 * L2, L2, rb) for _ in range(D - 1)])
+            self.output = BucketLinear(D * 2 * L2, 1, rb)
+            self.act_shared_bias = nn.Parameter(torch.zeros(D, 2, L2))
+            self.act_delta_bias = nn.Parameter(torch.zeros(rb, D, 2, L2))
+            self.layers = [self.accu, self.layer_one, *self.res_layers, self.output]
+            return
         self.layer_sec = BucketLinear(2 * L2 if dual_act else L2, L3, self.num_buckets)
         self.output = BucketLinear(L3, 1, self.num_buckets)
         self.layers = [self.accu, self.layer_one, self.layer_sec, self.output]

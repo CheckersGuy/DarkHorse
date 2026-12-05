@@ -2,7 +2,7 @@
 """Bit-exactness check of a value net between the training code (QAT forward pass) and the engine.
 
     ~/training/bin/python scripts/check_value_engine.py CKPT ENGINE [--val POL1] [--n 8192]
-        [--l1 2048] [--dual-act] [--ft8]
+        [--l1 2048] [--dual-act] [--residual] [--ft8]
 
 CKPT: a lean-loop checkpoint (Networks/<run>_ckpt/epoch=K.ckpt); its .quant export must be the
 file the engine loads: Networks/<run>_<K>.quant (derived from the checkpoint path).
@@ -28,6 +28,10 @@ ap.add_argument("--val", default="/home/leaguerobin/DarkHorse/TrainingData/new.v
 ap.add_argument("--n", type=int, default=8192)
 ap.add_argument("--l1", type=int, default=2048)
 ap.add_argument("--dual-act", action="store_true")
+ap.add_argument("--residual", action="store_true")
+ap.add_argument("--buckets", type=int, default=128, help="bucket scheme ID of the net")
+ap.add_argument("--res-buckets", type=int, default=None)
+ap.add_argument("--res-depth", type=int, default=4)
 ap.add_argument("--ft8", action="store_true")
 a = ap.parse_args()
 
@@ -36,12 +40,13 @@ if not m:
     sys.exit("checkpoint path must be Networks/<run>_ckpt/epoch=K.ckpt")
 quant = f"{m.group(1)}_{m.group(2)}.quant"
 
-model = E.ValueNetwork(run_name="/tmp/check_value_engine", l1=a.l1, dual_act=a.dual_act)
+model = E.ValueNetwork(run_name="/tmp/check_value_engine", l1=a.l1, num_buckets=a.buckets, dual_act=a.dual_act,
+                       residual=a.residual, res_buckets=a.res_buckets, res_depth=a.res_depth)
 model.ft8 = a.ft8
 model.load_state_dict(torch.load(a.ckpt, map_location="cpu", weights_only=False)["state_dict"])
 model = model.cuda().eval()
 
-data = E.PolicyLitDataModule(train_data=a.val, val_data=a.val, kind="value", batch_size=a.n)
+data = E.PolicyLitDataModule(train_data=a.val, val_data=a.val, kind="value", batch_size=a.n, num_buckets=a.buckets)
 batch = next(iter(data.val_dataloader()))
 evals, buckets, x = batch[:3]
 blocks = tuple(batch[3:6]) if len(batch) >= 6 else E.bucket_blocks_gpu(buckets, model.num_buckets)
