@@ -168,7 +168,7 @@ int get_mlh_estimate(Position pos);
 Value evaluate(ThreadData &td, Position pos, Ply ply);
 Value evaluate(Position pos, Ply ply);
 
-std::array<float, 40> get_probability_distribution(MoveListe &liste,
+std::array<float, MAX_MOVES> get_probability_distribution(MoveListe &liste,
                                                    Position pos);
 
 // bucket schemes of the value / policy net (compile time, see Position::bucket_index):

@@ -17,7 +17,7 @@ private:
   int moveCounter = 0;
 
 public:
-  std::array<Move, 40> liste;
+  std::array<Move, MAX_MOVES> liste;
 
   int length() const;
 
@@ -79,7 +79,7 @@ void MoveListe::sort(Position current, Depth depth, Ply ply, Move ttMove,
 
   if (moveCounter - start_index <= 1)
     return;
-  std::array<int, 40> scores;
+  std::array<int, MAX_MOVES> scores;
 
   for (auto i = start_index; i < moveCounter; ++i) {
     Move m = liste[i];

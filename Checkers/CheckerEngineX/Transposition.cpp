@@ -118,7 +118,9 @@ bool Transposition::find_hash(uint64_t key, NodeInfo &info) const {
   for (int i = 0; i < bucket_size; ++i) {
     Entry &e = cluster.ent[i];
     if (holds(e, lock, lock8)) {
-      if (e.age != age_counter) // no store (cache line traffic) when unchanged
+      // no store (cache line traffic) when unchanged; age is a 6-bit field, the counter is not
+      // masked everywhere (MainEngine increments it freely)
+      if (e.age != (age_counter & 63))
         e.age = age_counter;
       info.tt_move = e.best_move.get_move();
       info.depth = e.depth;

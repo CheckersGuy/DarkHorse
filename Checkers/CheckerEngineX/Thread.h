@@ -39,7 +39,7 @@ struct ThreadData {
   int asp_fail_lows = 0, asp_fail_highs = 0; // in the current iteration
   Value asp_fail_low_score = 0;                // last fail-low score (upper bound)
   Move root_prev_best{};
-  std::array<Move, 40> pv_excluded_moves;
+  std::array<Move, MAX_MOVES> pv_excluded_moves;
   int num_pv_excluded = 0;
   Line main_pv;
   std::vector<RootMove> results;

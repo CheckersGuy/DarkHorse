@@ -6,6 +6,7 @@
 #endif
 #include <cstring>
 #include "GameLogic.h"
+#include <optional>
 #include "Bits.h"
 #include "MGenerator.h"
 #include "Network.h"
@@ -98,10 +99,10 @@ int get_mlh_estimate(Position pos) {
   return mlh_from_raw(mlh_net.evaluate(pos, 0, 0));
 }
 
-std::array<float, 40> get_probability_distribution(MoveListe &liste,
+std::array<float, MAX_MOVES> get_probability_distribution(MoveListe &liste,
                                                    Position pos) {
 
-  std::array<float, 40> logits;
+  std::array<float, MAX_MOVES> logits{};
   int32_t *out = policy.default_state().out_buffer;
   float sum = 0.0f;
   for (int i = 0; i < liste.length(); ++i) {
@@ -220,6 +221,8 @@ static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn) {
       return (result == TB_RESULT::WIN) ? -loss(actual_dtw) : loss(actual_dtw);
     }
 
+    if (result == TB_RESULT::DRAW)
+      return 0; // the moves-left term only applies to wins and losses
     const auto mlh = USE_MLH ? mlh_fn(pos) : 300; // 300: no moves-left term
     auto tb_value = (result == TB_RESULT::WIN)    ? -tbloss(ply) + (300 - mlh)
                     : (result == TB_RESULT::LOSS) ? tbloss(ply) - (300 - mlh)
@@ -697,6 +700,37 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     sing_value = tt_value;
   }
 
+  // tablebase: a database draw, or a win/loss outside the window, ends the node. Probed before the
+  // static eval (which would probe again and run the moves-left net); data generation keeps the old
+  // order, it samples these positions with their static eval below.
+  auto tb_cutoff = [&]() -> std::optional<Value> {
+    if (!tablebase.loaded() || is_root || !excluded.is_empty())
+      return std::nullopt;
+    const TB_RESULT result = tablebase.probe(board.get_position());
+    if (result == TB_RESULT::UNKNOWN)
+      return std::nullopt;
+    const Value tb_value = (result == TB_RESULT::WIN)    ? -tbloss(ply)
+                           : (result == TB_RESULT::LOSS) ? tbloss(ply)
+                                                         : 0;
+    if (tb_value == 0)
+      return Value{0};
+    if (((tb_value > 0 && tb_value >= beta) || (tb_value < 0 && tb_value <= alpha)) &&
+        board.get_position().piece_count() <= tab_pieces && std::abs(tb_value) >= MAX_EVAL) {
+      auto dtw = tablebase.probe_dtw(board.get_position());
+      if (dtw.has_value()) {
+        auto actual_dtw = ply + dtw.value();
+        return (result == TB_RESULT::WIN) ? -loss(actual_dtw) : loss(actual_dtw);
+      }
+      const auto mlh = get_mlh_estimate(td, board.get_position());
+      return (result == TB_RESULT::WIN) ? Value(-tbloss(ply) + (300 - mlh)) : Value(tbloss(ply) - (300 - mlh));
+    }
+    return std::nullopt;
+  };
+  if (!reservoir.enabled) {
+    if (const auto tb = tb_cutoff())
+      return *tb;
+  }
+
   if (!board.get_position().has_jumps(board.get_mover())) {
     if (found_hash && std::abs(info.static_eval) < EVAL_INFINITE) {
       static_eval = value_from_tt(info.static_eval, ply, board.get_position());
@@ -723,39 +757,9 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     }
   }
 
-  TB_RESULT result = TB_RESULT::UNKNOWN;
-  if (tablebase.loaded() && !is_root && excluded.is_empty() &&
-      ((result = tablebase.probe(board.get_position())) !=
-       TB_RESULT::UNKNOWN)) {
-
-    auto tb_value = (result == TB_RESULT::WIN)    ? -tbloss(ply)
-                    : (result == TB_RESULT::LOSS) ? tbloss(ply)
-                                                  : 0;
-    if (tb_value == 0) {
-      return 0;
-    }
-    if ((tb_value > 0 && tb_value >= beta) ||
-        (tb_value < 0 && tb_value <= alpha)) {
-
-      if (board.get_position().piece_count() <= tab_pieces &&
-          std::abs(tb_value) >= MAX_EVAL) {
-
-        auto dtw = tablebase.probe_dtw(board.get_position());
-
-        if (dtw.has_value()) {
-          auto actual_dtw = ply + dtw.value();
-          return (result == TB_RESULT::WIN) ? -loss(actual_dtw)
-                                            : loss(actual_dtw);
-        }
-        const auto mlh = get_mlh_estimate(td, board.get_position());
-
-        auto tb_value = (result == TB_RESULT::WIN) ? -tbloss(ply) + (300 - mlh)
-                        : (result == TB_RESULT::LOSS)
-                            ? tbloss(ply) - (300 - mlh)
-                            : 0;
-        return tb_value;
-      }
-    }
+  if (reservoir.enabled) { // data generation: the database after the static eval (see above)
+    if (const auto tb = tb_cutoff())
+      return *tb;
   }
 
   if (!is_tt_pv && depth <= RFP_MAX_DEPTH && static_eval >= beta &&
@@ -816,7 +820,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     return score;
   };
 
-  std::array<float, 40> move_prob{};
+  std::array<float, MAX_MOVES> move_prob{};
   bool have_prob = false;
   const Value old_alpha = alpha;
   const Value prob_beta = beta + prob_cut + PROBCUT_IMPROVING * improving;

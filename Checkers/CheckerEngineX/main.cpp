@@ -1356,8 +1356,8 @@ int main(int argl, const char **argc) {
 
         if (try_multipv_this_move && root_moves.size() > 1) {
           const Value best_score = root_moves.front().score;
-          std::array<Move, 40> candidates;
-          std::array<Value, 40> candidates_scores;
+          std::array<Move, MAX_MOVES> candidates;
+          std::array<Value, MAX_MOVES> candidates_scores;
           int num_candidates = 0;
           for (auto &rm : root_moves) {
             if (rm.move.is_empty())
@@ -1372,7 +1372,7 @@ int main(int argl, const char **argc) {
           if (num_candidates > 1) {
             constexpr double temperature =
                 127.0; // tune this; same units as eval (cp)
-            std::array<double, 40> weights;
+            std::array<double, MAX_MOVES> weights;
             for (int k = 0; k < num_candidates; ++k) {
               const Value diff = best_score - candidates_scores[k]; // >= 0
               weights[k] = std::exp(-static_cast<double>(diff) / temperature);

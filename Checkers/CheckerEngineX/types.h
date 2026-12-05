@@ -266,6 +266,9 @@ using Ply = int;
 using Value = int;
 
 enum SEARCH : int { MAX_PLY = 256 };
+// capacity of a move list: the largest legal move count found is 42 (12 kings against one piece,
+// e.g. W:WK5,K6,K7,K8,K13,K14,K15,K16,K23,K24,K25,K26:B32); 40 overflowed there
+inline constexpr int MAX_MOVES = 64;
 enum Score : int {
   SCORE_INFINITE = 15001,
   EVAL_INFINITE = 13000,
