@@ -189,17 +189,32 @@ std::array<float, 40> get_probability_distribution(MoveListe &liste,
 #ifndef DH_VALUE_DUAL
 #define DH_VALUE_DUAL 0
 #endif
+// residual hidden stack of the value net (Network RES = buckets of the residual part, 0 = off;
+// experiment builds -res: 128, -res8: 8 piece-count bands)
+#ifndef DH_VALUE_RES
+#define DH_VALUE_RES 0
+#endif
+#ifndef DH_VALUE_RES_DEPTH
+#define DH_VALUE_RES_DEPTH 4
+#endif
+// residual hidden stack of the policy net (buckets of its residual part, 0 = off; build -pres8)
+#ifndef DH_POLICY_RES
+#define DH_POLICY_RES 0
+#endif
 constexpr int VALUE_BUCKETS = DH_VALUE_BUCKETS;
 constexpr int POLICY_BUCKETS = DH_POLICY_BUCKETS;
 constexpr int EMBEDDED_BUCKETS = 128;
 constexpr int VALUE_L1 = DH_VALUE_L1;
 constexpr bool VALUE_DUAL = DH_VALUE_DUAL != 0;
-// the embedded value net can be used (128 buckets, 2048 wide, no dual activation)
-constexpr bool VALUE_EMBEDDED = VALUE_BUCKETS == EMBEDDED_BUCKETS && VALUE_L1 == 2048 && !VALUE_DUAL;
-extern Network<VALUE_L1, 32, 32, 1, VALUE_BUCKETS, VALUE_DUAL> network;
+constexpr int VALUE_RES = DH_VALUE_RES;
+// the embedded value net can be used (128 buckets, 2048 wide, plain hidden layers)
+constexpr bool VALUE_EMBEDDED = VALUE_BUCKETS == EMBEDDED_BUCKETS && VALUE_L1 == 2048 && !VALUE_DUAL && !VALUE_RES;
+extern Network<VALUE_L1, 32, 32, 1, VALUE_BUCKETS, VALUE_DUAL, VALUE_RES, DH_VALUE_RES_DEPTH> network;
 
 extern Network<128, 32, 32, 1, 128> mlh_net;
 
-extern Network<1024, 32, 32, 128, POLICY_BUCKETS> policy;
+// the embedded policy net can be used (128 buckets, plain hidden layers)
+constexpr bool POLICY_EMBEDDED = POLICY_BUCKETS == EMBEDDED_BUCKETS && DH_POLICY_RES == 0;
+extern Network<1024, 32, 32, 128, POLICY_BUCKETS, false, DH_POLICY_RES> policy;
 
 #endif // CHECKERSTEST_GAMELOGIC_H

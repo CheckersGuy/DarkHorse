@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <immintrin.h>
@@ -117,7 +119,13 @@ template <int OutDim> struct alignas(64) AccumulatorState {
 
 // DUAL: dual activation of the first hidden layer (training --dual-act): the second hidden layer
 // gets [c, (c*c) >> 7] of the clipped outputs c, i.e. 2*L2 inputs
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false> struct Network {
+// RES: residual hidden stack (training --residual): s0 = first hidden layer output (sum >> 6,
+// unclipped); for i = 0..3: a_i = [min((clamp(s+bsq,-127,127))^2 >> 7, 127), clamp(s+blin,0,127)]
+// (own biases per branch), s = (s + res_i(a_i)) >> 1 for i < 3; output over [a_0..a_3].
+// RES = number of buckets of the residual part (0 = off): the net's own bucket count, or 8 =
+// piece-count bands (res_bucket; training --res-buckets 8)
+// RES_DEPTH: activation steps of the residual stack (RES_DEPTH - 1 residual layers; training --res-depth)
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false, int RES = 0, int RES_DEPTH = 4> struct Network {
 
   int max_units{0};
   Network() {
@@ -130,13 +138,115 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false> s
   static constexpr int BUCKET_COUNT = Position::bucket_count(NUM_BUCKETS);
   using FirstLayer = SparseLayer<L1, L2, BUCKET_COUNT>;
   using SecondLayer = QLayer<DUAL ? 2 * L2 : L2, L3, Activation::SqRelu, BUCKET_COUNT>;
-  using OutLayer = QLayer<L3, Out, Activation::Id, BUCKET_COUNT>;
+  using OutLayer = QLayer<RES ? RES_DEPTH * 2 * L2 : L3, Out, Activation::Id, RES ? RES : BUCKET_COUNT>;
+  static constexpr int RES_NB = RES ? RES : 1;   // buckets of the residual part
+  // residual bucket of a position: the net's bucket, or the piece-count band (training
+  // Experimental.RES_BAND_EDGES = 4, 6, 8, 10, 12, 15, 19)
+  static int res_bucket(const Position &p, int bucket_index) {
+    if constexpr (RES == BUCKET_COUNT) {
+      return bucket_index;
+    } else {
+      const int n = Bits::pop_count(p.WP | p.BP);
+      return n <= 4 ? 0 : n <= 6 ? 1 : n <= 8 ? 2 : n <= 10 ? 3 : n <= 12 ? 4 : n <= 15 ? 5 : n <= 19 ? 6 : 7;
+    }
+  }
+  using ResLayer = QLayer<2 * L2, L2, Activation::Id, BUCKET_COUNT>;   // (buffer sizes only)
 
   // ---- weights: shared read-only by all threads ----
   Accumulator<2 * L1> accumulator;
   FirstLayer first_layer;
   SecondLayer second_layer;
   OutLayer out_layer;
+  // residual stack (RES only): three layers 2*L2 -> L2 and the activation biases
+  // [bucket][layer 0..3][sq, lin][L2] in integer units. The layer weights are stored for the
+  // VNNI kernel: [layer][bucket][input group g = 0..2*L2/4-1][output o][4 inputs 4g..4g+3]
+  // (one 64-byte row of 16 outputs x 4 bytes per vpdpbusd), biases [layer][bucket][L2].
+  static constexpr int RES_W = RES ? (RES_DEPTH - 1) * RES * 2 * L2 * L2 : 1;
+  alignas(64) int8_t res_w[RES_W] = {0};
+  alignas(64) int32_t res_b[RES ? (RES_DEPTH - 1) * RES * L2 : 1] = {0};
+  alignas(64) int32_t act_bias[RES ? RES * RES_DEPTH * 2 * L2 : 1] = {0};
+
+  // reads the three residual layers in the .quant layout (per bucket: int8 weights [L2][2*L2],
+  // then int32 biases [L2]) into res_w / res_b
+  template <typename Stream> void load_res_layers(Stream &stream) {
+    for (int l = 0; l < RES_DEPTH - 1; ++l)
+      for (int k = 0; k < RES_NB; ++k) {
+        int8_t w[L2][2 * L2];
+        stream.read(reinterpret_cast<char *>(&w[0][0]), sizeof(w));
+        int8_t *dst = res_w + (size_t(l) * RES_NB + k) * 2 * L2 * L2;
+        for (int g = 0; g < 2 * L2 / 4; ++g)
+          for (int o = 0; o < L2; ++o)
+            for (int b = 0; b < 4; ++b)
+              dst[(g * L2 + o) * 4 + b] = w[o][4 * g + b];
+        stream.read(reinterpret_cast<char *>(res_b + (size_t(l) * RES_NB + k) * L2), sizeof(int32_t) * L2);
+      }
+    // AVX2 without VNNI: two input groups share one madd (their maddubs int16 pair sums added
+    // first) if that sum can never overflow: per int16 lane, amax(g1) * (|w| + |w|) + amax(g2) *
+    // (|w| + |w|) <= 32767 (amax: 126 for the squared groups 0..7, 127 for the linear ones).
+    // Per layer and bucket, a pairing of the 16 groups that satisfies this for every output is
+    // searched (backtracking); the weights are stored in pair order in res_wp with the group
+    // order in res_gperm. If any layer/bucket has none, the exact one-group path is used.
+    res_pair_ok = true;
+    for (size_t lb = 0; lb < size_t(RES_DEPTH - 1) * RES_NB && res_pair_ok; ++lb) {
+      const int8_t *w = res_w + lb * 2 * L2 * L2;
+      constexpr int NG = 2 * L2 / 4;
+      int cost[NG][NG];
+      for (int g1 = 0; g1 < NG; ++g1)
+        for (int g2 = 0; g2 < NG; ++g2) {
+          int worst = 0;
+          for (int o = 0; o < L2; ++o)
+            for (int p = 0; p < 2; ++p) {
+              int sum = 0;
+              for (int gg : {g1, g2}) {
+                const int amax = gg < NG / 2 ? 126 : 127;
+                sum += amax * (std::abs(int(w[(gg * L2 + o) * 4 + 2 * p])) +
+                               std::abs(int(w[(gg * L2 + o) * 4 + 2 * p + 1])));
+              }
+              worst = std::max(worst, sum);
+            }
+          cost[g1][g2] = worst;
+        }
+      uint8_t order[NG];
+      bool used[NG] = {false};
+      // backtracking: the lowest unused group gets the first partner that fits
+      std::function<bool(int)> match = [&](int n) {
+        if (n == NG)
+          return true;
+        int g = 0;
+        while (used[g])
+          ++g;
+        used[g] = true;
+        for (int h = g + 1; h < NG; ++h)
+          if (!used[h] && cost[g][h] <= 32767) {
+            used[h] = true;
+            order[n] = uint8_t(g);
+            order[n + 1] = uint8_t(h);
+            if (match(n + 2))
+              return true;
+            used[h] = false;
+          }
+        used[g] = false;
+        return false;
+      };
+      if (!match(0)) {
+        res_pair_ok = false;
+        break;
+      }
+      int8_t *dst = res_wp + lb * 2 * L2 * L2;
+      for (int n = 0; n < NG; ++n) {
+        res_gperm[lb * NG + n] = order[n];
+        std::memcpy(dst + n * L2 * 4, w + order[n] * L2 * 4, L2 * 4);
+      }
+    }
+    if (std::getenv("DH_RES_NO_PAIR"))   // timing check: force the one-group path
+      res_pair_ok = false;
+    if (std::getenv("DH_RES_PAIR_STATS"))
+      std::fprintf(stderr, "residual pair path: %s\n", res_pair_ok ? "on" : "off");
+  }
+  // AVX2 pair path (see load_res_layers): weights in pair order, the group order per layer/bucket
+  bool res_pair_ok = false;
+  alignas(64) int8_t res_wp[RES_W] = {0};
+  uint8_t res_gperm[RES ? (RES_DEPTH - 1) * RES * (2 * L2 / 4) : 1] = {0};
 
   // permutations are needed to improve sparsity
   // permutation size should be 2*L1
@@ -149,6 +259,8 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false> s
     alignas(64) int32_t first_buffer[FirstLayer::PadOutDim] = {0};
     alignas(64) int32_t second_buffer[SecondLayer::PadOutDim] = {0};
     alignas(64) int32_t out_buffer[OutLayer::PadOutDim] = {0};
+    alignas(64) int32_t res_buffer[ResLayer::PadOutDim] = {0};
+    alignas(64) uint8_t res_vals[RES_DEPTH * 2 * L2] = {0};   // [a_0 .. a_{D-1}], 2*L2 each
     alignas(64) uint16_t nnz[FirstLayer::NNZ_SIZE] = {0};
     bool ready{false}; // accumulators initialised from the biases
   };
@@ -529,8 +641,8 @@ std::pair<float, float> Accumulator<OutDim>::get_activation_stats() {
   return std::make_pair(f_nnz, f_nnz_blocks);
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
-void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_permutation(std::string file) {
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL, int RES, int RES_DEPTH>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL, RES, RES_DEPTH>::load_permutation(std::string file) {
   std::filesystem::path p(file);
   const auto file_size = std::filesystem::file_size(p);
   const auto num_items = file_size / sizeof(size_t);
@@ -546,8 +658,8 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_permutation(std::string f
   permutation = result;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
-void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_permutation_from_array(
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL, int RES, int RES_DEPTH>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL, RES, RES_DEPTH>::load_permutation_from_array(
     const unsigned char *data, size_t size) {
   memstream stream(data, size);
   const auto file_size = size;
@@ -558,8 +670,8 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_permutation_from_array(
   permutation = result;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
-void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_bucket(std::string file) {
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL, int RES, int RES_DEPTH>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL, RES, RES_DEPTH>::load_bucket(std::string file) {
 
   std::ifstream stream(file, std::ios::binary);
   if (!stream.good()) {
@@ -568,8 +680,14 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_bucket(std::string file) 
   }
   accumulator.load_weights(stream, permutation);
   first_layer.load_params(stream, permutation);
-  second_layer.load_params(stream);
-  out_layer.load_params(stream);
+  if constexpr (RES) {
+    load_res_layers(stream);
+    out_layer.load_params(stream);
+    stream.read(reinterpret_cast<char *>(act_bias), sizeof(act_bias));
+  } else {
+    second_layer.load_params(stream);
+    out_layer.load_params(stream);
+  }
   // the file must contain exactly this architecture: not truncated, no bytes left
   if (!stream.good() || stream.peek() != std::ifstream::traits_type::eof()) {
     std::cerr << "Network file " << file << " does not match Network<" << L1
@@ -578,14 +696,20 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_bucket(std::string file) 
     std::exit(-1);
   }
 }
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
-void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_from_array(
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL, int RES, int RES_DEPTH>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL, RES, RES_DEPTH>::load_from_array(
     const unsigned char *data, size_t size) {
   memstream stream(data, size);
   accumulator.load_weights(stream, permutation);
   first_layer.load_params(stream, permutation);
-  second_layer.load_params(stream);
-  out_layer.load_params(stream);
+  if constexpr (RES) {
+    load_res_layers(stream);
+    out_layer.load_params(stream);
+    stream.read(reinterpret_cast<char *>(act_bias), sizeof(act_bias));
+  } else {
+    second_layer.load_params(stream);
+    out_layer.load_params(stream);
+  }
   // A network file that does not match the template parameters would leave
   // weights uninitialised (failed reads) or silently ignore trailing data.
   if (stream.fail() || stream.peek() != std::char_traits<char>::eof()) {
@@ -596,14 +720,14 @@ void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::load_from_array(
   }
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
-void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::refresh(State &st) const {
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL, int RES, int RES_DEPTH>
+void Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL, RES, RES_DEPTH>::refresh(State &st) const {
   st.acc.refresh(accumulator);
   st.ready = true;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
-int32_t *Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::compute_incre_forward_pass(
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL, int RES, int RES_DEPTH>
+int32_t *Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL, RES, RES_DEPTH>::compute_incre_forward_pass(
     State &st, Position next) const {
 
   auto bucket_index = next.bucket_index<NUM_BUCKETS>();
@@ -612,6 +736,206 @@ int32_t *Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::compute_incre_forward_pass
   int32_t *output = nullptr;
 
   out = first_layer.forward(out, bucket_index, st.first_buffer, st.nnz);
+  if constexpr (RES) {
+    // st.first_buffer = first hidden layer sum >> 6 (unclipped): the residual state
+    const int rb = res_bucket(next, bucket_index);
+    const int32_t *ab = act_bias + size_t(rb) * RES_DEPTH * 2 * L2;
+#if defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    if constexpr (L2 == 32) {
+      // The 32-value state lives in registers through all steps. Per step: the activations in
+      // 16-bit lanes (all values are clamped to +-127, squares fit), packed into one 64-byte
+      // register a = [sq(32), lin(32)]; the output's partial sum over a (one vpdpbusd, independent
+      // of the residual chain); the residual layer with 4 independent accumulators per 16
+      // outputs (no long vpdpbusd dependency chains).
+      __m512i s0 = _mm512_load_si512(st.first_buffer), s1 = _mm512_load_si512(st.first_buffer + 16);
+      const __m512i lo16 = _mm512_set1_epi16(-127), hi16 = _mm512_set1_epi16(127), zero = _mm512_setzero_si512();
+      const int8_t *ow = out_layer.weights + size_t(rb) * OutLayer::PadInDim;   // [RES_DEPTH * 64]
+      __m512i oacc0 = zero, oacc1 = zero;
+      alignas(64) int32_t abuf[16];
+      // int32 [16] + [16] -> int16 [32] in order, saturating (exact after the +-127 clamps below)
+      const auto pack16 = [](__m512i x0, __m512i x1) {
+        return _mm512_inserti64x4(_mm512_castsi256_si512(_mm512_cvtsepi32_epi16(x0)), _mm512_cvtsepi32_epi16(x1), 1);
+      };
+      for (int i = 0; i < RES_DEPTH; ++i) {
+        const int32_t *bsq = ab + i * 2 * L2, *blin = bsq + L2;
+        const __m512i tq = pack16(_mm512_add_epi32(s0, _mm512_load_si512(bsq)), _mm512_add_epi32(s1, _mm512_load_si512(bsq + 16)));
+        const __m512i tl = pack16(_mm512_add_epi32(s0, _mm512_load_si512(blin)), _mm512_add_epi32(s1, _mm512_load_si512(blin + 16)));
+        const __m512i q = _mm512_min_epi16(_mm512_max_epi16(tq, lo16), hi16);
+        const __m512i sq = _mm512_min_epi16(_mm512_srai_epi16(_mm512_mullo_epi16(q, q), 7), hi16);
+        const __m512i lin = _mm512_min_epi16(_mm512_max_epi16(tl, zero), hi16);
+        const __m512i a = _mm512_inserti64x4(_mm512_castsi256_si512(_mm512_cvtepi16_epi8(sq)), _mm512_cvtepi16_epi8(lin), 1);
+        if constexpr (Out == 1) {
+          // output partial sum over this step's 64 activations
+          if (i & 1)
+            oacc1 = _mm512_dpbusd_epi32(oacc1, a, _mm512_load_si512(ow + i * 2 * L2));
+          else
+            oacc0 = _mm512_dpbusd_epi32(oacc0, a, _mm512_load_si512(ow + i * 2 * L2));
+        } else {
+          // several outputs (policy net): keep the activations for the output layer
+          _mm512_store_si512(st.res_vals + i * 2 * L2, a);
+        }
+        if (i < RES_DEPTH - 1) {
+          _mm512_store_si512(abuf, a);   // the 16 input groups, broadcast below
+          const size_t lb = size_t(i) * RES_NB + rb;
+          const int8_t *w = res_w + lb * 2 * L2 * L2;
+          __m512i a0 = _mm512_load_si512(res_b + lb * L2), a1 = _mm512_load_si512(res_b + lb * L2 + 16);
+          __m512i b0 = zero, b1 = zero, c0 = zero, c1 = zero, d0 = zero, d1 = zero;
+          for (int g = 0; g < 2 * L2 / 4; g += 4) {
+            const __m512i x0 = _mm512_set1_epi32(abuf[g]), x1 = _mm512_set1_epi32(abuf[g + 1]);
+            const __m512i x2 = _mm512_set1_epi32(abuf[g + 2]), x3 = _mm512_set1_epi32(abuf[g + 3]);
+            a0 = _mm512_dpbusd_epi32(a0, x0, _mm512_load_si512(w + (g * L2) * 4));
+            a1 = _mm512_dpbusd_epi32(a1, x0, _mm512_load_si512(w + (g * L2 + 16) * 4));
+            b0 = _mm512_dpbusd_epi32(b0, x1, _mm512_load_si512(w + ((g + 1) * L2) * 4));
+            b1 = _mm512_dpbusd_epi32(b1, x1, _mm512_load_si512(w + ((g + 1) * L2 + 16) * 4));
+            c0 = _mm512_dpbusd_epi32(c0, x2, _mm512_load_si512(w + ((g + 2) * L2) * 4));
+            c1 = _mm512_dpbusd_epi32(c1, x2, _mm512_load_si512(w + ((g + 2) * L2 + 16) * 4));
+            d0 = _mm512_dpbusd_epi32(d0, x3, _mm512_load_si512(w + ((g + 3) * L2) * 4));
+            d1 = _mm512_dpbusd_epi32(d1, x3, _mm512_load_si512(w + ((g + 3) * L2 + 16) * 4));
+          }
+          const __m512i sum0 = _mm512_add_epi32(_mm512_add_epi32(a0, b0), _mm512_add_epi32(c0, d0));
+          const __m512i sum1 = _mm512_add_epi32(_mm512_add_epi32(a1, b1), _mm512_add_epi32(c1, d1));
+          // state = (state + (sum >> 6)) >> 1
+          s0 = _mm512_srai_epi32(_mm512_add_epi32(s0, _mm512_srai_epi32(sum0, 6)), 1);
+          s1 = _mm512_srai_epi32(_mm512_add_epi32(s1, _mm512_srai_epi32(sum1, 6)), 1);
+        }
+      }
+      if constexpr (Out == 1) {
+        // output: (bias + sum) / 64, truncated (as QLayer)
+        const int32_t sum = out_layer.biases[rb] + _mm512_reduce_add_epi32(_mm512_add_epi32(oacc0, oacc1));
+        st.out_buffer[0] = sum / 64;
+        return st.out_buffer;
+      } else {
+        return out_layer.forward(st.res_vals, rb, st.out_buffer);
+      }
+    }
+#elif defined(__AVX2__) && !defined(DH_RES_PORTABLE)
+    if constexpr (L2 == 32) {
+      // AVX2 / AVX-VNNI (CheckerBoard DLL): the same steps as the AVX-512 kernel. The 32-value
+      // state lives in four registers of 8 int32; activations in 16-bit lanes (packs + a lane
+      // fix-up), bytes a = [sq(32) | lin(32)] in two registers; the dot products use
+      // Simd::m256_add_dpbusd_epi32 (vpdpbusd with AVX-VNNI, maddubs + madd otherwise: exact,
+      // the activations are in [0, 127]); the residual layer with 2 independent accumulator sets.
+      __m256i s[4];
+      for (int k = 0; k < 4; ++k)
+        s[k] = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(st.first_buffer + 8 * k));
+      const __m256i lo16 = _mm256_set1_epi16(-127), hi16 = _mm256_set1_epi16(127), zero = _mm256_setzero_si256();
+      const int8_t *ow = out_layer.weights + size_t(rb) * OutLayer::PadInDim;   // [RES_DEPTH * 64]
+      __m256i oacc0 = zero, oacc1 = zero;
+      alignas(32) int32_t abuf[2 * L2 / 4];
+      // int32 [8] + [8] -> int16 [16] in order (saturating; exact after the +-127 clamps below)
+      const auto pack16 = [](__m256i x0, __m256i x1) {
+        return _mm256_permute4x64_epi64(_mm256_packs_epi32(x0, x1), 0xD8);
+      };
+      // int16 [16] + [16] -> uint8 [32] in order (values in [0, 127])
+      const auto pack8 = [](__m256i x0, __m256i x1) {
+        return _mm256_permute4x64_epi64(_mm256_packus_epi16(x0, x1), 0xD8);
+      };
+      const auto ld = [](const void *p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p)); };
+      for (int i = 0; i < RES_DEPTH; ++i) {
+        const int32_t *bsq = ab + i * 2 * L2, *blin = bsq + L2;
+        __m256i sqv[2], linv[2];
+        for (int h = 0; h < 2; ++h) {
+          const __m256i tq = pack16(_mm256_add_epi32(s[2 * h], ld(bsq + 16 * h)),
+                                    _mm256_add_epi32(s[2 * h + 1], ld(bsq + 16 * h + 8)));
+          const __m256i tl = pack16(_mm256_add_epi32(s[2 * h], ld(blin + 16 * h)),
+                                    _mm256_add_epi32(s[2 * h + 1], ld(blin + 16 * h + 8)));
+          const __m256i q = _mm256_min_epi16(_mm256_max_epi16(tq, lo16), hi16);
+          sqv[h] = _mm256_min_epi16(_mm256_srai_epi16(_mm256_mullo_epi16(q, q), 7), hi16);
+          linv[h] = _mm256_min_epi16(_mm256_max_epi16(tl, zero), hi16);
+        }
+        const __m256i asq = pack8(sqv[0], sqv[1]), alin = pack8(linv[0], linv[1]);
+        if constexpr (Out == 1) {
+          // output partial sums over this step's 64 activations
+          Simd::m256_add_dpbusd_epi32(oacc0, asq, ld(ow + i * 2 * L2));
+          Simd::m256_add_dpbusd_epi32(oacc1, alin, ld(ow + i * 2 * L2 + L2));
+        } else {
+          // several outputs (policy net): keep the activations for the output layer
+          _mm256_store_si256(reinterpret_cast<__m256i *>(st.res_vals + i * 2 * L2), asq);
+          _mm256_store_si256(reinterpret_cast<__m256i *>(st.res_vals + i * 2 * L2 + L2), alin);
+        }
+        if (i < RES_DEPTH - 1) {
+          // the 16 input groups of 4 bytes, broadcast below
+          _mm256_store_si256(reinterpret_cast<__m256i *>(abuf), asq);
+          _mm256_store_si256(reinterpret_cast<__m256i *>(abuf + 8), alin);
+          const size_t lb = size_t(i) * RES_NB + rb;
+#if !defined(__AVXVNNI__) && !defined(__AVX512VNNI__)
+          if (res_pair_ok) {
+            // two groups per madd (overflow-free for this net, checked at load time)
+            const int8_t *w = res_wp + lb * 2 * L2 * L2;
+            const uint8_t *gp = res_gperm + lb * (2 * L2 / 4);
+            const __m256i ones = _mm256_set1_epi16(1);
+            __m256i e[4];
+            for (int k = 0; k < 4; ++k)
+              e[k] = ld(res_b + lb * L2 + 8 * k);
+            for (int g = 0; g < 2 * L2 / 4; g += 2) {
+              const __m256i x0 = _mm256_set1_epi32(abuf[gp[g]]), x1 = _mm256_set1_epi32(abuf[gp[g + 1]]);
+              for (int k = 0; k < 4; ++k) {
+                const __m256i t = _mm256_add_epi16(_mm256_maddubs_epi16(x0, ld(w + (g * L2 + 8 * k) * 4)),
+                                                   _mm256_maddubs_epi16(x1, ld(w + ((g + 1) * L2 + 8 * k) * 4)));
+                e[k] = _mm256_add_epi32(e[k], _mm256_madd_epi16(t, ones));
+              }
+            }
+            for (int k = 0; k < 4; ++k)
+              s[k] = _mm256_srai_epi32(_mm256_add_epi32(s[k], _mm256_srai_epi32(e[k], 6)), 1);
+            continue;
+          }
+#endif
+          const int8_t *w = res_w + lb * 2 * L2 * L2;
+          __m256i e[4], o[4];
+          for (int k = 0; k < 4; ++k) {
+            e[k] = ld(res_b + lb * L2 + 8 * k);
+            o[k] = zero;
+          }
+          for (int g = 0; g < 2 * L2 / 4; g += 2) {
+            const __m256i x0 = _mm256_set1_epi32(abuf[g]), x1 = _mm256_set1_epi32(abuf[g + 1]);
+            for (int k = 0; k < 4; ++k)
+              Simd::m256_add_dpbusd_epi32(e[k], x0, ld(w + (g * L2 + 8 * k) * 4));
+            for (int k = 0; k < 4; ++k)
+              Simd::m256_add_dpbusd_epi32(o[k], x1, ld(w + ((g + 1) * L2 + 8 * k) * 4));
+          }
+          // state = (state + (sum >> 6)) >> 1
+          for (int k = 0; k < 4; ++k)
+            s[k] = _mm256_srai_epi32(_mm256_add_epi32(s[k], _mm256_srai_epi32(_mm256_add_epi32(e[k], o[k]), 6)), 1);
+        }
+      }
+      if constexpr (Out == 1) {
+        // output: (bias + sum) / 64, truncated (as QLayer)
+        const int32_t sum = out_layer.biases[rb] + Simd::hsum_8x32(_mm256_add_epi32(oacc0, oacc1));
+        st.out_buffer[0] = sum / 64;
+        return st.out_buffer;
+      } else {
+        return out_layer.forward(st.res_vals, rb, st.out_buffer);
+      }
+    }
+#endif
+    // portable version (other widths; reference for the SIMD kernels)
+    int32_t state[L2];
+    for (int j = 0; j < L2; ++j)
+      state[j] = st.first_buffer[j];
+    for (int i = 0; i < RES_DEPTH; ++i) {
+      const int32_t *bsq = ab + i * 2 * L2;
+      const int32_t *blin = bsq + L2;
+      uint8_t *a = st.res_vals + i * 2 * L2;
+      for (int j = 0; j < L2; ++j) {
+        const int t = std::clamp(state[j] + bsq[j], -127, 127);
+        a[j] = static_cast<uint8_t>(std::min((t * t) >> 7, 127));
+        a[L2 + j] = static_cast<uint8_t>(std::clamp(state[j] + blin[j], 0, 127));
+      }
+      if (i < RES_DEPTH - 1) {
+        const size_t lb = size_t(i) * RES_NB + rb;
+        const int8_t *w = res_w + lb * 2 * L2 * L2;
+        const int32_t *b = res_b + lb * L2;
+        for (int o = 0; o < L2; ++o) {
+          int32_t sum = b[o];
+          for (int g = 0; g < 2 * L2 / 4; ++g)
+            for (int k = 0; k < 4; ++k)
+              sum += int32_t(a[4 * g + k]) * w[(g * L2 + o) * 4 + k];
+          state[o] = (state[o] + (sum >> 6)) >> 1;
+        }
+      }
+    }
+    return out_layer.forward(st.res_vals, rb, st.out_buffer);
+  }
   if constexpr (DUAL) {
     // [c, (c*c) >> 7]: the squared copy right behind the L2 clipped outputs (the second layer
     // reads 2*L2 bytes and writes its own output behind them)
@@ -623,8 +947,8 @@ int32_t *Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::compute_incre_forward_pass
   return output;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
-int Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::evaluate(State &st, Position pos,
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL, int RES, int RES_DEPTH>
+int Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL, RES, RES_DEPTH>::evaluate(State &st, Position pos,
                                                     int ply,
                                                     int shuffle) const {
 
@@ -633,9 +957,9 @@ int Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::evaluate(State &st, Position po
   return nnue;
 }
 
-template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL>
+template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL, int RES, int RES_DEPTH>
 int32_t *
-Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL>::get_raw_eval(State &st,
+Network<L1, L2, L3, Out, NUM_BUCKETS, DUAL, RES, RES_DEPTH>::get_raw_eval(State &st,
                                                     Position pos) const {
 
   return compute_incre_forward_pass(st, pos);

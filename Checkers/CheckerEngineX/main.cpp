@@ -360,7 +360,7 @@ int main(int argl, const char **argc) {
     network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
     netpack::load_packed(network, gnetworkData, gnetworkSize);
   }
-  if constexpr (POLICY_BUCKETS == EMBEDDED_BUCKETS) {
+  if constexpr (POLICY_EMBEDDED) {
     policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
     netpack::load_packed(policy, gpolicyData, gpolicySize);
   }
@@ -426,6 +426,12 @@ int main(int argl, const char **argc) {
     mlh_net.load_permutation(parser.as<std::string>("mlh_perm"));
     netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
   }
+  // --list_params: the tunable search parameters; needs no nets (experiment builds
+  // without an embedded net can list them without --value_file / --policy_file)
+  if (parser.has_option("list_params")) {
+    print_params(std::cout);
+    return 0;
+  }
   // check option: always use the int16 input-layer weights (see g_ft8_allowed)
   if (parser.has_option("ft16"))
     g_ft8_allowed = false;
@@ -439,7 +445,8 @@ int main(int argl, const char **argc) {
     network.load_bucket(parser.as<std::string>("value_file"));
   else if constexpr (!VALUE_EMBEDDED) {
     std::cerr << "this build's value net (" << VALUE_L1 << " wide, " << VALUE_BUCKETS
-              << " buckets" << (VALUE_DUAL ? ", dual activation" : "") << ") differs from the embedded one (2048, "
+              << " buckets" << (VALUE_DUAL ? ", dual activation" : "") << (VALUE_RES ? ", residual" : "")
+              << ") differs from the embedded one (2048, "
               << EMBEDDED_BUCKETS << "): give --value_file NET.quant" << std::endl;
     return 1;
   }
@@ -615,7 +622,7 @@ int main(int argl, const char **argc) {
     if (parser.has_option("policy_perm"))
       policy.load_permutation(parser.as<std::string>("policy_perm"));
     policy.load_bucket(parser.as<std::string>("policy_file"));
-  }  if constexpr (POLICY_BUCKETS != EMBEDDED_BUCKETS) {
+  }  if constexpr (!POLICY_EMBEDDED) {
     if (!parser.has_option("policy_file")) {
       std::cerr << "this build uses " << POLICY_BUCKETS << " policy-net buckets: the embedded "
                 << "policy net has " << EMBEDDED_BUCKETS << ", give --policy_file NET.quant" << std::endl;
@@ -891,11 +898,7 @@ int main(int argl, const char **argc) {
   }
   set_num_threads(num_threads);
 
-  // tunable search parameters: --list_params, --<NAME> <value>
-  if (parser.has_option("list_params")) {
-    print_params(std::cout);
-    return 0;
-  }
+  // tunable search parameters: --<NAME> <value> (--list_params is handled before the net checks)
   for (auto &p : tune_params()) {
     if (parser.has_option(p.name))
       set_param(p.name, parser.as<int>(p.name));
