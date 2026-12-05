@@ -26,6 +26,11 @@ const META = {
   "val/labeled_frac": ["labelled fraction", 4], "val/avg_moves": ["moves per position", 2],
   "val/mae_cp": ["MAE (cp)", 2, "low"], "val/sign_acc": ["sign accuracy", 4, "high"], "val/bias": ["bias", 4], "val/pred_mean": ["mean prediction", 4],
   "val/target_mean": ["mean target", 4], "val/value_acc": ["value accuracy (tie 10)", 4, "high"], "val/value_regret": ["value regret", 2, "low"],
+  "val/train_loss": ["training loss (epoch mean)", 4, "low"],
+  // --avg runs: the same metrics for the averaged weights
+  "val_ema/loss": ["EMA: validation loss", 4, "low"], "val_swa/loss": ["SWA: validation loss", 4, "low"],
+  "val_ema/value_regret": ["EMA: value regret", 2, "low"], "val_swa/value_regret": ["SWA: value regret", 2, "low"],
+  "val_ema/mae_cp": ["EMA: MAE (cp)", 2, "low"], "val_swa/mae_cp": ["SWA: MAE (cp)", 2, "low"],
 };
 const label = (t) => META[t]?.[0] || t.replace("val/", "");
 const digits = (t) => META[t]?.[1] ?? 4;

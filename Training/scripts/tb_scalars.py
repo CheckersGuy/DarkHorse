@@ -16,14 +16,15 @@ from tensorboard.backend.event_processing.event_accumulator import EventAccumula
 
 
 def series(d):
-    """{tag: {step: value}} of all val/ scalars of one run directory"""
+    """{tag: {step: value}} of all val/ scalars of one run directory (also val_ema/, val_swa/:
+    the averaged weights of --avg runs)"""
     out = {}
     for f in sorted(glob.glob(os.path.join(d, "**", "events.*"), recursive=True)):
         try:
             ea = EventAccumulator(f, size_guidance={"scalars": 0})
             ea.Reload()
             for t in ea.Tags()["scalars"]:
-                if t.startswith("val/"):
+                if t.startswith(("val/", "val_ema/", "val_swa/")):
                     out.setdefault(t, {}).update({e.step: e.value for e in ea.Scalars(t)})
         except Exception:
             continue
@@ -39,7 +40,10 @@ for d in args:
     s = series(d)
     name = os.path.basename(d.rstrip("/"))
     if full:
-        res[name] = {t: [[i, v] for i, (_, v) in enumerate(sorted(pts.items()))] for t, pts in s.items()}
+        # epoch of a step = its position among the val/loss steps (SWA only exists in later epochs)
+        epoch_of = {st: i for i, st in enumerate(sorted(s.get("val/loss", {})))}
+        res[name] = {t: [[epoch_of.get(st, i), v] for i, (st, v) in enumerate(sorted(pts.items()))]
+                     for t, pts in s.items()}
     else:
         loss = s.get("val/loss", {})
         extra = [s.get(t, {}) for t in ("val/mae_cp", "val/sign_acc", "val/value_acc", "val/value_regret", "val/bias")]

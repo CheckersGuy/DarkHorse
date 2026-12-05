@@ -472,7 +472,8 @@ def new_eval(f, q):
             raise Bad("this net is already queued for evaluation")
     val = data_file(f.get("val") or cat.DEFAULT_VAL, "validation data")
     name = re.sub(r"[^A-Za-z0-9_]", "_", os.path.basename(path)[:-6])[:40]
-    return dict(kind="eval", name=name, path=path, val=val, binary=os.path.basename(binary("MainEngine-avx512")),
+    exe = cat.eval_binary(path) or binary("MainEngine-avx512")   # residual policy nets: their build
+    return dict(kind="eval", name=name, path=path, val=val, binary=os.path.basename(exe),
                 scale=num(f.get("scale", 2.24), 0.1, 20, "policy scale", float), log=tool_log("eval", name))
 
 
