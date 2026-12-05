@@ -163,6 +163,10 @@ reads by default (DELETE_INPUTS=1) and checks the free disk space before the chu
     400: -0.1 +- 2.5).
   - Research report with further ideas (incl. an error-estimate output on the value net):
     `reports/Novel checkers search heuristics.md`.
+- **FAIL_LOW_MOVE (2026-12-05, removed):** a fail-low node stored the first move of its ordering (hash
+  move or the policy's top move) instead of no move, so a revisit tries it first and skips the policy net
+  if it cuts. Bench depth 16 -6 % nodes, but depth 18 +5.7 %, depth 20 +3.2 %; nps +1.9 %. SPRT 20 ms
+  [0,3]: **H0 -3.0 +- 4.2** (2,872 games). Code removed, bench 1444082.
 - Search tests 2026-12-01/02, all removed: history on the policy (stopped at -1.5 +- 5.1),
   correction history keyed by the value net's hidden layer (stopped at -3.9 +- 6.2; offline
   the key mostly measures eval size), LMR by searched policy mass (H0 -2.5 +- 3.9 with
@@ -186,7 +190,9 @@ reads by default (DELETE_INPUTS=1) and checks the free disk space before the chu
 
 ## Plan for the 4B value net (owner, 2026-12-03)
 
-`train_value.py --l1 2048 --ft8 --dual-act --max-epochs 15 --lr 5e-3 --schedule cosine --warmup 0.01`
+`train_value.py --l1 2048 --ft8 --dual-act --max-epochs 15 --lr 5e-3 --schedule cosine --warmup 0.01
+--avg --swa-start 0.8` (residual stack instead of --dual-act if its SPRT passes; --avg: EMA and SWA
+weights validated and exported per epoch, the best version is used)
 on the 4B rescored set (vrun/rescore/train.children.samples, copied to the Linux disk), validation
 on the run's new validation set (tablebase labels: not comparable with new.val). ~80 min per epoch,
 15 epochs ~20 h. The dual activation is kept although its 3-epoch SPRT was H0 (+0.9 +- 1.5): free at
@@ -194,6 +200,86 @@ run time, -2.3 % val loss. Engine: build `MainEngine-avx512-dual` (DH_VALUE_DUAL
 embedded, DH_VALUE_DUAL becomes the default (also for the CheckerBoard DLL). Then: permutation,
 NetPack (`.dhn`), SPRT vs the embedded net, VALUE_SCALE tune. Expected: +3..8 Elo from the data,
 +5 from 8 bits.
+
+**Epochs (owner, 2026-12-04):** the 4B value net stays at 15 epochs; more epochs on the same labels gain
+little (1B40: last 10 of 40 epochs < 1 %; policy 100M x 150 epochs only -1.2 % regret vs 8 epochs), better
+labels are the better use of GPU time. The rescoring engine for the second round uses the 4B value net
+(residual build, --value_file via DH_ENGINE_ARGS) and the EMBEDDED policy net (the residual policy net
+failed its SPRT, see below).
+
+**Residual policy net (2026-12-04/05, policy topic closed for now, owner):** `train_policy.py --ft8
+--residual --res-buckets 8 --avg --swa-start 0.8`, 40 epochs on the 1B set (~20 min/epoch). Epoch 39
+on new.val vs the embedded net: regret normal 22.01 / EMA 21.65 / SWA 21.67 vs 22.35 (-3.1 %), top-1
+tie10 0.8813 vs 0.8789, blunder 0.0789 vs 0.0809; same calibration (scale 2.24: pmax 0.573 vs 0.580,
+entropy 1.058 vs 1.047). POLICY_SCALE SPSA (600 it, 10 ms, r_end 0.02): no trend (223..251, end 223),
+kept 224. SPRT EMA_39 (`MainEngine-avx512-pres8`) vs embedded, 20 ms [0,3], mixed_40_100, 8-piece TB:
+**H0 -0.3 +- 2.6** (8,361 games). Not embedded. Repeated with tablebase search for both engines (the first run had none, by
+mistake): **H0 -2.0 +- 3.7** (4,166 games). Third policy net in a row with better offline metrics
+and no Elo (200M +1.6, 1B40 -9.2): offline policy metrics predict little at 20 ms. Not tried: SPSA of
+the policy-dependent search parameters (LMR_BASE/FACTOR/PROB_FLOOR, LMP_TAIL_*) with the new net.
+Net: `Networks/policy_res8_1B_998.5M-ema_39.quant`; build -pres8 kept. `--list_params` now works
+without nets (experiment builds), bench unchanged.
+**Afterwards (owner, 2026-12-03): rescore the same 4B positions with the final 4B net** (same node
+budget 2500,2500,1500,750, 9-piece tablebase; ~80 h), then train again. Before that, a cheap check on
+2M positions: old net / new net x normal / double budget against a 50k-node reference label, to
+confirm the new net improves the labels.
+
+**Residual value net (2026-12-03/04):** `train_value.py --residual` = first hidden layer 32, then 4 steps
+[min((clamp(s+bsq,-127,127))^2>>7,127), clamp(s+blin,0,127)] with three residual layers 64->32
+(s = (s + layer(a)) >> 1) and an output over all four activation pairs (after Stockfish's residual NNUE);
+engine `DH_VALUE_RES` (AVX-512 VNNI kernel, state in registers; portable fallback), bit-exact
+(`scripts/check_value_engine.py`, bucket-sensitive `scripts/check_buckets.py`). 3 epochs on 1B, 8 bit:
+val loss 0.007290 (-6.6 % vs 0.007806), SPRT vs the 8-bit reference **H1 +2.8 +- 2.2** (first, scalar
+version: -0.0 +- 2.4; speed -6.2 % idle). **Owner (2026-12-04): the residual part uses 8 buckets by piece
+count from now on** (`--res-buckets 8`, build -res8): val loss 0.007348 (EMA 0.007244, SWA 0.007280),
+about 900 KB less memory; its SPRT was stopped at +1.3 +- 2.3 (10,076 games). Bucket scheme M (1281,
+`scripts/bucket_search.py`, greedy on a per-bucket linear proxy: fewer pieces, material ahead, <= 10
+pieces, opponent on 14/6/9/17; proxy error 0.016902 vs 0.018187 for scheme B) was tested with it and
+stopped after ~95k steps: training loss 3-4 % WORSE than scheme B throughout. The proxy only modelled the
+small layers; the bucketed first hidden layer (2048 -> 32 per bucket) profits from B's square-occupancy
+split, while material/phase are already easy for the accumulator. Scheme B stays.
+Residual update without halving (`s + (sum >> 7)` instead of `(s + (sum >> 6)) >> 1`, 2026-12-05):
+implemented bit-exact, stopped by the owner after epoch 1 (val loss 0.0086 = reference, EMA 0.007993 vs
+0.008005), code removed. Also tested on the 8-bucket residual net (3 epochs, removed again): loss exponent 2.6 (worse on every
+metric, loss +4.8 %, regret +1.5 %), sigmoid scale 160 (a wash: loss +0.9 %, EMA regret 11.55 vs
+11.58), depth 6 (loss -0.3 %, SPRT vs depth 4 H0 -3.8 +- 4.5, 2,660 games; depth 8 therefore not
+run). `--res-depth` stays as an option (engine template parameter RES_DEPTH, default 4). The residual
+kernel was optimised (4 independent accumulators per 16 outputs, 16-bit activations, output summed
+alongside): with 8 buckets the residual part costs ~100 cycles more than the plain hidden layers.
+
+**To do (owner, 2026-12-03): optimise the builds for the CheckerBoard DLL.** The DLL runs the AVX2
+build; new net code (8-bit input layer, residual stack) is optimised for AVX-512 VNNI first, the AVX2
+paths are portable/plain code. Once the net structure for the 4B net is fixed: specialised AVX2
+kernels (vpdpbusd emulated with vpmaddubsw + vpmaddwd, state in registers), measured and checked
+bit-exact against the AVX-512 build, then the Dark DLL built and tested on Windows.
+
+**AVX2 kernels for the CheckerBoard DLL (2026-12-05):** residual value stack in AVX2 / AVX-VNNI
+(Network.h, `#elif defined(__AVX2__)`): state in four ymm registers, activations in 16-bit lanes,
+dot products via `Simd::m256_add_dpbusd_epi32` (vpdpbusd with AVX-VNNI). Plain AVX2 additionally
+uses a **pair path**: two input groups share one madd (maddubs int16 sums added first); exact only if
+no int16 lane can overflow, so at load time a pairing of the 16 groups is searched per layer/bucket
+(bound amax * sum|w| <= 32767, amax 126 squared / 127 linear) and the weights are stored in pair
+order (`res_wp`, `res_gperm`); without a valid pairing the one-group path is used (all trained res8
+nets: valid pairing found; adjacent pairs alone would overflow: worst 34,163). Env `DH_RES_NO_PAIR=1`
+forces the one-group path, `DH_RES_PAIR_STATS=1` prints the choice. Builds `MainEngine-res8` (AVX2),
+`MainEngine-vnni-res8`, `MainEngine-res8-portable` (DH_RES_PORTABLE, plain C++ reference).
+Checks: bench nodes identical across AVX-512 / VNNI / AVX2 / portable (1,581,360 with
+value2048_res8_ft8_998.5M_2; 1,433,542 with the SWA net); raw evals of 2M validation positions
+identical AVX2 vs AVX-512. Speed (interleaved A/B medians, machine loaded by rescoring): AVX2 kernel
+vs portable +43 %, pair path vs one group +3.6 %, AVX-VNNI vs AVX2 +4..5 %; residual net vs the plain
+8-bit net: AVX2 -2.1 %, AVX-512 -1.9 % (the residual part now costs the same on both). AVX2 int8 vs
+int16 input layer: +3.4 % (8 instead of 16 accumulator registers: no difference, not kept). Still to
+do for the DLL: make DH_VALUE_RES=8 (and ft8) the default once the 4B net is embedded, build `Dark`
+on Windows and test there.
+
+**Hardest 11-man ballots (2026-12-05):** `scripts/ballot_check.py` = Ed Gilbert's top 10 by difficulty
+(edgilbert.org, 11-man_difficulty_ratings_by_value.htm): static eval + 100 ms search from Black's view,
+forced moves played first; reference values of the embedded nets in the script header. DarkHorse agrees
+with Gilbert on the better side in all 10; the static eval is usually much too cautious (search ~2x), except
+1391 (static +148, search +59). More singular extensions (only as options: SE_MIN_DEPTH 4, SE_MARGIN_X16
+16, SE_DOUBLE_MARGIN 12) made 6 of 9 scores more extreme, 1-4 plies less depth, 2 best moves changed
+(374, 2093); 100 ms noise ~+-15. **To do (owner): repeat with the 4B value net** (`-- --value_file ...`
+with the residual build) and compare.
 
 ## 8-bit input layer and engine speed (2026-12-02)
 
