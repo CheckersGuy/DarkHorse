@@ -59,7 +59,7 @@ INCBIN(network, "value2048_1B40.dhn");
 INCBIN(network_perm, "value2048_1B40.perm"); // neuron permutation (sparsity)
 INCBIN(policy, "policy_500M_40ep.dhn");
 INCBIN(policy_perm, "policy_500M_40ep.perm"); // neuron permutation (sparsity)
-extern "C" int getmove(int board[8][8], int color, double maxtime,
+extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
                        char str[1024], int *playnow, int info, int moreinfo,
                        struct CBmove *move) {
 #if defined(__AVX512BW__)
@@ -240,7 +240,7 @@ extern "C" int getmove(int board[8][8], int color, double maxtime,
   return CB_UNKNOWN;
 }
 
-int enginecommand(char str[256], char reply[1024]) {
+extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
   const int REPLY_MAX = 1024;
   char command[256], param1[256], param2[256];
   char *stopstring;

@@ -65,15 +65,23 @@ constexpr std::array<size_t, 32> To64 = get_lut1<32>([](size_t index) {
   return ((row & 1) == 0) ? 2 * index + 1 : 2 * index;
 });
 
-extern "C" int getmove(int board[8][8], int color, double maxtime,
-                       char str[1024], int *playnow, int info, int moreinfo,
-                       struct CBmove *move);
+// The DLL exports exactly the functions CheckerBoard calls. Without an explicit export, MinGW
+// exports every symbol, which fails with LTO for some lambda instantiations ("symbol wrong type").
+#ifdef _WIN32
+#define DH_EXPORT __declspec(dllexport)
+#else
+#define DH_EXPORT
+#endif
+
+extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
+                                 char str[1024], int *playnow, int info, int moreinfo,
+                                 struct CBmove *move);
 
 // extern"C" unsigned int CB_GETGAMETYPE();	/* return GT_ENGLISH,
 // GT_ITALIAN, ... */
 //  INT (WINAPI *CB_ISLEGAL)(Board8x8 board, int color, int from, int to, CBmove
 //  *move);
-extern "C" int enginecommand(char command[256], char reply[1024]);
+extern "C" DH_EXPORT int enginecommand(char command[256], char reply[1024]);
 
 inline void numbertocoors(int number, int *x, int *y, int gametype) {
   switch (gametype) {
