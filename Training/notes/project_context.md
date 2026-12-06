@@ -325,6 +325,22 @@ with the residual build) and compare.
   only ~10 % less memory traffic per update (the whole accumulator is read and written anyway),
   ~1 % speed, plus extra cache footprint for per-ply accumulators: not worth the complexity.
 
+## Training on a rented RTX 5090 and the data loader (2026-12-06)
+
+- Vast.ai RTX 5090 (EPYC 9754, ~61 usable cores, PyTorch 2.9.0+cu128, our wheel cp312 works there), value net
+  2048/ft8/res8 on a 100M subset: **~405 steps/s at batch 8192 (3.3M pos/s, GPU 87 %)**, **~277 steps/s at 16384
+  (4.5M pos/s, GPU 93 %)**; the PC (3060 Ti, rescoring running) does 64-86 steps/s = ~4.7x / ~6.5x. 4B value net,
+  15 epochs: ~5 h at 8k on a 5090 instead of ~20 h. Batch 16k needs a quality test first (LR 7e-3 = sqrt scaling).
+- Loader (PolicyBatchProvider, PC busy with rescoring): fill_compact 0.48 ms per batch within a shuffle buffer,
+  0.82 ms (~1,200 batches/s) over several 5M buffers incl. waits for the next buffer; fill_value 0.10 ms. The 2.6 ms
+  in the November notes is outdated. A parallel fill (copy the batch's records, rayon over chunks, bit-identical) was
+  SLOWER (0.7-0.9 ms compact, 0.3-0.6 ms value: the copy and thread coordination cost more than the cheap decode)
+  and was reverted. The loader is not the limit on a 5090, also not for policy data.
+- Prefetch: the background thread now prepares 2 shuffle buffers ahead (`DH_PREFETCH_BUFFERS`, default 2;
+  was 1), bit-identical batches. Full speed 1,121 -> 1,281 policy batches/s, longest wait 449 -> 322 ms; at a
+  5090-like pace (2.5 ms per step) no difference (307 vs 309 batches/s). Costs one more buffer of RAM
+  (~300 MB for policy files). Installed in ~/training; backup of the old wheel: Rust/wheels/*before-prefetch2.whl.bak.
+
 ## Opening book (drop-out expansion, 2026-11-30)
 
 - Generator `cmake-build-debug/BookGen` (`Training/BookGen.cpp`), run from `cmake-build-debug/`:
