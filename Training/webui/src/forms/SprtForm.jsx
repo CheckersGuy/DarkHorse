@@ -13,7 +13,7 @@ export const PRESETS = {
   stage2: { label: "stage 2 [0, 2], 20 ms", mode: "time", time: 20, elo0: 0, elo1: 2 },
   nodes: { label: "value net [0, 3], 6000 nodes", mode: "nodes", nodes: 6000, elo0: 0, elo1: 3 },
 };
-const DEF = { name: "", binary: "MainEngine-avx512", mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_40_100.book", start_at: "", opts1: "", opts2: "", from_spsa: "", spsa_name: "", spsa_done: false };
+const DEF = { name: "", binary: "MainEngine-avx512", mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_40_100.book", start_at: "", opts1: "", opts2: "", engine_tb: "on", from_spsa: "", spsa_name: "", spsa_done: false };
 const presetOf = (v) => Object.keys(PRESETS).find((k) => Object.entries(PRESETS[k]).every(([f, x]) => f === "label" || String(v[f]) === String(x))) || "custom";
 
 export function fromJob(j) {
@@ -57,6 +57,7 @@ export default function SprtForm({ c, st, prefill, editId, nonce, onDone }) {
           <Field label="book" wide><SelF v={v} set={set} k="book" size="sm" options={(c.books || []).map((b) => ({ value: b, label: b.replace(".book", "") }))} /></Field>
           <Field label="engine 1 options" wide><TextF v={v} set={set} k="opts1" placeholder={v.from_spsa ? "optional extra options on top of the tuned values" : "the change under test, e.g. SE_MARGIN_X16=16 FORCING_LMP=1"} /></Field>
           <Field label="engine 2 options" wide><TextF v={v} set={set} k="opts2" placeholder="usually empty = defaults" /></Field>
+          <Field label="engine tablebase" wide><SelF v={v} set={set} k="engine_tb" size="sm" options={[{ value: "on", label: "both engines search with the 8-piece database (standard)" }, { value: "off", label: "off: engines without database search" }]} /></Field>
           <Field label="start at" wide><StartAt v={v} set={set} st={st} kind="sprt" /></Field>
         </FormGrid>
         <div className="mt-5 flex items-center justify-between gap-3">

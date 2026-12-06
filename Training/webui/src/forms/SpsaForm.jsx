@@ -8,7 +8,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Lightbulb, RotateCcw } from "lucide-react";
 import { FormGrid, Field, TextF, NumF, SelF, startAtToEpoch, StartAt, buildOptions } from "./FormKit";
 
-const DEF = { name: "", binary: "MainEngine-avx512", iterations: 3000, time: 10, threads: 14, book: "mixed_40_100.book", start_from: "", start_at: "", extra: "" };
+const DEF = { name: "", binary: "MainEngine-avx512", iterations: 3000, time: 10, threads: 14, book: "mixed_40_100.book", start_from: "", start_at: "", extra: "", engine_tb: "on" };
 export const fromJob = (j) => ({ ...DEF, ...j, extra: (j.extra || []).join(" "), only: j.only || [], start_at: "" });
 
 export default function SpsaForm({ c, st, prefill, editId, nonce, onDone }) {
@@ -55,6 +55,7 @@ export default function SpsaForm({ c, st, prefill, editId, nonce, onDone }) {
           <Field label="book" wide><SelF v={v} set={set} k="book" size="sm" options={(c.books || []).map((b) => ({ value: b, label: b.replace(".book", "") }))} /></Field>
           <Field label="start from" wide><SelF v={v} set={set} k="start_from" size="sm" options={[{ value: "", label: "engine defaults" }, ...(c.spsa_states || []).map((x) => ({ value: x, label: x.replace("_state.json", "") }))]} /></Field>
           <Field label="fixed options" wide><TextF v={v} set={set} k="extra" placeholder="both sides, e.g. POLICY_SCALE_X100=224" /></Field>
+          <Field label="engine tablebase" wide><SelF v={v} set={set} k="engine_tb" size="sm" options={[{ value: "on", label: "both engines search with the 8-piece database (standard)" }, { value: "off", label: "off: engines without database search" }]} /></Field>
           <Field label="start at" wide><StartAt v={v} set={set} st={st} kind="spsa" /></Field>
         </FormGrid>
         <div className="mb-2 mt-5 flex flex-wrap items-center justify-between gap-2.5">

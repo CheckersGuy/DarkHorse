@@ -188,6 +188,27 @@ ADJ_DEFAULT = "shadow"
 TB_PATH = os.path.join(TRAIN, "TableBases", "kr_wld8")
 TB_FLAGS = ["--tb_path", TB_PATH, "--tb_pieces", "8"]
 TB_DEFAULT = "on"
+# Tablebase SEARCH of both engines (MainEngine --tb_path; the CheckerBoard setup, standard since
+# 2026-12-02): added to both engines' options at start unless already given. Jobs without the
+# field (queued before 2026-12-05) keep their options as they are.
+ENGINE_TB_OPTS = [f"tb_path={TB_PATH}", "tb_pieces=8", "tb_cache=32"]
+
+
+def with_engine_tb(opts, on):
+    """the options plus the engines' tablebase search (if on and not given already)"""
+    opts = list(opts or [])
+    if on and not any(o.startswith("tb_path=") for o in opts):
+        opts += ENGINE_TB_OPTS
+    return opts
+
+
+def engine_tb_field(f):
+    v = f.get("engine_tb") or "on"
+    if v not in ("on", "off"):
+        raise Bad("engine tablebase: on or off")
+    if v == "on" and not os.path.isdir(TB_PATH):
+        raise Bad(f"tablebase files missing in {TB_PATH} (engine tablebase: off to run without)")
+    return v
 
 
 def new_sprt(f, q):
@@ -221,6 +242,7 @@ def new_sprt(f, q):
     j["adj"] = f.get("adj") or ADJ_DEFAULT
     if j["adj"] not in ("off", "shadow", "on"):
         raise Bad("adj: off, shadow or on")
+    j["engine_tb"] = engine_tb_field(f)
     j["tb"] = f.get("tb") or TB_DEFAULT
     if j["tb"] not in ("off", "shadow", "on"):
         raise Bad("tb: off, shadow or on")
@@ -322,6 +344,7 @@ def new_spsa(f, q):
              book=book(f.get("book")), extra=opts(f.get("extra"), "fixed options"),
              only=only, start_from=start_from,
              r_end=num(f.get("r_end"), 0.0001, 0.5, "r_end", float) if f.get("r_end") not in (None, "") else None)
+    j["engine_tb"] = engine_tb_field(f)
     j["tb"] = f.get("tb") or TB_DEFAULT
     if j["tb"] not in ("off", "on"):
         raise Bad("tb: off or on")
@@ -812,10 +835,12 @@ def command(j):
             cmd += ADJ_FLAGS + (["--adj_draw_shadow"] if j["adj"] == "shadow" else [])
         if j.get("tb", "off") != "off":
             cmd += TB_FLAGS + (["--tb_shadow"] if j["tb"] == "shadow" else [])
-        if j["opts1"]:
-            cmd += ["--opts1"] + j["opts1"]
-        if j["opts2"]:
-            cmd += ["--opts2"] + j["opts2"]
+        etb = j.get("engine_tb") == "on"
+        o1, o2 = with_engine_tb(j["opts1"], etb), with_engine_tb(j["opts2"], etb)
+        if o1:
+            cmd += ["--opts1"] + o1
+        if o2:
+            cmd += ["--opts2"] + o2
         if j.get("engine1") and not os.path.exists(os.path.join(ENGINES, j["engine1"])):
             # engine 1's bucket-scheme build did not exist at queue time: build and copy it first
             b, e1 = shlex.quote(j["engine1_build"]), shlex.quote(os.path.join(ENGINES, j["engine1"]))
@@ -826,8 +851,9 @@ def command(j):
            "--time", str(j["time"]), "--threads", str(j["threads"]), "--book", "../Training/Positions/" + j["book"],
            "--state", os.path.relpath(j["state_file"], ROOT), "--log", os.path.relpath(j["log_file"], ROOT)]
     cmd += ["--tb-path", TB_PATH if j.get("tb", "off") == "on" else "none"]
-    if j["extra"]:
-        cmd += ["--extra"] + j["extra"]
+    extra = with_engine_tb(j["extra"], j.get("engine_tb") == "on")
+    if extra:
+        cmd += ["--extra"] + extra
     if j["only"]:
         cmd += ["--only", ",".join(j["only"])]
     if j["start_from"]:
