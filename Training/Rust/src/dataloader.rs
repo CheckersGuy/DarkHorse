@@ -117,7 +117,11 @@ impl PolicyDataLoader {
         let limited = num_samples < header_count;
         let capa = std::cmp::min(num_samples as usize, capacity);
         // rendezvous channel: at most one finished buffer waits besides the one in use
-        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        // shuffle buffers prepared ahead of the one in use: the thread blocks once this many
+        // finished buffers wait (DH_PREFETCH_BUFFERS, default 2: smooths slow reads; each
+        // costs one buffer of RAM). Same buffers in the same order as with 1.
+        let ahead = std::env::var("DH_PREFETCH_BUFFERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel(ahead - 1);
         std::thread::spawn(move || {
             let mut rng = StdRng::from_rng(thread_rng()).unwrap();
             let mut pos = POLICY_HEADER_BYTES; // byte offset of the next record

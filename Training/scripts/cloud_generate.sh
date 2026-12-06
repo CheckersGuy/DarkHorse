@@ -79,6 +79,9 @@ log "book $BOOK: $(wc -l < "$BOOK") openings"
 # if a dedup is interrupted, the positions of its already deleted pieces are lost, and
 # the next round simply generates more pieces for the deficit.
 PIECE=${GEN_PIECE_POS:-$(( ${GEN_PIECE_M:-50} * 1000000 ))}
+# a target below one piece: one piece of the target size (the dedup removes a few, the next
+# round fills the deficit), not a whole default piece
+[ "$TOTAL" -lt "$PIECE" ] && PIECE=$TOTAL
 mkdir -p "$PIECES"
 TF=$PIECES/pieces.target
 OPENING_STATE=${OPENING_STATE:-$PIECES/next_opening}   # position in the opening book
