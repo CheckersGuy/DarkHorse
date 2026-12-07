@@ -244,9 +244,9 @@ export function PastTrainings() {
     { accessorKey: "kind", header: "net", meta: { align: "left" } },
     { accessorKey: "epochs", header: "epochs" },
     { id: "best", header: "best (common validation set)", accessorFn: (r) => r.key ?? 1e9, sortDescFirst: false,
-      cell: (c) => { const r = c.row.original; if (!r.best) return <span className="text-muted-foreground">waiting for evaluation</span>;
-        return r.kind === "policy" ? <>regret <b>{r.best.eval.regret.toFixed(2)}</b> <span className="text-muted-foreground">(epoch {r.best.epoch})</span></>
-          : <>loss <b>{r.best.eval.loss.toFixed(5)}</b> <span className="text-muted-foreground">(epoch {r.best.epoch})</span></>; } },
+      cell: (c) => { const r = c.row.original; if (!r.best) return <span className="text-muted-foreground">{data?.auto_eval?.unavailable ? "not evaluated here (see the training's validation)" : "waiting for evaluation"}</span>;
+        return r.kind === "policy" ? <>regret <b>{r.best.eval.regret?.toFixed(2) ?? "–"}</b> <span className="text-muted-foreground">(epoch {r.best.epoch}{r.best.eval_src ? `, ${r.best.eval_src}` : ""})</span></>
+          : <>loss <b>{r.best.eval.loss.toFixed(5)}</b> <span className="text-muted-foreground">(epoch {r.best.epoch}{r.best.eval_src ? `, ${r.best.eval_src}` : ""})</span></>; } },
     { accessorKey: "mtime", header: "last epoch", cell: (c) => <span className="text-muted-foreground">{shortDate(c.getValue())}</span> },
   ];
   return (

@@ -13,7 +13,7 @@ import { Choice } from "@/components/ui/choice";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Bar } from "@/components/ui/progress";
 import { Pill } from "@/components/common";
-import Board, { parseFen } from "./Board";
+import Board, { parseFen, THEMES } from "./Board";
 
 // ---------------------------------------------------------------- helpers
 async function api(path, body) {
@@ -53,6 +53,9 @@ export default function EngineTab() {
   // default: Black at the bottom (as in CheckerBoard); the choice is remembered
   const [flip, setFlipRaw] = useState(() => { try { return localStorage.getItem("dh-board-flip") !== "0"; } catch { return true; } });
   const setFlip = (x) => { setFlipRaw(x); try { localStorage.setItem("dh-board-flip", x ? "1" : "0"); } catch {} };
+  // board design (remembered per browser)
+  const [boardTheme, setThemeRaw] = useState(() => { try { return localStorage.getItem("dh-board-theme") || "garden"; } catch { return "garden"; } });
+  const setBoardTheme = (x) => { setThemeRaw(x); try { localStorage.setItem("dh-board-theme", x); } catch {} };
   const [sel, setSel] = useState(null);
   const [tool, setTool] = useState("policy");
   const [edit, setEdit] = useState(null);           // board being edited {side, board}
@@ -108,11 +111,19 @@ export default function EngineTab() {
   }, [fen, nets, edit, anaGet, anaTry]);
 
   // play a move from the shown position (keeps the rest of the line when it is the line's next move)
-  const play = useCallback(async (mv) => {
+  // childFen (the analysis' position after the move, if known): shown at once, the server's replay
+  // confirms it in the background and only replaces the line if it differs
+  const play = useCallback(async (mv, childFen) => {
     const norm = mv.replace(/x/g, "-");
     if (line.moves[cur] && line.moves[cur] === norm) { setCur(cur + 1); return; }
-    const r = await api("/api/engine/replay", { fen: line.fen, moves: [...line.moves.slice(0, cur), norm] });
-    if (r) { setLine({ ...line, ...r, label: line.label }); setCur(cur + 1); setGame(null); }
+    const moves = [...line.moves.slice(0, cur), norm];
+    if (childFen) {
+      setLine({ ...line, moves, fens: [...line.fens.slice(0, cur + 1), childFen] }); setCur(cur + 1); setGame(null);
+    }
+    const r = await api("/api/engine/replay", { fen: line.fen, moves });
+    if (!r) { if (childFen) { setLine(line); setCur(cur); } return; }   // refused: back to the line before
+    if (childFen && r.fens?.[cur + 1] === childFen) return;               // as shown already
+    setLine({ ...line, ...r, label: line.label }); setCur(cur + 1); setGame(null);
   }, [line, cur]);
   // play mode: the nets answer when it is their turn (only at the end of the line);
   // one request per position, and its answer is only played if that position is still shown
@@ -162,7 +173,7 @@ export default function EngineTab() {
       return;
     }
     const moves = ana?.moves || [];
-    if (sel && moves.some((m) => m.from === sel && m.to === q)) { const m = moves.find((x) => x.from === sel && x.to === q); setSel(null); play(`${m.from}-${m.to}`); return; }
+    if (sel && moves.some((m) => m.from === sel && m.to === q)) { const m = moves.find((x) => x.from === sel && x.to === q); setSel(null); play(`${m.from}-${m.to}`, m.child_fen); return; }
     setSel(moves.some((m) => m.from === q) ? q : null);
   };
 
@@ -223,6 +234,8 @@ export default function EngineTab() {
               })()}
             </div>
             <div className="flex shrink-0 gap-1">
+              <NativeSelect title="board design" aria-label="board design" className="h-9 w-auto py-0 text-[13px]" value={boardTheme} onChange={(e) => setBoardTheme(e.target.value)}
+                options={THEMES.map((t) => ({ value: t.id, label: t.label }))} />
               <Button size="icon" variant="outline" title="flip the board" onClick={() => setFlip(!flip)}><FlipVertical2 className="h-4 w-4" /></Button>
               <Button size="icon" variant={edit ? "default" : "outline"} title="edit the position" onClick={() => setEdit(edit ? null : { ...parseFen(fen) })}><Pencil className="h-4 w-4" /></Button>
               <Button size="icon" variant="outline" title="start position" onClick={() => loadGame({ fen: START, moves: [], fens: [START] }, "start position")}><RotateCcw className="h-4 w-4" /></Button>
@@ -230,7 +243,7 @@ export default function EngineTab() {
           </div>
           <div className="flex justify-center">
             <Board fen={shownFen} flip={flip} selected={sel} targets={sel ? (ana?.moves || []).filter((m) => m.from === sel).map((m) => m.to) : []}
-              lastMove={edit ? null : lastMove} arrows={edit ? [] : arrows} onSquare={onSquare} editing={!!edit} />
+              lastMove={edit ? null : lastMove} arrows={edit ? [] : arrows} onSquare={onSquare} editing={!!edit} theme={boardTheme} />
           </div>
           {edit ? (
             <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -379,7 +392,7 @@ function PolicyPanel({ ana, ana2, info, nets, setNets, play, repeats = () => [] 
               {moves.map((m) => {
                 const v = vp[key(m)], showP = dist !== "value", showV = dist !== "policy";
                 return (
-                  <button key={m.move} onClick={() => play(key(m))} className="grid w-full grid-cols-[4.5rem_1fr_4.8rem_6.5rem_5.5rem] items-center gap-3 rounded-md max-md:min-h-[44px] max-md:grid-cols-[3.4rem_minmax(48px,1fr)_3.6rem_4.9rem_auto] max-md:gap-2 px-2 py-1 text-left text-[13.5px] tnum hover:bg-muted" title="play this move">
+                  <button key={m.move} onClick={() => play(key(m), m.child_fen)} className="grid w-full grid-cols-[4.5rem_1fr_4.8rem_6.5rem_5.5rem] items-center gap-3 rounded-md max-md:min-h-[44px] max-md:grid-cols-[3.4rem_minmax(48px,1fr)_3.6rem_4.9rem_auto] max-md:gap-2 px-2 py-1 text-left text-[13.5px] tnum hover:bg-muted" title="play this move">
                     <span className="font-mono font-semibold">{m.move}</span>
                     <span className="relative h-4">
                       {showP && <span className={cn("absolute left-0 rounded-sm grad", showV ? "inset-y-0 bottom-[7px]" : "inset-y-0")} style={{ width: `${Math.max(0.5, 100 * (m.prob ?? 0))}%` }} />}

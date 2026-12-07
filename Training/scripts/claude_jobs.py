@@ -23,7 +23,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dh_catalog as cat  # noqa: E402
 
-ROOT = "/home/leaguerobin/DarkHorse"
+ROOT = os.environ.get("DH_ROOT", "/home/leaguerobin/DarkHorse")   # DH_ROOT: e.g. a rented GPU machine
 TRAIN = os.path.join(ROOT, "Training")
 TYPES = os.path.join(ROOT, "Checkers", "CheckerEngineX", "types.h")
 BUILD = os.path.join(ROOT, "cmake-build-debug")

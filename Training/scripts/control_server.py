@@ -46,7 +46,7 @@ import dh_catalog as cat
 import engine_tab as et
 import claude_jobs as cj  # noqa: E402
 
-ROOT = "/home/leaguerobin/DarkHorse"
+ROOT = os.environ.get("DH_ROOT", "/home/leaguerobin/DarkHorse")   # DH_ROOT: e.g. a rented GPU machine
 TRAIN = os.path.join(ROOT, "Training")
 REMOTE_CFG = os.path.join(TRAIN, "remote_access.json")   # phone access via tailscale serve (not in git)
 _remote_lock = threading.Lock()
@@ -60,7 +60,7 @@ RUN_DIR_FOR_LOGS = "/mnt/c/TrainingData/vrun"     # set from --run-dir at startu
 PAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_status.html")
 LOCAL_RUN = os.path.join(TRAIN, "scripts", "local_run.sh")
 BINARIES = ["MainEngine-avx512", "MainEngine-vnni", "MainEngine"]
-PYTHON = "/home/leaguerobin/training/bin/python"  # training venv
+PYTHON = os.environ.get("DH_PYTHON", "/home/leaguerobin/training/bin/python")  # training venv
 # training data: the Linux disk first (reading from /mnt/c is limited to ~80 MB/s, which
 # capped small-net trainings at ~1.2M positions/s); the Windows copy stays selectable
 DATA_DIRS = [os.path.join(ROOT, "TrainingData"), "/mnt/c/TrainingData", TRAIN]
@@ -218,7 +218,7 @@ def new_sprt(f, q):
     if mode not in ("time", "nodes"):
         raise Bad("mode: time or nodes")
     lo = num(f.get("elo0", 0), -20, 20, "elo0", float)
-    hi = num(f.get("elo1", 3), -20, 20, "elo1", float)
+    hi = num(f.get("elo1", 2), -20, 20, "elo1", float)
     if hi <= lo:
         raise Bad("elo1 must be larger than elo0")
     from_spsa = spsa_state_path(f.get("from_spsa")) if f.get("from_spsa") else None
@@ -415,6 +415,44 @@ def data_file(v, what):
     return v
 
 
+# extra options of a training job (training form, "extra options"): flag -> value type (None = no value)
+TRAIN_EXTRA = {"--ft8": None, "--residual": None, "--res-buckets": int, "--res-depth": int, "--avg": None,
+               "--swa-start": float, "--ema-half": int, "--batch-size": int, "--limit-val-batches": int,
+               "--dual-act": None, "--optimizer": ("rangerlite", "radam", "adamw"), "--weight-decay": float,
+               "--min-pieces": int, "--low-keep": float}
+
+
+def train_extra(text):
+    """the whitelisted extra training options as an argv list (values checked)"""
+    toks = shlex.split(text or "")
+    out, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t not in TRAIN_EXTRA:
+            raise Bad(f"extra options: {t} is not allowed (allowed: {' '.join(TRAIN_EXTRA)})")
+        out.append(t)
+        typ = TRAIN_EXTRA[t]
+        if isinstance(typ, tuple):   # a choice
+            if i + 1 >= len(toks) or toks[i + 1] not in typ:
+                raise Bad(f"extra options: {t} must be one of {', '.join(typ)}")
+            out.append(toks[i + 1])
+            i += 2
+            continue
+        if typ is not None:
+            if i + 1 >= len(toks):
+                raise Bad(f"extra options: {t} needs a value")
+            try:
+                v = typ(toks[i + 1])
+            except ValueError:
+                raise Bad(f"extra options: {t} {toks[i + 1]}: not a number")
+            if v < 0 or (v == 0 and t != "--weight-decay"):
+                raise Bad(f"extra options: {t} must be positive")
+            out.append(str(v))
+            i += 1
+        i += 1
+    return out
+
+
 def new_train(f, q):
     name = (f.get("name") or "").strip()
     if f.get("resume"):
@@ -461,12 +499,12 @@ def new_train(f, q):
              lr=num(f.get("lr", 5e-3), 1e-6, 1.0, "learning rate", float), schedule=sched,
              warmup=num(f.get("warmup", 0.01), 0, 0.5, "warm-up", float),
              train_limit=num(f.get("train_limit") or 0, 0, 10**12, "positions"),
-             buckets=int(f.get("buckets") or 128))
+             buckets=int(f.get("buckets") or 128), extra=train_extra(f.get("extra")))
     if j["buckets"] not in (1, 12, 32, 36, 128, 2561, 2562, 512):
         raise Bad("network architecture: unknown bucket scheme")
     ts = f.get("then_sprt")
     if ts:  # after the training: SPRT of the best epoch against the embedded net
-        lo, hi = num(ts.get("elo0", 0), -20, 20, "elo0", float), num(ts.get("elo1", 3), -20, 20, "elo1", float)
+        lo, hi = num(ts.get("elo0", 0), -20, 20, "elo0", float), num(ts.get("elo1", 2), -20, 20, "elo1", float)
         if hi <= lo:
             raise Bad("SPRT bounds: elo1 must be larger than elo0")
         j["then_sprt"] = dict(elo0=lo, elo1=hi, book=book(ts.get("book") or "mixed_40_100.book"),
@@ -821,6 +859,7 @@ def command(j):
             cmd += ["--train-limit", str(j["train_limit"])]
         if j.get("buckets", 128) != 128:
             cmd += ["--buckets", str(j["buckets"])]
+        cmd += j.get("extra") or []     # whitelisted (train_extra), e.g. --ft8 --residual --res-buckets 8 --avg
         if j["resume"]:
             cmd += ["--resume"]
         return cmd, TRAIN
@@ -1449,6 +1488,10 @@ class Handler(BaseHTTPRequestHandler):
         rel = os.path.normpath(path.lstrip("/")) if path not in ("", "/") else "index.html"
         full = os.path.realpath(os.path.join(WEBUI, rel))
         if not full.startswith(os.path.realpath(WEBUI)) or not os.path.isfile(full):
+            if rel.startswith("assets" + os.sep):
+                # a missing build file (e.g. an old page after a rebuild asks for a renamed chunk):
+                # 404, not index.html, so the browser reports a load error instead of HTML-as-JS
+                return self.send(404, '{"error": "not found"}')
             full = os.path.join(WEBUI, "index.html")
         if not os.path.isfile(full):
             return self.send(200, open(PAGE, "rb").read(), "text/html")  # not built yet: classic page

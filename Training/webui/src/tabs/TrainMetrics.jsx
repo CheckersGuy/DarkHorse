@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueries } from "@tanstack/react-query";
 import { cn } from "@/lib/utils";
 import { Card, CardTitle } from "@/components/ui/card";
 import { LineChartBox } from "@/components/charts";
@@ -66,6 +66,19 @@ export default function TrainMetrics({ run, epochsDone = 0 }) {
     // no data yet (server restarting, log being read, request failed): ask again after 5 s
     enabled: !!run, refetchInterval: (q) => (q.state.data?.loading || !q.state.data?.metrics ? 5000 : 60000) });
   const M = data?.metrics || {};
+  // compared runs: their own validation values from TensorBoard (same metrics as this run); the
+  // automatic net evaluation (f.eval) only when a run has no TensorBoard data (e.g. on a rented
+  // machine there is no automatic evaluation)
+  const cmpNames = (ui.cmpRuns || []).filter((x) => x !== run);
+  const cmpQ = useQueries({ queries: cmpNames.map((x) => ({ queryKey: ["trainmetrics", x],
+    queryFn: () => fetch(`/api/trainmetrics?run=${encodeURIComponent(x)}`).then((r) => r.json()),
+    refetchInterval: (q) => (q.state.data?.loading ? 5000 : false) })) });
+  const cmpSeries = (runs, t) => runs.map((r, i) => {
+    const tb = cmpQ[cmpNames.indexOf(r.run)]?.data?.metrics?.[t];
+    const data = tb?.length ? tb.map((p) => ({ x: p[0], y: p[1] }))
+      : EVAL_KEY[t] ? r.files.filter((f) => f.eval?.[EVAL_KEY[t]] != null).map((f) => ({ x: f.epoch, y: f.eval[EVAL_KEY[t]] })) : [];
+    return { name: r.run, color: cmpColor(i), data };
+  }).filter((c) => c.data.length);
   const tags = Object.keys(M).sort((a, b) => (ORDER.indexOf(a) + 1 || 99) - (ORDER.indexOf(b) + 1 || 99));
   const [sel, setSel] = useState("val/loss");
   useEffect(() => { if (tags.length && !M[sel]) setSel(tags.includes("val/loss") ? "val/loss" : tags[0]); }, [tags.join()]);
@@ -75,9 +88,8 @@ export default function TrainMetrics({ run, epochsDone = 0 }) {
     // the running training has no finished epoch yet: still show the compared runs
     const runs = (ui.cmpRuns || []).map((x) => (cat?.nets || []).find((z) => z.run === x)).filter((r) => r && r.run !== run);
     const etags = runs.length ? EVAL_TAGS[runs[0].kind] || [] : [];
-    const t = etags.includes(sel) ? sel : etags[0], key = EVAL_KEY[t];
-    const cmp = key ? runs.map((r, i) => ({ name: r.run, color: cmpColor(i),
-      data: r.files.filter((f) => f.eval?.[key] != null).map((f) => ({ x: f.epoch, y: f.eval[key] })) })).filter((c) => c.data.length) : [];
+    const t = etags.includes(sel) ? sel : etags[0];
+    const cmp = cmpSeries(runs, t);
     const v = Math.abs(cmp[0]?.data[0]?.y ?? 1), fmt = (x) => x.toFixed(v < 0.1 ? 5 : v < 10 ? 4 : 2);
     return (
       <Card>
@@ -114,12 +126,11 @@ export default function TrainMetrics({ run, epochsDone = 0 }) {
       {(() => {
         const fmt = (v) => v.toFixed(Math.min(dg, Math.abs(pts[pts.length - 1]?.[1] ?? 1) < 0.1 ? 4 : 3));
         // runs ticked under "Past training runs" (same net type, same metric) as extra lines
-        const key = EVAL_KEY[sel], runs = (ui.cmpRuns || []).map((x) => (cat?.nets || []).find((z) => z.run === x)).filter((r) => r && r.run !== run);
-        const cmp = key ? runs.map((r, i) => ({ name: r.run, color: cmpColor(i),
-          data: r.files.filter((f) => f.eval?.[key] != null).map((f) => ({ x: f.epoch, y: f.eval[key] })) })).filter((c) => c.data.length) : [];
+        const runs = (ui.cmpRuns || []).map((x) => (cat?.nets || []).find((z) => z.run === x)).filter((r) => r && r.run !== run);
+        const cmp = cmpSeries(runs, sel);
         if (!cmp.length) return <>
           <LineChartBox data={pts.map((p) => ({ x: p[0], y: p[1] }))} xLabel="epoch" yFmt={fmt} tipLabel={(x) => `epoch ${x}`} />
-          {runs.length > 0 && !key && <p className="mt-1 text-xs text-muted-foreground">The compared runs have no evaluation for this metric.</p>}
+          {runs.length > 0 && <p className="mt-1 text-xs text-muted-foreground">The compared runs have no evaluation for this metric.</p>}
         </>;
         const series = [{ name: `${run} (training)`, color: runColors()[0], width: 3, data: pts.map((p) => ({ x: p[0], y: p[1] })) }, ...cmp];
         return <MultiChart series={series} fmt={fmt} />;

@@ -24,7 +24,7 @@ import time
 import checkers_pdn as cp
 import dh_catalog as cat
 
-ROOT = "/home/leaguerobin/DarkHorse"
+ROOT = os.environ.get("DH_ROOT", "/home/leaguerobin/DarkHorse")   # DH_ROOT: e.g. a rented GPU machine
 BUILD_DIR = os.path.join(ROOT, "cmake-build-debug")
 NETS = os.path.join(ROOT, "Training", "Networks")
 GAME_DIRS = ["/mnt/c/Users/leagu/Documents/Martin Fierz/CheckerBoard/games/matches",

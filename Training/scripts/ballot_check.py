@@ -6,7 +6,9 @@ sign). Forced moves after the two ballot moves are played first (the engine woul
 searching); the first position with a choice is evaluated.
 
     python3 scripts/ballot_check.py [--engine cmake-build-debug/MainEngine-avx512] [--time 100]
-        [-- ENGINE OPTIONS...]     e.g. -- --value_file /abs/NET.quant
+        [--nodes N] [-- ENGINE OPTIONS...]     e.g. -- --value_file /abs/NET.quant
+--nodes N: node-limited searches instead of --time (reproducible, independent of the machine's load;
+~400000 nodes = 100 ms on the owner's PC, 1 thread).
 
 Reference (2026-12-05, embedded nets, MainEngine-avx512, 100 ms, 1 thread; static / search / best):
   2493 -33/-75 16-20, 1129 +108/+141 9-13, 1396 +34/+58 27-18, 1315 +34/+70 27-18,
@@ -34,6 +36,7 @@ ap.add_argument("--engine", default=os.path.join(os.path.dirname(os.path.abspath
                                                  "..", "..", "cmake-build-debug", "MainEngine-avx512"))
 ap.add_argument("--time", type=int, default=100)
 ap.add_argument("--threads", type=int, default=1)
+ap.add_argument("--nodes", type=int, default=0, help="node limit per search instead of --time")
 a, extra = ap.parse_known_args()
 extra = [x for x in extra if x != "--"]
 eng = os.path.abspath(a.engine)
@@ -63,7 +66,8 @@ for n, rb, rw, mb, mw, g in BALLOTS:
         forced.append(f"{m['from']}{'x' if m['captures'] else '-'}{m['to']}")
         fen = m["child_fen"]
     sgn = 1 if fen.startswith("B") else -1
-    out = run(["--search", "--position", fen, "--time", str(a.time), "--threads", str(a.threads)])
+    limit = ["--time", "100000", "--nodes", str(a.nodes)] if a.nodes else ["--time", str(a.time)]
+    out = run(["--search", "--position", fen, "--threads", str(a.threads)] + limit)
     infos = [l for l in out.splitlines() if l.startswith("info depth")]
     bm = re.search(r"bestmove (\S+) score (-?\d+)", out)
     if not infos or not bm:

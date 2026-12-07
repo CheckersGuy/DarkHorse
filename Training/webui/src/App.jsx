@@ -20,6 +20,15 @@ import MachineTab from "@/tabs/MachineTab";
 class TabBoundary extends Component {
   state = { err: null };
   static getDerivedStateFromError(err) { return { err }; }
+  componentDidCatch(err) {
+    // the page was built anew while open: its tabs' code files got new names. Reload once (not in a loop)
+    const msg = String(err?.message || err);
+    if (/dynamically imported module|Importing a module script failed|error loading dynamically/i.test(msg)) {
+      try {
+        if (sessionStorage.getItem("dh-chunk-reload") !== "1") { sessionStorage.setItem("dh-chunk-reload", "1"); window.location.reload(); }
+      } catch { window.location.reload(); }
+    }
+  }
   componentDidUpdate(prev) { if (prev.tab !== this.props.tab && this.state.err) this.setState({ err: null }); }
   render() {
     return this.state.err ? (
@@ -149,6 +158,8 @@ if (/[?&]checkoverflow/.test(location.search)) setInterval(() => {
 }, 1000);
 
 export default function App() {
+  // a successful load clears the one-time reload flag of TabBoundary (so a later rebuild reloads again)
+  useEffect(() => { const t = setTimeout(() => { try { sessionStorage.removeItem("dh-chunk-reload"); } catch { /* storage blocked */ } }, 15000); return () => clearTimeout(t); }, []);
   const st = useStatus();
   const { connected, ageSec } = useConnection();
   const hash = useHash();

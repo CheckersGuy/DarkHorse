@@ -13,7 +13,7 @@ import time
 
 import run_status as rs
 
-ROOT = "/home/leaguerobin/DarkHorse"
+ROOT = os.environ.get("DH_ROOT", "/home/leaguerobin/DarkHorse")   # DH_ROOT: e.g. a rented GPU machine
 TRAIN = os.path.join(ROOT, "Training")
 NETS = os.path.join(TRAIN, "Networks")
 EVAL_CACHE = os.path.join(TRAIN, "net_eval_cache.json")
@@ -139,7 +139,8 @@ def eval_binary(path):
     if sc is None:
         return None
     if sc == 128:
-        return ENGINE_BIN
+        # plain value nets (before 2026-12-06): the default builds have the residual stack since then
+        return os.path.join(ROOT, "cmake-build-debug", "MainEngine-avx512-plain") if a[0] == "value" else ENGINE_BIN
     return os.path.join(ROOT, "cmake-build-debug", f"MainEngine-avx512-{'vb' if a[0] == 'value' else 'pb'}{sc}")
 
 
@@ -242,7 +243,7 @@ def net_kind(path):
 
 TB_CACHE = os.path.join(TRAIN, "tb_cache2.json")  # per epoch: loss, mae, sign_acc, value_acc, value_regret, bias
 LIGHTNING = os.path.join(TRAIN, "lightning_logs")
-VENV_PY = "/home/leaguerobin/training/bin/python"
+VENV_PY = os.environ.get("DH_PYTHON", "/home/leaguerobin/training/bin/python")
 _hash_cache = {}
 VALUE_KEYS = ("val_loss", "mae_cp", "sign_acc", "value_acc", "value_regret", "bias")
 
@@ -328,9 +329,18 @@ def _read_metrics(run_full, d, key):
 def train_metrics(run_full):
     """all val/ scalars of one training run per epoch. Reading the event files takes up to a
     minute, so it runs in a background thread: the cached values come back at once
-    (refreshed when the files changed, at most every 10 min; validation runs once per epoch)."""
+    (refreshed when the files changed, at most every 10 min; validation runs once per epoch).
+    RUN-ema / RUN-swa (the averaged weights of an --avg run, listed as runs of their own): the main
+    run's val_ema/ or val_swa/ values, under the usual val/ names."""
     if not re.match(r"^[\w.\-]+$", run_full or ""):
         return {}
+    m = re.match(r"^(.+)-(ema|swa)$", run_full)
+    if m:
+        r = train_metrics(m.group(1))
+        if r.get("metrics"):
+            pre = f"val_{m.group(2)}/"
+            r = dict(r, metrics={"val/" + k[len(pre):]: v for k, v in r["metrics"].items() if k.startswith(pre)})
+        return r
     d = os.path.join(LIGHTNING, run_full)
     ev = glob.glob(os.path.join(d, "**", "events.*"), recursive=True)
     if not ev:
@@ -494,8 +504,46 @@ def nets():
             out.append(dict(run=f[:-6] + " (embedded)", kind=kind, mtime=os.path.getmtime(p), embedded=True,
                             files=[entry], embedded_file=entry, embedded_name=f[:-6]))
     out += runs_without_nets({r["run"] for r in out})
+    if eval_unavailable():
+        add_training_validation(out)
     out.sort(key=lambda r: (not r.get("embedded"), -r["mtime"]))
     return out
+
+
+# TensorBoard tag (after "val/") -> key of the engine evaluation (same mapping as the page's EVAL_KEY)
+TB_TO_EVAL = {"regret_mean": "regret", "top1_tie_aware": "top1_tie10", "blunder_rate": "blunder50",
+              "confidence": "pmax", "pred_entropy": "entropy"}
+
+
+def add_training_validation(out):
+    """where the automatic evaluation cannot run (rented GPU machine): fill the missing results from the
+    training's own validation (TensorBoard, same integer arithmetic as the engine; the cached values of
+    train_metrics, read in the background). eval_src names the validation file, which can differ between
+    runs (e.g. the 9+ file of the 4B run): values are only comparable within the same file."""
+    vals = {}
+    try:
+        q = read_json(os.path.join(TRAIN, "job_queue.json"), [])
+        for j in (q if isinstance(q, list) else q.get("jobs", [])):
+            if j.get("kind") == "train" and j.get("val"):
+                vals[j["name"]] = os.path.basename(j["val"])
+    except Exception:
+        pass
+    for r in out:
+        if r.get("kind") not in ("policy", "value") or all(f.get("eval") for f in r["files"]):
+            continue
+        met = (train_metrics(r["run"]) or {}).get("metrics") or {}
+        if not met:
+            continue
+        base = re.sub(r"(-ema|-swa)$", "", r["run"])
+        name = re.sub(r"_[\d.]+M$", "", base)
+        src = "training validation" + (f" ({vals[name]})" if name in vals else "")
+        for f in r["files"]:
+            if f.get("eval"):
+                continue
+            ev = {TB_TO_EVAL.get(k[4:], k[4:]): dict(map(tuple, v)).get(f["epoch"]) for k, v in met.items() if k.startswith("val/")}
+            ev = {k: v for k, v in ev.items() if v is not None}
+            if ev:
+                f["eval"], f["eval_src"] = ev, src
 
 
 def parse_policy_eval(text):
@@ -528,7 +576,17 @@ def parse_value_eval(text):
 
 # ---------------- automatic evaluation of every loadable net ----------------
 ENGINE_BIN = os.path.join(ROOT, "cmake-build-debug", "MainEngine-avx512")
-auto_state = {"current": None, "pending": 0, "done": 0}
+auto_state = {"current": None, "pending": 0, "done": 0, "unavailable": None}
+
+
+def eval_unavailable():
+    """why the automatic evaluation cannot run here (e.g. a rented GPU machine without an engine build
+    or without the common validation file), else None"""
+    if not os.path.exists(DEFAULT_VAL):
+        return "no automatic evaluation on this machine (validation file missing)"
+    if not os.path.exists(ENGINE_BIN) and not os.path.exists(os.path.join(ROOT, "CMakeLists.txt")):
+        return "no automatic evaluation on this machine (no engine build)"
+    return None
 
 
 def pending_evals():
@@ -580,6 +638,11 @@ def evaluate_file(path, kind, mtime):
 def auto_eval_loop():
     while True:
         try:
+            auto_state["unavailable"] = eval_unavailable()
+            if auto_state["unavailable"]:
+                auto_state["current"], auto_state["pending"] = None, 0
+                time.sleep(300)
+                continue
             todo = pending_evals()
             auto_state["pending"] = len(todo)
             if not todo:

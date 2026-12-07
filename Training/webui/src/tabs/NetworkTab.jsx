@@ -38,7 +38,7 @@ export default function NetworkTab({ st }) {
   const emb = N.find((r) => r.embedded && r.kind === "policy"), ref = (emb?.embedded_file || emb?.files[0])?.eval;
   const vemb = N.find((r) => r.embedded && r.kind === "value"), vref = vemb?.embedded_file || vemb?.files[0];
   const auto = data?.auto_eval || {};
-  const evalState = (f) => (f.eval ? null : auto.current === f.path ? "evaluating…" : "waiting for evaluation");
+  const evalState = (f) => (f.eval ? null : auto.unavailable ? auto.unavailable : auto.current === f.path ? "evaluating…" : "waiting for evaluation");
   const queued = new Set((st.control.queue || []).filter((j) => j.kind === "eval" && ["queued", "running"].includes(j.state)).map((j) => j.path));
   const act = async (a, f, r) => {
     if (a === "eval") { await post("/api/queue/eval", { path: f.path }); refresh(); }
@@ -108,7 +108,7 @@ export default function NetworkTab({ st }) {
   ];
   const sub = (r) => open.has(r.run) ? r.files.slice().reverse().map((f) => (
     <tr key={r.run + f.path} className="bg-muted/40">
-      <td className="border-b py-1.5 pl-8 pr-2.5 text-left text-[12.5px]"><span className="text-muted-foreground">{f.epoch >= 0 ? `epoch ${f.epoch}` : f.path.split("/").pop()}</span>{f.embedded && <span className="ml-2 rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-semibold text-primary">embedded</span>} <span className="ml-2.5 inline-flex"><Acts f={f} r={r} /></span></td>
+      <td className="border-b py-1.5 pl-8 pr-2.5 text-left text-[12.5px]"><span className="text-muted-foreground">{f.epoch >= 0 ? `epoch ${f.epoch}` : f.path.split("/").pop()}</span>{f.eval_src && <span className="ml-2 text-[11px] text-muted-foreground" title="no automatic evaluation on this machine: the values come from the training's own validation (only comparable between runs with the same validation file)">({f.eval_src})</span>}{f.embedded && <span className="ml-2 rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-semibold text-primary">embedded</span>} <span className="ml-2.5 inline-flex"><Acts f={f} r={r} /></span></td>
       {isValue ? [["val_loss", 5, "low"], ["mae_cp", 1, "low"], ["sign_acc", 4, "high"], ["value_acc", 4, "high"], ["value_regret", 2, "low"]].map(([k, d, b]) =>
           <td key={k} className="border-b px-2.5 py-1.5 text-right text-[12.5px]">{vget(f, k) != null ? <Metric v={vget(f, k)} digits={d} base={vget(vref, k)} better={b} /> : k === "val_loss" ? <span className="text-muted-foreground">{evalState(f)}</span> : ""}</td>)
         : f.eval ? ["regret", "top1_tie10", "top1_tie5", "blunder50", "ce_hard"].map((k, i) => <td key={k} className="border-b px-2.5 py-1.5 text-right text-[12.5px]"><Metric v={f.eval[k]} digits={i ? 4 : 2} base={i < 3 ? ref?.[k] : null} better={i ? "high" : "low"} /></td>)

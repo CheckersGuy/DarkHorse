@@ -30,20 +30,22 @@ ap.add_argument("--val", default="/home/leaguerobin/DarkHorse/TrainingData/new.v
 ap.add_argument("--n", type=int, default=2_000_000)
 ap.add_argument("--new-residual", action="store_true"); ap.add_argument("--new-res-buckets", type=int, default=None)
 ap.add_argument("--old-residual", action="store_true"); ap.add_argument("--old-res-buckets", type=int, default=None)
+# nets trained without --ft8 (16-bit input weights, e.g. the embedded value2048_1B40): load them as such
+ap.add_argument("--old-ft16", action="store_true"); ap.add_argument("--new-ft16", action="store_true")
 ap.add_argument("--examples", type=int, default=50)
 a = ap.parse_args()
 dev = "cuda"
 
 
-def load(ckpt, residual, rb):
+def load(ckpt, residual, rb, ft16=False):
     m = E.ValueNetwork(run_name="x", l1=2048, residual=residual, res_buckets=rb)
-    m.ft8 = True
+    m.ft8 = not ft16
     m.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=False)["state_dict"])
     return m.to(dev).eval()
 
 
-old = load(a.old, a.old_residual, a.old_res_buckets)
-new = load(a.new, a.new_residual, a.new_res_buckets)
+old = load(a.old, a.old_residual, a.old_res_buckets, a.old_ft16)
+new = load(a.new, a.new_residual, a.new_res_buckets, a.new_ft16)
 data = E.PolicyLitDataModule(train_data=a.val, val_data=a.val, kind="value", batch_size=8192)
 X, EV, PO, PN = [], [], [], []
 n = 0

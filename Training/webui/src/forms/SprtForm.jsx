@@ -8,12 +8,11 @@ import { Button } from "@/components/ui/button";
 import { FormGrid, Field, TextF, NumF, SelF, startAtToEpoch, StartAt, buildOptions } from "./FormKit";
 
 export const PRESETS = {
-  normal: { label: "normal [0, 3], 20 ms", mode: "time", time: 20, elo0: 0, elo1: 3 },
+  normal: { label: "normal [0, 2], 20 ms", mode: "time", time: 20, elo0: 0, elo1: 2 },
   nonreg: { label: "non-regression [−3, 1], 20 ms", mode: "time", time: 20, elo0: -3, elo1: 1 },
-  stage2: { label: "stage 2 [0, 2], 20 ms", mode: "time", time: 20, elo0: 0, elo1: 2 },
   nodes: { label: "value net [0, 3], 6000 nodes", mode: "nodes", nodes: 6000, elo0: 0, elo1: 3 },
 };
-const DEF = { name: "", binary: "MainEngine-avx512", mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 3, threads: 14, book: "mixed_40_100.book", start_at: "", opts1: "", opts2: "", engine_tb: "on", from_spsa: "", spsa_name: "", spsa_done: false };
+const DEF = { name: "", binary: "MainEngine-avx512", mode: "time", time: 20, nodes: 6000, elo0: 0, elo1: 2, threads: 14, book: "mixed_40_100.book", start_at: "", opts1: "", opts2: "", engine_tb: "on", from_spsa: "", spsa_name: "", spsa_done: false };
 const presetOf = (v) => Object.keys(PRESETS).find((k) => Object.entries(PRESETS[k]).every(([f, x]) => f === "label" || String(v[f]) === String(x))) || "custom";
 
 export function fromJob(j) {
