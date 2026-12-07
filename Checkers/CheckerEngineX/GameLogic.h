@@ -189,10 +189,11 @@ std::array<float, MAX_MOVES> get_probability_distribution(MoveListe &liste,
 #ifndef DH_VALUE_DUAL
 #define DH_VALUE_DUAL 0
 #endif
-// residual hidden stack of the value net (Network RES = buckets of the residual part, 0 = off;
-// experiment builds -res: 128, -res8: 8 piece-count bands)
+// residual hidden stack of the value net (Network RES = buckets of the residual part, 0 = plain
+// hidden layers). Default since 2026-12-06: 8 piece-count bands (the embedded net); experiment
+// builds -res: 128, plain-net builds (-plain, -vl*, -dual, -vb*): 0
 #ifndef DH_VALUE_RES
-#define DH_VALUE_RES 0
+#define DH_VALUE_RES 8
 #endif
 #ifndef DH_VALUE_RES_DEPTH
 #define DH_VALUE_RES_DEPTH 4
@@ -207,8 +208,9 @@ constexpr int EMBEDDED_BUCKETS = 128;
 constexpr int VALUE_L1 = DH_VALUE_L1;
 constexpr bool VALUE_DUAL = DH_VALUE_DUAL != 0;
 constexpr int VALUE_RES = DH_VALUE_RES;
-// the embedded value net can be used (128 buckets, 2048 wide, plain hidden layers)
-constexpr bool VALUE_EMBEDDED = VALUE_BUCKETS == EMBEDDED_BUCKETS && VALUE_L1 == 2048 && !VALUE_DUAL && !VALUE_RES;
+// the embedded value net can be used (128 buckets, 2048 wide, residual stack with 8 buckets, depth 4)
+constexpr bool VALUE_EMBEDDED = VALUE_BUCKETS == EMBEDDED_BUCKETS && VALUE_L1 == 2048 && !VALUE_DUAL &&
+                                VALUE_RES == 8 && DH_VALUE_RES_DEPTH == 4;
 extern Network<VALUE_L1, 32, 32, 1, VALUE_BUCKETS, VALUE_DUAL, VALUE_RES, DH_VALUE_RES_DEPTH> network;
 
 extern Network<128, 32, 32, 1, 128> mlh_net;

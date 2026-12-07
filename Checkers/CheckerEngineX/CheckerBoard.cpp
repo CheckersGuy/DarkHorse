@@ -1,16 +1,17 @@
 #include "CheckerBoard.h"
 #include "Book.h"
-#include <algorithm>
 #include "GameLogic.h"
+#include "NetPack.h"
 #include "Thread.h"
 #include "registry.h"
 #include "types.h"
-#include "NetPack.h"
+#include <algorithm>
 bool engine_initialized = false;
 
 // Opening book: DarkHorse.book next to the DLL (a separate download, made by
 // Training/BookGen), used at CheckerBoard's book level (Engine -> Book:
-// "set book N", 0 = off, 1 = all kinds of moves, 2 = good moves, 3 = best moves)
+// "set book N", 0 = off, 1 = all kinds of moves, 2 = good moves, 3 = best
+// moves)
 static book::Book cb_book;
 static int cb_book_level = 0;
 static bool cb_book_tried = false;
@@ -37,7 +38,8 @@ static void ensure_book() {
   const std::string path = dll_directory() + "DarkHorse.book";
   std::string err;
   if (cb_book.load(path, &err))
-    cb_book_msg = "book: " + std::to_string(cb_book.size()) + " positions (" + path + ")";
+    cb_book_msg =
+        "book: " + std::to_string(cb_book.size()) + " positions (" + path + ")";
   else
     cb_book_msg = "no book (" + err + ")";
 }
@@ -51,31 +53,36 @@ int max_db_pieces = 6;
 bool enable_wld = false;
 Position previous;
 std::string db_path;
-// embedded nets, compressed: .dhn = NetPack (netpack_tool.cpp) of the .quant files of
-// the same name, decoded and verified at startup (NetPack.h)
+// embedded nets, compressed: .dhn = NetPack (netpack_tool.cpp) of the .quant
+// files of the same name, decoded and verified at startup (NetPack.h)
 INCBIN(mlh_net, "sharing_mlh_25.dhn");
 INCBIN(mlh_perm, "sharing_mlh_25.perm"); // neuron permutation (sparsity)
-INCBIN(network, "value2048_1B40.dhn");
-INCBIN(network_perm, "value2048_1B40.perm"); // neuron permutation (sparsity)
+INCBIN(network, "value2048_res8_4b.dhn");
+INCBIN(network_perm,
+       "value2048_res8_4b.perm"); // neuron permutation (sparsity)
 INCBIN(policy, "policy_500M_40ep.dhn");
 INCBIN(policy_perm, "policy_500M_40ep.perm"); // neuron permutation (sparsity)
 extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
-                       char str[1024], int *playnow, int info, int moreinfo,
-                       struct CBmove *move) {
+                                 char str[1024], int *playnow, int info,
+                                 int moreinfo, struct CBmove *move) {
 #if defined(__AVX512BW__)
   // AVX-512 build on a CPU without AVX-512: report instead of crashing
-  if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl") ||
+  if (!__builtin_cpu_supports("avx512bw") ||
+      !__builtin_cpu_supports("avx512vl") ||
       !__builtin_cpu_supports("avx512vnni")) {
-    snprintf(str, 1024, "DarkHorse-avx512 needs a CPU with AVX-512 incl. VNNI (AMD Zen 4+, "
-                        "Intel Ice Lake+); use the vnni or avx2 engine");
+    snprintf(
+        str, 1024,
+        "DarkHorse-avx512 needs a CPU with AVX-512 incl. VNNI (AMD Zen 4+, "
+        "Intel Ice Lake+); use the vnni or avx2 engine");
     return 0;
   }
 #endif
 #if defined(__AVXVNNI__)
   // VNNI build on a CPU without AVX-VNNI: report instead of crashing
   if (!__builtin_cpu_supports("avxvnni")) {
-    snprintf(str, 1024, "DarkHorse-vnni needs a CPU with AVX-VNNI "
-                        "(Intel 12th gen+ / AMD Zen 5); use the avx2 engine");
+    snprintf(str, 1024,
+             "DarkHorse-vnni needs a CPU with AVX-VNNI "
+             "(Intel 12th gen+ / AMD Zen 5); use the avx2 engine");
     return 0;
   }
 #endif
@@ -277,7 +284,8 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
 
   if (strcmp(command, "about") == 0) {
     ensure_book();
-    snprintf(reply, REPLY_MAX, "Created by Robin Messemer\n%s", cb_book_msg.c_str());
+    snprintf(reply, REPLY_MAX, "Created by Robin Messemer\n%s",
+             cb_book_msg.c_str());
     return 1;
   }
 
@@ -298,7 +306,8 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
       Registry::set_book_level(cb_book_level);
       if (cb_book_level > 0)
         ensure_book();
-      snprintf(reply, REPLY_MAX, "book level %d, %s", cb_book_level, cb_book_msg.c_str());
+      snprintf(reply, REPLY_MAX, "book level %d, %s", cb_book_level,
+               cb_book_msg.c_str());
       return 1;
     }
 

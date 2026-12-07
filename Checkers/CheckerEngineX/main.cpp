@@ -1,16 +1,16 @@
-#include <functional>
-#include <cstring>
-#include <fstream>
 #include "Bits.h"
 #include "Book.h"
 #include "CmdParser.h"
 #include "GameLogic.h"
 #include "MGenerator.h"
 #include "Network.h"
+#include "Params.h"
 #include "Perft.h"
 #include "Thread.h"
-#include "Params.h"
 #include "Transposition.h"
+#include <cstring>
+#include <fstream>
+#include <functional>
 #ifdef _WIN32
 #include "egdb.h"
 #endif
@@ -31,12 +31,13 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-// embedded nets, compressed: .dhn = NetPack (netpack_tool.cpp) of the .quant files of
-// the same name, decoded and verified at startup (NetPack.h)
+// embedded nets, compressed: .dhn = NetPack (netpack_tool.cpp) of the .quant
+// files of the same name, decoded and verified at startup (NetPack.h)
 INCBIN(mlh_net, "sharing_mlh_25.dhn");
 INCBIN(mlh_perm, "sharing_mlh_25.perm"); // neuron permutation (sparsity)
-INCBIN(network, "value2048_1B40.dhn");
-INCBIN(network_perm, "value2048_1B40.perm"); // neuron permutation (sparsity)
+INCBIN(network, "value2048_res8_4b.dhn");
+INCBIN(network_perm,
+       "value2048_res8_4b.perm"); // neuron permutation (sparsity)
 INCBIN(policy, "policy_500M_40ep.dhn");
 INCBIN(policy_perm, "policy_500M_40ep.perm"); // neuron permutation (sparsity)
 
@@ -92,8 +93,8 @@ void recurse(Board &board, std::unordered_set<Position> &hashset, int depth,
     if (board.get_position().has_jumps())
       return;
 
-    auto root_moves = searchValueMultiPV(board, 1, search_depth, 1000,
-                                         10000000, false, std::cout);
+    auto root_moves = searchValueMultiPV(board, 1, search_depth, 1000, 10000000,
+                                         false, std::cout);
     if (root_moves.empty())
       return;
     Value value = root_moves.front().score;
@@ -264,7 +265,8 @@ SEARCH
   --adj_tb 1                generate: end a game at its first database position
 
 NETWORKS (the embedded nets are the default)
-  --value_file FILE         load a value net (.quant, Network<2048,32,32,1,128>)
+  --value_file FILE         load a value net (.quant; default builds: residual stack, 8 buckets;
+                            plain nets before 2026-12-06: build MainEngine-avx512-plain)
   --value_perm FILE         test: reload the embedded value net with a neuron
                             permutation (result must be bit-exact)
   --ft16                    always use int16 input-layer weights (check of the int8 path)
@@ -327,14 +329,16 @@ EXAMPLES
 )HELP";
 }
 
-
 int main(int argl, const char **argc) {
 #if defined(__AVX512BW__)
   // MainEngine-avx512 on a CPU without AVX-512: report instead of crashing
-  if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("avx512vl") ||
+  if (!__builtin_cpu_supports("avx512bw") ||
+      !__builtin_cpu_supports("avx512vl") ||
       !__builtin_cpu_supports("avx512vnni")) {
-    std::cerr << "MainEngine-avx512 needs a CPU with AVX-512 incl. VNNI (AMD Zen 4+ / Intel "
-                 "Ice Lake+); use MainEngine-vnni or MainEngine" << std::endl;
+    std::cerr << "MainEngine-avx512 needs a CPU with AVX-512 incl. VNNI (AMD "
+                 "Zen 4+ / Intel "
+                 "Ice Lake+); use MainEngine-vnni or MainEngine"
+              << std::endl;
     return 1;
   }
 #endif
@@ -342,19 +346,21 @@ int main(int argl, const char **argc) {
   // MainEngine-vnni on a CPU without AVX-VNNI: report instead of crashing
   if (!__builtin_cpu_supports("avxvnni")) {
     std::cerr << "MainEngine-vnni needs a CPU with AVX-VNNI (Intel 12th gen+ / "
-                 "AMD Zen 5); use MainEngine (AVX2)" << std::endl;
+                 "AMD Zen 5); use MainEngine (AVX2)"
+              << std::endl;
     return 1;
   }
 #endif
 
-  // the large bucket layers of the nets (value ~8 MB, policy ~4 MB) in 2 MB pages:
-  // marked before the weights are written (Linux only, see types.h)
+  // the large bucket layers of the nets (value ~8 MB, policy ~4 MB) in 2 MB
+  // pages: marked before the weights are written (Linux only, see types.h)
   advise_huge_pages(&network, sizeof(network));
   advise_huge_pages(&policy, sizeof(policy));
   mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
   //  policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
   netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
-  // the embedded nets have 128 buckets: a build with another bucket scheme needs
+  // the embedded nets have 128 buckets: a build with another bucket scheme
+  // needs
   // --value_file / --policy_file (checked after the options are parsed)
   if constexpr (VALUE_EMBEDDED) {
     network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
@@ -373,43 +379,56 @@ int main(int argl, const char **argc) {
   }
   if (parser.has_option("perft")) {
     const int pdepth = parser.as<int>("perft");
-    const Position ppos = parser.has_option("position")
-                              ? Position::pos_from_fen(parser.as<std::string>("position"))
-                              : Position::get_start_position();
+    const Position ppos =
+        parser.has_option("position")
+            ? Position::pos_from_fen(parser.as<std::string>("position"))
+            : Position::get_start_position();
     if (parser.has_option("perft_serial")) {
       const auto t0 = std::chrono::steady_clock::now();
       const uint64_t nodes = Perft::perft_bulk(ppos, pdepth);
-      const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      const double sec =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+              .count();
       std::cout << "perft depth " << pdepth << " nodes " << nodes << " time_ms "
-                << static_cast<uint64_t>(sec * 1000) << " (serial, bulk counting)" << std::endl;
+                << static_cast<uint64_t>(sec * 1000)
+                << " (serial, bulk counting)" << std::endl;
       return 0;
     }
-    const int pthreads = parser.has_option("threads") ? parser.as<int>("threads") : 0;
-    const size_t phash = parser.has_option("perft_hash") ? parser.as<int>("perft_hash") : 512;
+    const int pthreads =
+        parser.has_option("threads") ? parser.as<int>("threads") : 0;
+    const size_t phash =
+        parser.has_option("perft_hash") ? parser.as<int>("perft_hash") : 512;
     if (parser.has_option("perft_iterative")) {
-      // depth 1..D with one table; a result line after every depth (web page progress)
-      Perft::perft_iterative(ppos, pdepth, pthreads, phash, parser.has_option("perft_divide"),
-                             [](int d, const Perft::ParallelResult &r) {
-                               for (const auto &x : r.divide)
-                                 std::cout << x.first << ": " << x.second << "\n";
-                               std::cout << "perft depth " << d << " nodes " << r.nodes << " time_ms "
-                                         << static_cast<uint64_t>(r.seconds * 1000) << " nps "
-                                         << static_cast<uint64_t>(r.nodes / std::max(1e-9, r.seconds))
-                                         << " tasks " << r.tasks << " hash_hits " << r.hash_hits << "/"
-                                         << r.hash_probes << std::endl;
-                             });
+      // depth 1..D with one table; a result line after every depth (web page
+      // progress)
+      Perft::perft_iterative(
+          ppos, pdepth, pthreads, phash, parser.has_option("perft_divide"),
+          [](int d, const Perft::ParallelResult &r) {
+            for (const auto &x : r.divide)
+              std::cout << x.first << ": " << x.second << "\n";
+            std::cout << "perft depth " << d << " nodes " << r.nodes
+                      << " time_ms " << static_cast<uint64_t>(r.seconds * 1000)
+                      << " nps "
+                      << static_cast<uint64_t>(r.nodes /
+                                               std::max(1e-9, r.seconds))
+                      << " tasks " << r.tasks << " hash_hits " << r.hash_hits
+                      << "/" << r.hash_probes << std::endl;
+          });
       return 0;
     }
-    const auto r = Perft::perft_parallel(ppos, pdepth, pthreads, phash, parser.has_option("perft_divide"));
+    const auto r = Perft::perft_parallel(ppos, pdepth, pthreads, phash,
+                                         parser.has_option("perft_divide"));
     for (const auto &d : r.divide)
       std::cout << d.first << ": " << d.second << "\n";
     std::cout << "perft depth " << pdepth << " nodes " << r.nodes << " time_ms "
               << static_cast<uint64_t>(r.seconds * 1000) << " nps "
-              << static_cast<uint64_t>(r.nodes / std::max(1e-9, r.seconds)) << " tasks " << r.tasks
-              << " hash_hits " << r.hash_hits << "/" << r.hash_probes << std::endl;
+              << static_cast<uint64_t>(r.nodes / std::max(1e-9, r.seconds))
+              << " tasks " << r.tasks << " hash_hits " << r.hash_hits << "/"
+              << r.hash_probes << std::endl;
     return 0;
   }
-  // --no_mlh: no moves-left blend (with --eval-loop only for the root value, see there)
+  // --no_mlh: no moves-left blend (with --eval-loop only for the root value,
+  // see there)
   const bool no_mlh = parser.has_option("no_mlh");
   if (no_mlh)
     set_mlh(false);
@@ -421,13 +440,15 @@ int main(int argl, const char **argc) {
       netpack::load_packed(network, gnetworkData, gnetworkSize);
     }
   }
-  // test option: reload the embedded MLH net with a neuron permutation (bit-exact)
+  // test option: reload the embedded MLH net with a neuron permutation
+  // (bit-exact)
   if (parser.has_option("mlh_perm")) {
     mlh_net.load_permutation(parser.as<std::string>("mlh_perm"));
     netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
   }
-  // --list_params: the tunable search parameters; needs no nets (experiment builds
-  // without an embedded net can list them without --value_file / --policy_file)
+  // --list_params: the tunable search parameters; needs no nets (experiment
+  // builds without an embedded net can list them without --value_file /
+  // --policy_file)
   if (parser.has_option("list_params")) {
     print_params(std::cout);
     return 0;
@@ -435,24 +456,26 @@ int main(int argl, const char **argc) {
   // check option: always use the int16 input-layer weights (see g_ft8_allowed)
   if (parser.has_option("ft16"))
     g_ft8_allowed = false;
-  // replaces the embedded MLH net (same architecture: Network<128, 32, 32, 1, 128>),
-  // e.g. for SPRTs of a newly trained net (Training/train_mlh.py)
+  // replaces the embedded MLH net (same architecture: Network<128, 32, 32, 1,
+  // 128>), e.g. for SPRTs of a newly trained net (Training/train_mlh.py)
   if (parser.has_option("mlh_file"))
     mlh_net.load_bucket(parser.as<std::string>("mlh_file"));
-  // replaces the embedded value net (same architecture: Network<2048, 32, 32, 1, 128>),
-  // e.g. for SPRTs of a newly trained net (Training/train_value.py)
+  // replaces the embedded value net (same architecture: Network<2048, 32, 32,
+  // 1, 128>), e.g. for SPRTs of a newly trained net (Training/train_value.py)
   if (parser.has_option("value_file"))
     network.load_bucket(parser.as<std::string>("value_file"));
   else if constexpr (!VALUE_EMBEDDED) {
-    std::cerr << "this build's value net (" << VALUE_L1 << " wide, " << VALUE_BUCKETS
-              << " buckets" << (VALUE_DUAL ? ", dual activation" : "") << (VALUE_RES ? ", residual" : "")
-              << ") differs from the embedded one (2048, "
-              << EMBEDDED_BUCKETS << "): give --value_file NET.quant" << std::endl;
+    std::cerr << "this build's value net (" << VALUE_L1 << " wide, "
+              << VALUE_BUCKETS << " buckets"
+              << (VALUE_DUAL ? ", dual activation" : "")
+              << (VALUE_RES ? ", residual" : "")
+              << ") differs from the embedded one (2048, " << EMBEDDED_BUCKETS
+              << "): give --value_file NET.quant" << std::endl;
     return 1;
   }
-  // --value_dump FILE [--value_dump_n N]: prints the value net's eval (side to move)
-  // of the first N samples of a POL1 file, one per line, to compare with the
-  // training code (Experimental.ValueNetwork: 127 * output)
+  // --value_dump FILE [--value_dump_n N]: prints the value net's eval (side to
+  // move) of the first N samples of a POL1 file, one per line, to compare with
+  // the training code (Experimental.ValueNetwork: 127 * output)
   if (parser.has_option("value_dump")) {
     std::ifstream in(parser.as<std::string>("value_dump"), std::ios::binary);
     uint32_t magic = 0;
@@ -463,9 +486,10 @@ int main(int argl, const char **argc) {
       std::cerr << "not a policy-sample file" << std::endl;
       return 1;
     }
-    const uint64_t limit = parser.has_option("value_dump_n")
-                               ? std::stoull(parser.as<std::string>("value_dump_n"))
-                               : count;
+    const uint64_t limit =
+        parser.has_option("value_dump_n")
+            ? std::stoull(parser.as<std::string>("value_dump_n"))
+            : count;
     for (uint64_t i = 0; i < std::min(count, limit); ++i) {
       unsigned char rec[18];
       uint8_t n = 0;
@@ -483,13 +507,14 @@ int main(int argl, const char **argc) {
     }
     return 0;
   }
-  // --value_regret FILE [--value_regret_n N]: move choice of the value net (embedded
-  // or --value_file) on a POL1 file. Only QUIET children count (after the move the
-  // opponent has no capture: the static net is only used on quiet positions, the
-  // search resolves captures first). Per position with >= 2 quiet children the net
-  // evaluates them and "plays" the best-valued one; regret = best quiet-child score -
-  // chosen child score (scores clamped to +-500), value_acc = share with regret <= 10
-  // (same as Experimental.ValueNetwork value_acc / value_regret)
+  // --value_regret FILE [--value_regret_n N]: move choice of the value net
+  // (embedded or --value_file) on a POL1 file. Only QUIET children count (after
+  // the move the opponent has no capture: the static net is only used on quiet
+  // positions, the search resolves captures first). Per position with >= 2
+  // quiet children the net evaluates them and "plays" the best-valued one;
+  // regret = best quiet-child score - chosen child score (scores clamped to
+  // +-500), value_acc = share with regret <= 10 (same as
+  // Experimental.ValueNetwork value_acc / value_regret)
   if (parser.has_option("value_regret")) {
     std::ifstream in(parser.as<std::string>("value_regret"), std::ios::binary);
     uint32_t magic = 0;
@@ -500,13 +525,15 @@ int main(int argl, const char **argc) {
       std::cerr << "not a policy-sample file" << std::endl;
       return 1;
     }
-    const uint64_t limit = parser.has_option("value_regret_n")
-                               ? std::stoull(parser.as<std::string>("value_regret_n"))
-                               : count;
+    const uint64_t limit =
+        parser.has_option("value_regret_n")
+            ? std::stoull(parser.as<std::string>("value_regret_n"))
+            : count;
     uint64_t rows = 0, hits = 0, unmatched = 0;
     double regret_sum = 0.0;
-    // root metrics, defined as in the training (Experimental.py ValueNetwork): values clamped
-    // to +-500, loss = (sigmoid(pred/127) - sigmoid(target/127))^2, sign over |target| >= 25
+    // root metrics, defined as in the training (Experimental.py ValueNetwork):
+    // values clamped to +-500, loss = (sigmoid(pred/127) -
+    // sigmoid(target/127))^2, sign over |target| >= 25
     uint64_t vrows = 0, decided = 0, sign_hits = 0;
     double loss_sum = 0.0, mae_sum = 0.0, bias_sum = 0.0;
     auto sigm = [](double x) { return 1.0 / (1.0 + std::exp(-x / 127.0)); };
@@ -599,12 +626,13 @@ int main(int argl, const char **argc) {
       bhits[band] += r <= 10.0;
       bregret[band] += r;
     }
-    std::cout << "value_regret rows " << rows << " value_acc " << double(hits) / rows
-              << " value_regret " << regret_sum / rows << " unmatched " << unmatched
-              << std::endl;
-    std::cout << "value_eval rows " << vrows << " loss " << loss_sum / vrows << " mae_cp "
-              << mae_sum / vrows << " sign_acc " << double(sign_hits) / std::max<uint64_t>(1, decided)
-              << " bias " << bias_sum / vrows << " value_acc " << double(hits) / rows
+    std::cout << "value_regret rows " << rows << " value_acc "
+              << double(hits) / rows << " value_regret " << regret_sum / rows
+              << " unmatched " << unmatched << std::endl;
+    std::cout << "value_eval rows " << vrows << " loss " << loss_sum / vrows
+              << " mae_cp " << mae_sum / vrows << " sign_acc "
+              << double(sign_hits) / std::max<uint64_t>(1, decided) << " bias "
+              << bias_sum / vrows << " value_acc " << double(hits) / rows
               << " value_regret " << regret_sum / rows << std::endl;
     const char *names[4] = {"|root|<=50", "51-200", "201-500", ">500"};
     for (int b = 0; b < 4; ++b)
@@ -622,16 +650,20 @@ int main(int argl, const char **argc) {
     if (parser.has_option("policy_perm"))
       policy.load_permutation(parser.as<std::string>("policy_perm"));
     policy.load_bucket(parser.as<std::string>("policy_file"));
-  }  if constexpr (!POLICY_EMBEDDED) {
+  }
+  if constexpr (!POLICY_EMBEDDED) {
     if (!parser.has_option("policy_file")) {
-      std::cerr << "this build uses " << POLICY_BUCKETS << " policy-net buckets: the embedded "
-                << "policy net has " << EMBEDDED_BUCKETS << ", give --policy_file NET.quant" << std::endl;
+      std::cerr << "this build uses " << POLICY_BUCKETS
+                << " policy-net buckets: the embedded "
+                << "policy net has " << EMBEDDED_BUCKETS
+                << ", give --policy_file NET.quant" << std::endl;
       return 1;
     }
   }
 
   // --policy_dump FILE: prints the policy net's 128 raw outputs (white's move
-  // encodings) for every sample of a POL1 file, one line per sample (training-code check)
+  // encodings) for every sample of a POL1 file, one line per sample
+  // (training-code check)
   if (parser.has_option("policy_dump")) {
     std::ifstream in(parser.as<std::string>("policy_dump"), std::ios::binary);
     uint32_t magic = 0;
@@ -689,7 +721,10 @@ int main(int argl, const char **argc) {
       uint8_t n = 0;
       in.read(reinterpret_cast<char *>(rec), 18);
       in.read(reinterpret_cast<char *>(&n), 1);
-      struct Ch { uint8_t enc, cap; int16_t score; } ch[64];
+      struct Ch {
+        uint8_t enc, cap;
+        int16_t score;
+      } ch[64];
       for (int c = 0; c < n; ++c)
         in.read(reinterpret_cast<char *>(&ch[c]), 4);
       if (!in)
@@ -705,9 +740,13 @@ int main(int argl, const char **argc) {
       int best = 0, pred = 0;
       double maxl = -1e30;
       for (int c = 0; c < n; ++c) {
-        if (ch[c].score > ch[best].score) best = c;
+        if (ch[c].score > ch[best].score)
+          best = c;
         const double l = out[ch[c].enc] / 127.0 * POLICY_SCALE;
-        if (l > maxl) { maxl = l; pred = c; }
+        if (l > maxl) {
+          maxl = l;
+          pred = c;
+        }
       }
       double z = 0.0;
       for (int c = 0; c < n; ++c)
@@ -722,9 +761,9 @@ int main(int argl, const char **argc) {
       auto clampv = [](int v) { return std::clamp(v, -500, 500); };
       regret += clampv(ch[best].score) - clampv(ch[pred].score);
       const int reg = clampv(ch[best].score) - clampv(ch[pred].score);
-      tie10 += reg <= 10;   // as Experimental.py tie_tol
-      tie5 += reg <= 5;     // as Experimental.py top1_tie5
-      blunder += reg > 50;  // as Experimental.py blunder_cp
+      tie10 += reg <= 10;  // as Experimental.py tie_tol
+      tie5 += reg <= 5;    // as Experimental.py top1_tie5
+      blunder += reg > 50; // as Experimental.py blunder_cp
       top1 += (pred == best) || (ch[pred].score == ch[best].score);
       int better = 0;
       const double lb = out[ch[best].enc];
@@ -736,26 +775,27 @@ int main(int argl, const char **argc) {
     std::cout << "policy_eval rows " << rows << " top1(tie-aware) "
               << double(top1) / rows << " top3 " << double(top3) / rows
               << " ce_hard " << ce / rows << " regret " << regret / rows
-              << " top1_tie10 " << double(tie10) / rows
-              << " top1_tie5 " << double(tie5) / rows
-              << " blunder50 " << double(blunder) / rows
+              << " top1_tie10 " << double(tie10) / rows << " top1_tie5 "
+              << double(tie5) / rows << " blunder50 " << double(blunder) / rows
               << " pmax " << pmax_sum / rows << " entropy " << ent_sum / rows
               << std::endl;
     return 0;
   }
-  // --analyze: one JSON line for --position FEN (default start position): the legal
-  // moves (squares 1-32, captured squares), the policy net's logit and probability
-  // per move (quiet positions only: with a capture on the board the search does not
-  // use the policy) and the value net's static eval from the side to move.
-  // Used by the web page's Engine tab.
+  // --analyze: one JSON line for --position FEN (default start position): the
+  // legal moves (squares 1-32, captured squares), the policy net's logit and
+  // probability per move (quiet positions only: with a capture on the board the
+  // search does not use the policy) and the value net's static eval from the
+  // side to move. Used by the web page's Engine tab.
   if (parser.has_option("analyze")) {
     if (parser.has_option("policy_scale"))
       POLICY_SCALE = std::stof(parser.as<std::string>("policy_scale"));
-    // value of a position for the side to move from the value net after resolving the
-    // mandatory captures: with a capture on the board the side must take one (the best of
-    // them, recursively); a quiet position is evaluated by the net; no moves = loss
+    // value of a position for the side to move from the value net after
+    // resolving the mandatory captures: with a capture on the board the side
+    // must take one (the best of them, recursively); a quiet position is
+    // evaluated by the net; no moves = loss
     constexpr int NO_MOVES = 2000;
-    std::function<int(const Position &, int)> resolved = [&](const Position &p, int d) -> int {
+    std::function<int(const Position &, int)> resolved = [&](const Position &p,
+                                                             int d) -> int {
       MoveListe ml;
       Position t = p;
       get_moves(t, ml);
@@ -797,17 +837,20 @@ int main(int argl, const char **argc) {
       std::ostringstream js;
       js << "{\"fen\":\"" << pos.get_fen_string() << "\",\"side\":\""
          << (pos.color == BLACK ? 'B' : 'W') << "\",\"value\":" << value
-         << ",\"quiet\":" << (!pos.has_jumps(pos.get_color()) ? "true" : "false")
-         << ",\"policy\":" << (!capture && liste.length() > 0 ? "true" : "false")
+         << ",\"quiet\":"
+         << (!pos.has_jumps(pos.get_color()) ? "true" : "false")
+         << ",\"policy\":"
+         << (!capture && liste.length() > 0 ? "true" : "false")
          << ",\"policy_scale\":" << POLICY_SCALE << ",\"moves\":[";
       for (int k = 0; k < liste.length(); ++k) {
         const Move &m = liste[k];
         Position child = pos;
         child.make_move(m);
         const bool child_quiet = !child.has_jumps(child.get_color());
-        // value after the move for the mover: raw net eval of the child, and the value
-        // with the opponent's forced captures resolved
-        const Position cw = child.color == BLACK ? child.get_color_flip() : child;
+        // value after the move for the mover: raw net eval of the child, and
+        // the value with the opponent's forced captures resolved
+        const Position cw =
+            child.color == BLACK ? child.get_color_flip() : child;
         const int v_raw = -network.get_raw_eval(cw)[0];
         const int v = -resolved(child, 0);
         js << (k ? "," : "") << "{\"from\":" << m.get_from_index() + 1
@@ -827,12 +870,14 @@ int main(int argl, const char **argc) {
       return js.str();
     };
     if (parser.has_option("position")) {
-      std::cout << analyze_one(Position::pos_from_fen(parser.as<std::string>("position")))
+      std::cout << analyze_one(Position::pos_from_fen(
+                       parser.as<std::string>("position")))
                 << std::endl;
       return 0;
     }
-    // no --position: serve FENs from stdin, one JSON line each ("terminate" ends);
-    // the web page keeps this process running (no net decoding per request)
+    // no --position: serve FENs from stdin, one JSON line each ("terminate"
+    // ends); the web page keeps this process running (no net decoding per
+    // request)
     std::string line;
     while (std::getline(std::cin, line)) {
       if (!line.empty() && line.back() == '\r')
@@ -898,7 +943,8 @@ int main(int argl, const char **argc) {
   }
   set_num_threads(num_threads);
 
-  // tunable search parameters: --<NAME> <value> (--list_params is handled before the net checks)
+  // tunable search parameters: --<NAME> <value> (--list_params is handled
+  // before the net checks)
   for (auto &p : tune_params()) {
     if (parser.has_option(p.name))
       set_param(p.name, parser.as<int>(p.name));
@@ -950,16 +996,19 @@ int main(int argl, const char **argc) {
       if (parser.has_option("book_probe"))
         return 1;
     } else {
-      book_level = parser.has_option("book_level") ? parser.as<int>("book_level") : 2;
+      book_level =
+          parser.has_option("book_level") ? parser.as<int>("book_level") : 2;
       std::cerr << "book: " << opening_book.size() << " positions, level "
                 << book_level << std::endl;
     }
   }
   if (parser.has_option("book_probe")) {
-    const auto pos = Position::pos_from_fen(parser.as<std::string>("book_probe"));
+    const auto pos =
+        Position::pos_from_fen(parser.as<std::string>("book_probe"));
     for (const auto &[m, v] : opening_book.lookup(pos)) {
       std::cout << m.get_from_index() + 1 << (m.is_capture() ? "x" : "-")
-                << m.get_to_index() + 1 << " " << m.captures << " " << v << "\n";
+                << m.get_to_index() + 1 << " " << m.captures << " " << v
+                << "\n";
     }
     std::cout << "end" << std::endl;
     return 0;
@@ -1061,9 +1110,8 @@ int main(int argl, const char **argc) {
                 .count();
       bench_nodes += total_nodes();
     }
-    std::cout << "bench nodes " << bench_nodes << " time_ms "
-              << (uint64_t)ms << " nps "
-              << (uint64_t)(bench_nodes / std::max(ms, 1.0) * 1000.0)
+    std::cout << "bench nodes " << bench_nodes << " time_ms " << (uint64_t)ms
+              << " nps " << (uint64_t)(bench_nodes / std::max(ms, 1.0) * 1000.0)
               << std::endl;
     return 0;
   }
@@ -1095,8 +1143,8 @@ int main(int argl, const char **argc) {
                                    std::cout);
       if (!rm.empty())
         std::cout << "bestmove " << rm[0].move.get_from_index() + 1 << "-"
-                  << rm[0].move.get_to_index() + 1 << " score "
-                  << rm[0].score << std::endl;
+                  << rm[0].move.get_to_index() + 1 << " score " << rm[0].score
+                  << std::endl;
     }
 
     return 0;
@@ -1120,9 +1168,9 @@ int main(int argl, const char **argc) {
         parser.has_option("child-time") ? parser.as<int>("child-time") : time;
     // Node budget instead of a time limit (reproducible labels, independent of
     // the CPU load): --nodes N for every search, or --nodes_phase A,B,C,D for
-    // positions with >= 17, 13-16, 9-12 and <= 8 pieces (root and child searches
-    // alike, by the searched position's piece count). The time limit then only
-    // serves as a safety net.
+    // positions with >= 17, 13-16, 9-12 and <= 8 pieces (root and child
+    // searches alike, by the searched position's piece count). The time limit
+    // then only serves as a safety net.
     std::array<size_t, 4> phase_nodes;
     phase_nodes.fill(max_nodes);
     if (parser.has_option("nodes_phase")) {
@@ -1143,8 +1191,8 @@ int main(int argl, const char **argc) {
 
     TT.resize_in_mb(hash_size);
     // --no_mlh: the root value is searched without MLH (value label), child
-    // searches with MLH (policy labels). Confirmed to the rescorer (Training/Rust
-    // Data.rs), which refuses engines that do not print it.
+    // searches with MLH (policy labels). Confirmed to the rescorer
+    // (Training/Rust Data.rs), which refuses engines that do not print it.
     if (no_mlh)
       std::cout << "no_mlh" << std::endl;
     std::string current;
@@ -1156,13 +1204,16 @@ int main(int argl, const char **argc) {
       TT.age_counter++;
       const auto pos = Position::pos_from_fen(current);
 
-      // value-only rescoring with an endgame database (--tb_path): a position that is
-      // in the database (no capture for either side) gets its exact value at once,
-      // without a search: draw 0, win / loss +-10000 as the search would return it
+      // value-only rescoring with an endgame database (--tb_path): a position
+      // that is in the database (no capture for either side) gets its exact
+      // value at once, without a search: draw 0, win / loss +-10000 as the
+      // search would return it
       if (!children && label_diag_ms == 0 && tablebase.loaded()) {
         const TB_RESULT tb = tablebase.probe(pos);
         if (tb != TB_RESULT::UNKNOWN) {
-          std::cout << (tb == TB_RESULT::WIN ? -TB_LOSS : tb == TB_RESULT::LOSS ? TB_LOSS : 0)
+          std::cout << (tb == TB_RESULT::WIN    ? -TB_LOSS
+                        : tb == TB_RESULT::LOSS ? TB_LOSS
+                                                : 0)
                     << std::endl;
           continue;
         }
@@ -1174,17 +1225,18 @@ int main(int argl, const char **argc) {
         TT.clear(); // no entries of the previous (deep) reference search
       const Value root_value = search_value(pos, root_time, budget(pos));
       if (label_diag_ms > 0) {
-        // label diagnostics: root bookkeeping of this search + a deeper reference
+        // label diagnostics: root bookkeeping of this search + a deeper
+        // reference
         const RootDiag d = root_diag;
         TT.clear();
         const Value ref = search_value(pos, label_diag_ms, SIZE_MAX);
         const RootDiag r = root_diag;
         std::cout << "diag " << pos.piece_count() << " " << d.nodes << " "
                   << d.completed_depth << " " << d.completed_score << " "
-                  << d.interrupted << " " << d.partial_used << " " << d.partial_lower
-                  << " " << d.fail_lows << " " << d.fail_highs << " " << root_value
-                  << " " << ref << " " << r.completed_depth << " " << d.fail_low_score
-                  << std::endl;
+                  << d.interrupted << " " << d.partial_used << " "
+                  << d.partial_lower << " " << d.fail_lows << " "
+                  << d.fail_highs << " " << root_value << " " << ref << " "
+                  << r.completed_depth << " " << d.fail_low_score << std::endl;
         set_mlh(true);
         continue;
       }
@@ -1243,8 +1295,7 @@ int main(int argl, const char **argc) {
     reservoir.enabled = true;
     reservoir.generator.seed(adj_seed ^ 0xD1B54A32D192ED03ull);
     if (parser.has_option("sample_prob"))
-      reservoir.sample_prob =
-          std::stod(parser.as<std::string>("sample_prob"));
+      reservoir.sample_prob = std::stod(parser.as<std::string>("sample_prob"));
     if (parser.has_option("sample_cap"))
       reservoir.max_samples = parser.as<int>("sample_cap");
     if (parser.has_option("sample_bands")) {
@@ -1334,8 +1385,10 @@ int main(int argl, const char **argc) {
           const TB_RESULT tb = tablebase.probe(board.get_position());
           if (tb != TB_RESULT::UNKNOWN) {
             const Color mover = board.get_mover();
-            result = tb == TB_RESULT::DRAW ? DRAW
-                     : color_to_result(tb == TB_RESULT::WIN ? mover : ~mover);
+            result =
+                tb == TB_RESULT::DRAW
+                    ? DRAW
+                    : color_to_result(tb == TB_RESULT::WIN ? mover : ~mover);
             break;
           }
         }
@@ -1489,7 +1542,7 @@ int main(int argl, const char **argc) {
       std::cout << "update_ready"
                 << "\n";
     } else if (current == "report_score") {
-      report_score = true;         // no reply (older match tools never send it)
+      report_score = true; // no reply (older match tools never send it)
     } else if (current == "search") {
       std::string time_string;
       std::cin >> time_string;
@@ -1500,7 +1553,7 @@ int main(int argl, const char **argc) {
       bool have_score = false;
       Value score = 0;
       if (auto bm = book_move(board.get_position())) {
-        bestMove = *bm;            // opening book (--book_file)
+        bestMove = *bm; // opening book (--book_file)
       } else {
         auto root_moves =
             searchValueMultiPV(board, 1, MAX_PLY, std::stoi(time_string),
