@@ -1,7 +1,8 @@
 // netpack_tool: packs a quantised net (.quant) into the compressed .dhn format of
 // NetPack.h and checks the round trip with the engine's decoder.
 //
-//   NetPack pack   NET.quant L1 L2 L3 OUT NB NET.dhn   (verifies the result)
+//   NetPack pack   NET.quant L1 L2 L3 OUT NB [RES RD] NET.dhn   (verifies the result;
+//                  RES RD: residual value net, e.g. 2048 32 32 1 128 8 4)
 //   NetPack unpack NET.dhn NET.quant
 //   NetPack check  NET.dhn NET.quant [NET2.dhn NET2.quant ...]   (compare + timing)
 //
@@ -326,38 +327,29 @@ static std::vector<uint8_t> encode_best(uint32_t G, uint32_t R, uint32_t C,
   return o;
 }
 
-// file order: acc weights, acc biases, then per layer and bucket weights + biases
-static std::vector<uint8_t> assemble(const Arch &a, const std::vector<int64_t> *t) {
-  uint32_t shp[8][4];
-  tensor_shapes(a, shp);
+// file order: the groups of layout(), each repeating its tensors per bucket
+static std::vector<uint8_t> assemble(const Layout &lay, const std::vector<std::vector<int64_t>> &t) {
   size_t total = 0;
-  for (int k = 0; k < 8; ++k)
-    total += t[k].size() * shp[k][3];
+  for (size_t k = 0; k < lay.t.size(); ++k)
+    total += t[k].size() * lay.t[k].bytes;
   std::vector<uint8_t> out(total);
   uint8_t *o = out.data();
-  auto put = [&](const int64_t *v, size_t n, int bytes) {
-    for (size_t i = 0; i < n; ++i) {
-      const uint64_t u = (uint64_t)v[i]; // two's complement, little endian
-      for (int b = 0; b < bytes; ++b)
-        *o++ = (uint8_t)(u >> (8 * b));
-    }
-  };
-  for (int k = 0; k < 2; ++k)
-    put(t[k].data(), t[k].size(), (int)shp[k][3]);
-  for (int l = 2; l < 8; l += 2) {
-    const size_t nw = (size_t)shp[l][1] * shp[l][2], nb = shp[l + 1][2];
-    for (uint32_t b = 0; b < a.NB; ++b) {
-      put(t[l].data() + b * nw, nw, (int)shp[l][3]);
-      put(t[l + 1].data() + b * nb, nb, (int)shp[l + 1][3]);
-    }
-  }
+  for (const auto &g : lay.groups)
+    for (uint32_t b = 0; b < lay.t[g[0]].G; ++b)
+      for (int k : g) {
+        const size_t n = (size_t)lay.t[k].R * lay.t[k].C;
+        for (size_t i = 0; i < n; ++i) {
+          const uint64_t u = (uint64_t)t[k][b * n + i]; // two's complement, little endian
+          for (uint32_t c = 0; c < lay.t[k].bytes; ++c)
+            *o++ = (uint8_t)(u >> (8 * c));
+        }
+      }
   return out;
 }
 
-// splits a .quant file into the 8 tensors of Network<L1,L2,L3,Out,NB>
-static void split(const std::vector<uint8_t> &d, const Arch &a, std::vector<int64_t> *t) {
-  uint32_t shp[8][4];
-  tensor_shapes(a, shp);
+// splits a .quant file into the tensors of layout() (each [G][R][C])
+static std::vector<std::vector<int64_t>> split(const std::vector<uint8_t> &d, const Layout &lay) {
+  std::vector<std::vector<int64_t>> t(lay.t.size());
   size_t o = 0;
   auto get = [&](int bytes) -> int64_t {
     if (o + bytes > d.size()) {
@@ -371,36 +363,32 @@ static void split(const std::vector<uint8_t> &d, const Arch &a, std::vector<int6
     const int sh = 64 - 8 * bytes; // sign extension
     return (int64_t)(u << sh) >> sh;
   };
-  for (int k = 0; k < 2; ++k) {
-    t[k].resize((size_t)shp[k][0] * shp[k][1] * shp[k][2]);
-    for (auto &v : t[k])
-      v = get((int)shp[k][3]);
-  }
-  for (int l = 2; l < 8; l += 2) {
-    const size_t nw = (size_t)shp[l][1] * shp[l][2], nb = shp[l + 1][2];
-    t[l].resize(a.NB * nw);
-    t[l + 1].resize(a.NB * nb);
-    for (uint32_t b = 0; b < a.NB; ++b) {
-      for (size_t i = 0; i < nw; ++i)
-        t[l][b * nw + i] = get((int)shp[l][3]);
-      for (size_t i = 0; i < nb; ++i)
-        t[l + 1][b * nb + i] = get((int)shp[l + 1][3]);
-    }
-  }
+  for (const auto &g : lay.groups)
+    for (uint32_t b = 0; b < lay.t[g[0]].G; ++b)
+      for (int k : g)
+        for (size_t i = 0, n = (size_t)lay.t[k].R * lay.t[k].C; i < n; ++i)
+          t[k].push_back(get((int)lay.t[k].bytes));
   if (o != d.size()) {
     std::fprintf(stderr, "file size %zu does not match the architecture (%zu bytes)\n", d.size(), o);
     std::exit(1);
   }
+  return t;
 }
 
-static Arch arch_args(char **argv) {
-  return Arch{(uint32_t)std::atoi(argv[0]), (uint32_t)std::atoi(argv[1]),
-              (uint32_t)std::atoi(argv[2]), (uint32_t)std::atoi(argv[3]),
-              (uint32_t)std::atoi(argv[4])};
+// L1 L2 L3 OUT NB [RES RD]
+static Arch arch_args(char **argv, bool res) {
+  Arch a{(uint32_t)std::atoi(argv[0]), (uint32_t)std::atoi(argv[1]), (uint32_t)std::atoi(argv[2]),
+         (uint32_t)std::atoi(argv[3]), (uint32_t)std::atoi(argv[4])};
+  if (res) {
+    a.RES = (uint32_t)std::atoi(argv[5]);
+    a.RD = (uint32_t)std::atoi(argv[6]);
+    if (a.RES == 0 || a.RD == 0) {
+      std::fprintf(stderr, "RES and RD must be > 0\n");
+      std::exit(1);
+    }
+  }
+  return a;
 }
-
-static const char *names[8] = {"acc weights", "acc biases", "l1 weights", "l1 biases",
-                               "l2 weights",  "l2 biases",  "out weights", "out biases"};
 
 int main(int argc, char **argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
@@ -408,25 +396,33 @@ int main(int argc, char **argv) {
     g_random = std::strtoull(e, nullptr, 10) * 0x9E3779B97F4A7C15ull | 1;
   if (const char *e = std::getenv("NETPACK_MAXPB"))
     g_maxpb = std::max(10, std::min(15, std::atoi(e)));
-  if (cmd == "pack" && argc == 9) {
+  // pack NET.quant L1 L2 L3 OUT NB [RES RD] NET.dhn (RES RD: residual value net)
+  if (cmd == "pack" && (argc == 9 || argc == 11)) {
+    const bool res = argc == 11;
     const std::vector<uint8_t> d = read_file(argv[2]);
-    const Arch a = arch_args(argv + 3);
-    std::vector<int64_t> t[8];
-    split(d, a, t);
-    if (assemble(a, t) != d) {
+    const Arch a = arch_args(argv + 3, res);
+    const Layout lay = layout(a);
+    const std::vector<std::vector<int64_t>> t = split(d, lay);
+    if (assemble(lay, t) != d) {
       std::fprintf(stderr, "internal error: split/assemble is not the identity\n");
       return 2;
     }
-    uint32_t shp[8][4];
-    tensor_shapes(a, shp);
-    std::vector<uint8_t> o = {'D', 'H', 'N', '4'};
+    std::vector<uint8_t> o = {'D', 'H', 'N', (uint8_t)(res ? '5' : '4')};
     put_le<uint64_t>(o, d.size());
     put_le<uint64_t>(o, fnv64(d.data(), d.size()));
     for (uint32_t v : {a.L1, a.L2, a.L3, a.Out, a.NB})
       put_le<uint32_t>(o, v);
-    std::printf("%s: Network<%u,%u,%u,%u,%u>\n", argv[2], a.L1, a.L2, a.L3, a.Out, a.NB);
-    for (int k = 0; k < 8; ++k) {
-      const std::vector<uint8_t> b = encode_best(shp[k][0], shp[k][1], shp[k][2], t[k], names[k], true);
+    if (res) {
+      put_le<uint32_t>(o, a.RES);
+      put_le<uint32_t>(o, a.RD);
+      std::printf("%s: Network<%u,%u,%u,%u,%u>, residual: %u buckets, depth %u\n", argv[2], a.L1, a.L2,
+                  a.L3, a.Out, a.NB, a.RES, a.RD);
+    } else {
+      std::printf("%s: Network<%u,%u,%u,%u,%u>\n", argv[2], a.L1, a.L2, a.L3, a.Out, a.NB);
+    }
+    for (size_t k = 0; k < lay.t.size(); ++k) {
+      const std::vector<uint8_t> b =
+          encode_best(lay.t[k].G, lay.t[k].R, lay.t[k].C, t[k], lay.names[k].c_str(), true);
       o.insert(o.end(), b.begin(), b.end());
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -437,20 +433,18 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "ROUND TRIP FAILED: decoded bytes differ from the original\n");
       return 2;
     }
-    write_file(argv[8], o);
-    std::printf("%s: %zu -> %zu bytes (%.1f %%), round trip identical, decode %.1f ms\n", argv[8],
+    const char *out = argv[argc - 1];
+    write_file(out, o);
+    std::printf("%s: %zu -> %zu bytes (%.1f %%), round trip identical, decode %.1f ms\n", out,
                 d.size(), o.size(), 100.0 * o.size() / d.size(), ms);
     return 0;
   }
-  if (cmd == "est" && argc == 9) { // one tensor only (experiments)
+  if (cmd == "est" && argc == 9) { // one tensor only (experiments, plain nets)
     const std::vector<uint8_t> d = read_file(argv[2]);
-    const Arch a = arch_args(argv + 3);
-    std::vector<int64_t> t[8];
-    split(d, a, t);
-    uint32_t shp[8][4];
-    tensor_shapes(a, shp);
+    const Layout lay = layout(arch_args(argv + 3, false));
+    const std::vector<std::vector<int64_t>> t = split(d, lay);
     const int k = std::atoi(argv[8]);
-    encode_best(shp[k][0], shp[k][1], shp[k][2], t[k], names[k], true);
+    encode_best(lay.t[k].G, lay.t[k].R, lay.t[k].C, t[k], lay.names[k].c_str(), true);
     return 0;
   }
   if (cmd == "unpack" && argc == 4) {
@@ -476,7 +470,7 @@ int main(int argc, char **argv) {
     std::printf("total decode time %.1f ms (single thread)\n", total);
     return 0;
   }
-  std::fprintf(stderr, "usage: NetPack pack NET.quant L1 L2 L3 OUT NB NET.dhn\n"
+  std::fprintf(stderr, "usage: NetPack pack NET.quant L1 L2 L3 OUT NB [RES RD] NET.dhn\n"
                        "       NetPack unpack NET.dhn NET.quant\n"
                        "       NetPack check NET.dhn NET.quant [NET2.dhn NET2.quant ...]\n");
   return 1;

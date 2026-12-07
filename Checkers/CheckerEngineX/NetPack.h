@@ -19,7 +19,10 @@
 //  - values with |v| >= T are coded as an escape class (log2) + raw mantissa bits.
 //
 // Format (little endian):
-//   net:    "DHN4" u64 size u64 checksum u32 L1 L2 L3 Out NB, then 8 tensors:
+//   net:    "DHN4" u64 size u64 checksum u32 L1 L2 L3 Out NB, then 8 tensors (plain net),
+//           or "DHN5" ... u32 L1 L2 L3 Out NB RES RD, then the tensors of layout() (residual
+//           value net: plain head, RD - 1 residual layers, output layer, activation biases);
+//           plain net:
 //           acc weights [120][1][2*L1] int16, acc biases [1][1][2*L1] int16,
 //           layer1 weights [NB][L2][L1] int8, biases [NB][1][L2] int32,
 //           layer2 weights [NB][L3][L2] int8, biases [NB][1][L3] int32,
@@ -41,6 +44,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace netpack {
@@ -266,21 +271,60 @@ inline void decode_tensor(Reader &r, uint32_t G, uint32_t R, uint32_t C, const D
 
 struct Arch {
   uint32_t L1, L2, L3, Out, NB;
+  uint32_t RES = 0, RD = 0; // residual value net: RES buckets, depth RD (0 = plain net)
 };
 
-// tensor shapes {G, R, C, element bytes} of Network<L1,L2,L3,Out,NB>
-inline void tensor_shapes(const Arch &a, uint32_t shp[8][4]) {
-  const uint32_t s[8][4] = {{120, 1, 2 * a.L1, 2}, {1, 1, 2 * a.L1, 2},
-                            {a.NB, a.L2, a.L1, 1}, {a.NB, 1, a.L2, 4},
-                            {a.NB, a.L3, a.L2, 1}, {a.NB, 1, a.L3, 4},
-                            {a.NB, a.Out, a.L3, 1}, {a.NB, 1, a.Out, 4}};
-  std::memcpy(shp, s, sizeof(s));
+struct Tensor {
+  uint32_t G, R, C, bytes; // G groups (buckets) of R x C values, element size
+};
+
+// The .quant file as a list of tensor groups in file order; a group repeats its tensors
+// interleaved G times (per bucket: weights, then biases).
+// Plain Network<L1,L2,L3,Out,NB>: [acc weights], [acc biases], [l1 weights, l1 biases],
+// [l2 weights, l2 biases], [out weights, out biases].
+// Residual value net (RES buckets, depth RD; L3 unused): [acc weights], [acc biases],
+// [l1 weights, l1 biases] (NB), RD - 1 x [residual weights [L2][2*L2] int8, biases [L2] int32]
+// (RES), [out weights [Out][RD*2*L2] int8, biases [Out] int32] (RES), [activation biases
+// [RD][2*L2] int32] (RES): the order of Network::load_from_array.
+struct Layout {
+  std::vector<Tensor> t;
+  std::vector<std::vector<int>> groups;
+  std::vector<std::string> names;
+};
+
+inline Layout layout(const Arch &a) {
+  Layout l;
+  auto group = [&](std::initializer_list<std::pair<Tensor, std::string>> ts) {
+    std::vector<int> g;
+    for (const auto &x : ts) {
+      g.push_back((int)l.t.size());
+      l.t.push_back(x.first);
+      l.names.push_back(x.second);
+    }
+    l.groups.push_back(g);
+  };
+  group({{{120, 1, 2 * a.L1, 2}, "acc weights"}});
+  group({{{1, 1, 2 * a.L1, 2}, "acc biases"}});
+  group({{{a.NB, a.L2, a.L1, 1}, "l1 weights"}, {{a.NB, 1, a.L2, 4}, "l1 biases"}});
+  if (a.RES == 0) {
+    group({{{a.NB, a.L3, a.L2, 1}, "l2 weights"}, {{a.NB, 1, a.L3, 4}, "l2 biases"}});
+    group({{{a.NB, a.Out, a.L3, 1}, "out weights"}, {{a.NB, 1, a.Out, 4}, "out biases"}});
+  } else {
+    for (uint32_t i = 0; i + 1 < a.RD; ++i)
+      group({{{a.RES, a.L2, 2 * a.L2, 1}, "res" + std::to_string(i + 1) + " weights"},
+             {{a.RES, 1, a.L2, 4}, "res" + std::to_string(i + 1) + " biases"}});
+    group({{{a.RES, a.Out, a.RD * 2 * a.L2, 1}, "out weights"}, {{a.RES, 1, a.Out, 4}, "out biases"}});
+    group({{{a.RES, a.RD, 2 * a.L2, 4}, "act biases"}});
+  }
+  return l;
 }
 
 // decodes a .dhn blob into the bytes of the original .quant file (verified)
+// "DHN4": plain net (header L1 L2 L3 Out NB), "DHN5": residual value net (+ RES RD)
 inline std::vector<uint8_t> unpack(const unsigned char *data, size_t size) {
   Reader r{data, data + size};
-  if (size < 4 || std::memcmp(data, "DHN4", 4) != 0)
+  const bool res = size >= 4 && std::memcmp(data, "DHN5", 4) == 0;
+  if (size < 4 || (!res && std::memcmp(data, "DHN4", 4) != 0))
     fail("magic");
   r.p += 4;
   const uint64_t out_size = r.get<uint64_t>();
@@ -291,37 +335,38 @@ inline std::vector<uint8_t> unpack(const unsigned char *data, size_t size) {
   a.L3 = r.get<uint32_t>();
   a.Out = r.get<uint32_t>();
   a.NB = r.get<uint32_t>();
+  if (res) {
+    a.RES = r.get<uint32_t>();
+    a.RD = r.get<uint32_t>();
+    if (a.RES == 0 || a.RES > 4096 || a.RD < 1 || a.RD > 64)
+      fail("architecture");
+  }
   if (a.L1 == 0 || a.L1 > 65536 || a.L2 > 4096 || a.L3 > 4096 || a.Out > 4096 || a.NB > 4096)
     fail("architecture");
-  uint32_t shp[8][4];
-  tensor_shapes(a, shp);
-  // file layout: acc weights, acc biases, then per layer and bucket weights + biases
+  const Layout lay = layout(a);
   size_t total = 0;
-  for (int k = 0; k < 8; ++k)
-    total += (size_t)shp[k][0] * shp[k][1] * shp[k][2] * shp[k][3];
+  for (const Tensor &x : lay.t)
+    total += (size_t)x.G * x.R * x.C * x.bytes;
   if (total != out_size || total > (1ull << 30))
     fail("size");
   std::vector<uint8_t> out(total);
-  Dest d[8];
+  std::vector<Dest> d(lay.t.size());
   size_t off = 0;
-  for (int k = 0; k < 2; ++k) {
-    d[k].out = out.data() + off;
-    d[k].gstride = (size_t)shp[k][1] * shp[k][2] * shp[k][3];
-    d[k].bytes = (int)shp[k][3];
-    off += (size_t)shp[k][0] * d[k].gstride;
+  for (const auto &g : lay.groups) {
+    size_t stride = 0;
+    for (int k : g)
+      stride += (size_t)lay.t[k].R * lay.t[k].C * lay.t[k].bytes;
+    size_t in = 0;
+    for (int k : g) {
+      d[k].out = out.data() + off + in;
+      d[k].gstride = stride;
+      d[k].bytes = (int)lay.t[k].bytes;
+      in += (size_t)lay.t[k].R * lay.t[k].C * lay.t[k].bytes;
+    }
+    off += (size_t)lay.t[g[0]].G * stride;
   }
-  for (int l = 2; l < 8; l += 2) {
-    const size_t nw = (size_t)shp[l][1] * shp[l][2] * shp[l][3];
-    const size_t nb = (size_t)shp[l + 1][2] * shp[l + 1][3];
-    d[l].out = out.data() + off;
-    d[l + 1].out = out.data() + off + nw;
-    d[l].gstride = d[l + 1].gstride = nw + nb;
-    d[l].bytes = (int)shp[l][3];
-    d[l + 1].bytes = (int)shp[l + 1][3];
-    off += (size_t)a.NB * (nw + nb);
-  }
-  for (int k = 0; k < 8; ++k)
-    decode_tensor(r, shp[k][0], shp[k][1], shp[k][2], d[k], false);
+  for (size_t k = 0; k < lay.t.size(); ++k)
+    decode_tensor(r, lay.t[k].G, lay.t[k].R, lay.t[k].C, d[k], false);
   if (r.p != r.end)
     fail("trailing bytes");
   if (fnv64(out.data(), out.size()) != sum)
