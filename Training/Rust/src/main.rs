@@ -4,6 +4,7 @@
 #![feature(core_intrinsics)]
 pub mod Data;
 pub mod Histogram;
+pub mod Pack;
 pub mod Pos;
 pub mod Sample;
 pub mod TableBase;
@@ -52,6 +53,11 @@ fn main() -> anyhow::Result<()> {
     //   movegen vrescore <in> <out> <workers> [A,B,C,D] (value net: root value only, same
     //                                                budget and root search; POL1, no children)
     //   movegen pol2samples <in.pol1> <out.samples> (positions of a POL1 file, labels zeroed)
+    //   movegen pack <in.pol1> <out.dhz> [threads] [block=RECORDS] [verify=0|1]
+    //                                               lossless compression of a POL1 file with a model
+    //                                               of the records (Pack.rs); every block is decoded
+    //                                               again and compared unless verify=0
+    //   movegen unpack <in.dhz> <out.pol1> [threads] (byte-identical to the packed input)
     //   movegen book <in> <out> <workers> <plies> [min max] [max_positions]
     //                                               opening book: positions <plies> deeper, depth-1
     //                                               score in [min,max] (default -55..55)
@@ -182,6 +188,18 @@ fn main() -> anyhow::Result<()> {
             }
             "pol2samples" => {
                 Data::pol1_to_samples(&args[2], &args[3])?;
+            }
+            "pack" | "unpack" => {
+                let threads: usize = args.get(4).filter(|a| !a.contains('=')).map(|a| a.parse()).transpose()?
+                    .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+                let opt = |k: &str| args.iter().skip(4).find_map(|a| a.strip_prefix(k).map(str::to_string));
+                if args[1] == "pack" {
+                    let block: u64 = opt("block=").map(|v| v.parse()).transpose()?.unwrap_or(8_000_000);
+                    let verify = opt("verify=").map(|v| v != "0").unwrap_or(true);
+                    Pack::pack(&args[2], &args[3], threads, block, verify)?;
+                } else {
+                    Pack::unpack(&args[2], &args[3], threads)?;
+                }
             }
             "pshuffle" => {
                 Data::shuffle_policy_external(&args[2], &args[3], 64)?;

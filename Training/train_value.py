@@ -66,11 +66,19 @@ if __name__ == "__main__":
                          "blocks differ between epochs)")
     ap.add_argument("--lr", type=float, default=5.0e-3, help="peak learning rate")
     ap.add_argument("--optimizer", choices=("rangerlite", "radam", "adamw"), default="rangerlite")
+    ap.add_argument("--weight-decay", type=float, default=0.0,
+                    help="decoupled weight decay (AdamW style: each step w -= lr * wd * w), all optimizers")
     ap.add_argument("--schedule", choices=("step", "cosine"), default="cosine",
                     help="cosine (default, best in the 2026-11-25 stage-1 runs): per step, ends at 0.93**29 of the peak; step: x gamma per epoch (same total decay)")
     ap.add_argument("--warmup", type=float, default=0.0,
                     help="cosine: linear warm-up as a fraction of all steps")
     ap.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    ap.add_argument("--min-pieces", type=int, default=0,
+                    help="train only on positions with at least N pieces (e.g. 9: none the 8-piece tablebase "
+                         "answers in play); an epoch keeps its number of batches; validation is not filtered")
+    ap.add_argument("--low-keep", type=float, default=0.0,
+                    help="with --min-pieces: keep this random share of the positions below it (e.g. 0.2, like "
+                         "loss weight 0.2 for them without computing the rest; 0 = skip all)")
     ap.add_argument("--buffer-size", type=int, default=5_000_000,
                     help="shuffle buffer of the training loader (samples)")
     ap.add_argument("--no-cudagraphs", dest="cudagraphs", action="store_false",
@@ -106,6 +114,7 @@ if __name__ == "__main__":
                                       res_buckets=args.res_buckets, res_depth=args.res_depth)
     model.ft8 = args.ft8
     model.opt_name = args.optimizer
+    model.weight_decay = args.weight_decay
     model.base_lr = args.lr
     model.schedule = args.schedule
     model.warmup_frac = args.warmup
@@ -118,7 +127,7 @@ if __name__ == "__main__":
     model.gamma = 0.93 ** (29 / max(1, args.max_epochs - 1))
     print(f"lr schedule: {args.schedule}, {args.max_epochs} epochs, peak lr {args.lr:.1e}, "
           f"final lr {args.lr * 0.93 ** 29:.2e}" + (f", gamma {model.gamma:.4f}" if args.schedule == "step" else ""))
-    data = Experimental.PolicyLitDataModule(num_buckets=args.buckets, train_data=args.train, train_limit=args.train_limit, val_data=args.val,
+    data = Experimental.PolicyLitDataModule(num_buckets=args.buckets, train_data=args.train, train_limit=args.train_limit, train_min_pieces=args.min_pieces, train_low_keep=args.low_keep, val_data=args.val,
                                             batch_size=args.batch_size,
                                             buffer_size=args.buffer_size, kind="value",
                                             rotate=args.rotate_epochs)

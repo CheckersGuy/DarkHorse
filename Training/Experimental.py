@@ -716,21 +716,23 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
     total_steps = None          # cosine: number of optimizer steps of the run
     warmup_frac = 0.0           # cosine: linear warm-up share of total_steps
     final_lr_ratio = 0.93 ** 29  # cosine ends where the 30-epoch step schedule ended
+    weight_decay = 0.0          # decoupled weight decay (--weight-decay; AdamW style: w -= lr * wd * w)
 
     def configure_optimizers(self):
         lr = self.base_lr
         groups = self.bucket_param_groups(lr, self.delta_lr_mult)
         if self.opt_name == "adamw":
             optimizer = torch.optim.AdamW(groups, lr=lr, betas=(0.95, 0.999), eps=1.0e-5,
-                                          weight_decay=0.0, fused=True)
+                                          weight_decay=self.weight_decay, fused=True)
         elif self.use_compile:
             # same update as RangerLite, compiled (see FastRangerLite);
             # radam = the same without lookahead
             optimizer = FastRangerLite(groups, lr=lr, eps=1.0e-5, cudagraphs=self.use_cudagraphs,
+                                       weight_decay=self.weight_decay,
                                        lookahead_steps=6 if self.opt_name == "rangerlite" else 10**12)
         else:
             assert self.opt_name == "rangerlite", "--no-compile only supports rangerlite"
-            optimizer = RangerLite(groups, lr=lr, eps=1.0e-5, weight_decay=0.0)
+            optimizer = RangerLite(groups, lr=lr, eps=1.0e-5, weight_decay=self.weight_decay)
         if self.schedule == "cosine":
             total = max(1, int(self.total_steps))
             warm = int(self.warmup_frac * total)
@@ -1157,7 +1159,7 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
     Use it for validation so every validation epoch sees the same samples."""
 
     def __init__(self, batch_size, buffer_size, file_path, shuffle=True, one_pass=False,
-                 rotate=False, limit=0):
+                 rotate=False, limit=0, min_pieces=0, low_keep=0.0):
         super().__init__()
         # rotate: every pass over the file starts at a random record, so the shuffle
         # buffers (blocks of buffer_size consecutive samples) differ between epochs
@@ -1178,9 +1180,16 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
         self.limit = int(limit or 0)
         if self.limit:
             self.num_samples = min(self.num_samples, self.limit)
+        # min_pieces > 0: positions with fewer pieces are skipped by the loader (--min-pieces); an
+        # epoch keeps its number of batches (num_samples / batch size), i.e. the same compute
+        self.min_pieces = int(min_pieces or 0)
+        self.low_keep = float(low_keep or 0.0)   # share of those positions kept anyway (--low-keep)
         self._served = 0
 
     def _make_loader(self):
+        if self.min_pieces:   # needs the loader with the min_pieces option (2026-12-06)
+            return string_sum.PolicyBatchProvider(self.file_path, self.buffer_size, self.batch_size, self.shuffle,
+                                                  self.rotate, self.limit, self.min_pieces, self.low_keep)
         if self.limit:  # needs the loader with the limit option (2026-11-29)
             return string_sum.PolicyBatchProvider(
                 self.file_path, self.buffer_size, self.batch_size, self.shuffle, self.rotate, self.limit)
@@ -1560,12 +1569,12 @@ class PolicyLitDataModule(pl.LightningDataModule):
     """kind="value": the same POL1 files for the value net (root value as target)"""
 
     def __init__(self, train_data, val_data, buffer_size=5_000_000, batch_size=8192,
-                 kind="policy", rotate=True, train_limit=0, num_buckets=128):
+                 kind="policy", rotate=True, train_limit=0, num_buckets=128, train_min_pieces=0, train_low_keep=0.0):
         super().__init__()
         self.kind = kind
         self.num_buckets = num_buckets
         self.train_set = PolicyBatchDataSet(
-            batch_size, buffer_size, train_data, True, rotate=rotate, limit=train_limit)
+            batch_size, buffer_size, train_data, True, rotate=rotate, limit=train_limit, min_pieces=train_min_pieces, low_keep=train_low_keep)
         self.val_set = PolicyBatchDataSet(
             batch_size, 10**9, val_data, False, one_pass=True)
 

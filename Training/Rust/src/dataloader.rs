@@ -109,7 +109,11 @@ impl PolicyDataLoader {
     /// (blocks of `capacity` consecutive records) differ from pass to pass.
     /// `limit` > 0: only the first `limit` records are used (a training subset of a
     /// shuffled file); the passes wrap around within them.
-    pub fn new(path: String, capacity: usize, shuffle: bool, rotate: bool, limit: u64) -> std::io::Result<Self> {
+    /// `min_pieces` > 0: records with fewer pieces are skipped when the buffers are built (e.g. 9:
+    /// no positions the 8-piece tablebase answers in play), except a random share `low_keep`
+    /// (0 = skip all; e.g. 0.2 keeps every fifth: like loss weight 0.2 for them, but without
+    /// computing the rest). The passes and their order are unchanged, the buffers hold fewer records.
+    pub fn new(path: String, capacity: usize, shuffle: bool, rotate: bool, limit: u64, min_pieces: u32, low_keep: f64) -> std::io::Result<Self> {
         let file_len = std::fs::metadata(&path)?.len();
         let mut reader = BufReader::with_capacity(8 << 20, File::open(&path)?);
         let header_count = read_policy_header(&mut reader)?;
@@ -177,10 +181,17 @@ impl PolicyDataLoader {
                             return;
                         }
                     }
-                    offsets.push(start as u64);
                     pos += (19 + 4 * n) as u64;
                     ordinal += 1;
                     in_pass += 1;
+                    if min_pieces > 0 {
+                        let pieces = (rec::u32_at(&data[start..], 0) | rec::u32_at(&data[start..], 4)).count_ones();
+                        if pieces < min_pieces && !(low_keep > 0.0 && rng.gen::<f64>() < low_keep) {
+                            data.truncate(start);
+                            continue;
+                        }
+                    }
+                    offsets.push(start as u64);
                 }
                 if !offsets.is_empty() {
                     avg_len = data.len() / offsets.len() + 1;
@@ -190,13 +201,13 @@ impl PolicyDataLoader {
                     // shuffle physically: gather the records in random order into a new
                     // buffer (parallel, in this background thread), so the batch fill reads
                     // memory sequentially instead of one cache miss per record
-                    let mut perm: Vec<u32> = (0..capa as u32).collect();
+                    let mut perm: Vec<u32> = (0..(offsets.len() - 1) as u32).collect();
                     perm.par_shuffle(&mut rng);
                     let (d2, o2) = gather(&data, &offsets, &perm);
                     data = d2;
                     offsets = o2;
                 }
-                let order: Vec<u32> = (0..capa as u32).collect();
+                let order: Vec<u32> = (0..(offsets.len() - 1) as u32).collect();
                 if tx.send(Ok(PolicyBlock { data, offsets, order })).is_err() {
                     return; // loader dropped
                 }

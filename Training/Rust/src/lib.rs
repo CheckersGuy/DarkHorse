@@ -20,10 +20,10 @@ struct PolicyBatchProvider {
 #[pymethods]
 impl PolicyBatchProvider {
     #[new]
-    #[pyo3(signature = (path, size, bsize, shuffle, rotate=false, limit=0))]
-    fn new(path: String, size: usize, bsize: usize, shuffle: bool, rotate: bool, limit: u64) -> Self {
+    #[pyo3(signature = (path, size, bsize, shuffle, rotate=false, limit=0, min_pieces=0, low_keep=0.0))]
+    fn new(path: String, size: usize, bsize: usize, shuffle: bool, rotate: bool, limit: u64, min_pieces: u32, low_keep: f64) -> Self {
         PolicyBatchProvider {
-            loader: PolicyDataLoader::new(path, size, shuffle, rotate, limit).expect("Error could not load"),
+            loader: PolicyDataLoader::new(path, size, shuffle, rotate, limit, min_pieces, low_keep).expect("Error could not load"),
             batch_size: bsize,
         }
     }
