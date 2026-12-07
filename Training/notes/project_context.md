@@ -17,13 +17,17 @@ training data and nets. Detailed history, SPRT results and all decisions:
   too (`Training/scripts/compute_permutation.py`; check bench is bit-exact).
 - The engine embeds the nets COMPRESSED (`<net>.dhn` next to `<net>.quant`, INCBIN in
   main.cpp + CheckerBoard.cpp): pack a new net with `cmake-build-debug/NetPack pack
-  NET.quant L1 L2 L3 OUT NB NET.dhn` (e.g. value `2048 32 32 1 128`, policy
-  `1024 32 32 128 128`, MLH `128 32 32 1 128`); it verifies the round trip, and the
+  NET.quant L1 L2 L3 OUT NB [RES RD] NET.dhn` (e.g. residual value net `2048 32 32 1 128 8 4`,
+  policy `1024 32 32 128 128`, MLH `128 32 32 1 128`; plain value nets before 2026-12-06
+  `2048 32 32 1 128`); it verifies the round trip, and the
   engine checks size + checksum at startup. Codec: `NetPack.h` (static rANS per
   tensor, ~105 ms single-threaded decode for all three nets, 15.75 MB -> 9.50 MB).
 - Do not kill the owner's own processes. Use they/them for the owner.
 - New search features: behind a switch/parameter (default off, bench bit-exact), SPRT
-  20 ms `mixed_40_100.book` `--sprt 0 3`; H0 -> remove completely, H1 -> default.
+  20 ms `mixed_40_100.book` `--sprt 0 2` (since 2026-12-07, owner; before `0 3`); H0 -> remove completely,
+  H1 -> default. Why [0, 2]: gains are now +1..3 Elo; P(H1) at a true +2 is 95 % (73 % with [0, 3]), at
+  +1 50 % (27 %), false H1 at 0 still 5 %; ~2.25x the games, cheap with tablebase adjudication
+  (6,785 games in 8 min). Control page, sprt.sh and the after-training SPRT use it by default.
   Book (since 2026-11-30, owner; default for SPRT and SPSA): `mixed_40_100.book` = all of
   `unbalanced_40_100.book` (normal openings, |depth-12 score| 40-100) + 25 % 11-man ballot
   positions (`ballot_40_100.book`: 144 11-man starts + 2 plies (the ballots) + 4 plies,
@@ -41,7 +45,9 @@ training data and nets. Detailed history, SPRT results and all decisions:
 - Engine: `Checkers/CheckerEngineX/` (main.cpp = CLI, `MainEngine --help` lists every
   option). CMake from the repo root: `cmake . && cmake --build . --target MainEngine
   MainEngine-vnni Train` -> binaries in `cmake-build-debug/`. Bench signature:
-  `MainEngine --bench` -> `bench nodes 1444082` (must stay identical for refactors; 1267152 before
+  `MainEngine --bench` -> `bench nodes 1744095` (must stay identical for refactors; since the 4B net + its tune
+  `full_4b` were embedded on 2026-12-07; 3400119 with the rehearsal net + `full_rehearsal` (2026-12-07); 2058299 since the residual value net was embedded on 2026-12-06; 1444082 before, reproducible with `MainEngine-avx512-plain
+  --value_file value2048_1B40.quant --value_perm value2048_1B40.perm`; 1267152 before
   MLH_MAX_PIECES=10 on 2026-12-02).
 - Windows/CheckerBoard: target `Dark` builds `DarkHorse-<ver>-avx2.dll` and
   `DarkHorse-<ver>-vnni.dll` (version in CMakeLists.txt, DARKHORSE_VERSION).
@@ -268,9 +274,9 @@ value2048_res8_ft8_998.5M_2; 1,433,542 with the SWA net); raw evals of 2M valida
 identical AVX2 vs AVX-512. Speed (interleaved A/B medians, machine loaded by rescoring): AVX2 kernel
 vs portable +43 %, pair path vs one group +3.6 %, AVX-VNNI vs AVX2 +4..5 %; residual net vs the plain
 8-bit net: AVX2 -2.1 %, AVX-512 -1.9 % (the residual part now costs the same on both). AVX2 int8 vs
-int16 input layer: +3.4 % (8 instead of 16 accumulator registers: no difference, not kept). Still to
-do for the DLL: make DH_VALUE_RES=8 (and ft8) the default once the 4B net is embedded, build `Dark`
-on Windows and test there.
+int16 input layer: +3.4 % (8 instead of 16 accumulator registers: no difference, not kept).
+DH_VALUE_RES=8 is the default since 2026-12-06 (see below; the 8-bit input path is chosen at load time);
+still to do for the DLL: build `Dark` on Windows and test there.
 
 **Hardest 11-man ballots (2026-12-05):** `scripts/ballot_check.py` = Ed Gilbert's top 10 by difficulty
 (edgilbert.org, 11-man_difficulty_ratings_by_value.htm): static eval + 100 ms search from Black's view,
@@ -336,10 +342,48 @@ with the residual build) and compare.
   in the November notes is outdated. A parallel fill (copy the batch's records, rayon over chunks, bit-identical) was
   SLOWER (0.7-0.9 ms compact, 0.3-0.6 ms value: the copy and thread coordination cost more than the cheap decode)
   and was reverted. The loader is not the limit on a 5090, also not for policy data.
+- Precision: the training uses TF32 by default (`--precision tf32` = set_float32_matmul_precision("high")); exact
+  for QAT, because TF32 represents integers up to 2048 and all operands are < 128 (sums in fp32). bf16 matrix
+  products (tested 2026-12-06, removed): exact only with fp32 OUTPUT (bmm out_dtype; a plain bf16 bmm rounds the
+  result), needs a custom op for torch.compile; bitwise identical forward, but on the 5090 SLOWER than TF32
+  (8k: ~330 vs ~390 steps/s, 16k: ~197 vs ~274; the custom op blocks fusion, extra casts/copies).
 - Prefetch: the background thread now prepares 2 shuffle buffers ahead (`DH_PREFETCH_BUFFERS`, default 2;
   was 1), bit-identical batches. Full speed 1,121 -> 1,281 policy batches/s, longest wait 449 -> 322 ms; at a
   5090-like pace (2.5 ms per step) no difference (307 vs 309 batches/s). Costs one more buffer of RAM
   (~300 MB for policy files). Installed in ~/training; backup of the old wheel: Rust/wheels/*before-prefetch2.whl.bak.
+
+## Training without tablebase positions (2026-12-06, running)
+
+The value net never evaluates quiet positions with <= 8 pieces in play (evaluate() probes the database first,
+the quiescence search only evaluates quiet positions); they are 28.2 % of the training data. New options
+(train_value.py, Rust loader, bit-identical without them): `--min-pieces 9` skips them while the shuffle
+buffers are built (an epoch keeps its number of batches); `--low-keep P` keeps a random share P of them
+(0.2 -> 7.3 % of the batches; like loss weight 0.2 without computing the rest). Validation stays unfiltered.
+`scripts/tb_eval.py`: static eval (engine, no database) against the exact 8-piece database result.
+Reference (nets trained on these positions, 52,017 database positions of new.val, margin 50): embedded 96.1 %,
+res8 96.0 % right; ahead/behind by >= 2 pieces 100 %; hardest: level 4 vs 4 won/lost ~89-91 %, drawn 3 vs 4
+59-63 %. Run `value2048_res8_minp9_ft8` (3 epochs 1B, as value2048_res8_ft8 + --min-pieces 9) with
+tb_eval + compare_nets afterwards (exp_logs/minp_chain.sh, minp_tb_eval.txt, minp_compare.txt).
+Next (owner): experiments on a rented 5090 (low-keep 0.2, ...); 1B value-only file prepared as
+TrainingData/train1b.value.samples.zst.
+
+## Packed sample files (`movegen pack`, 2026-12-06)
+
+`movegen pack IN.pol1 OUT.dhz [threads] [block=8000000] [verify=0|1]` / `movegen unpack IN.dhz OUT.pol1
+[threads]` (`Training/Rust/src/Pack.rs`): lossless, byte-identical compression of POL1 files (value and
+policy data) for uploads and buckets. Binary range coder with adaptive bit models (hashed context table,
+16-slot cache lines); the board square by square (occupied / colour / king; context: diagonal neighbours,
+square two rows back, previous square, pieces / white pieces / kings placed so far), the value as a 16-bit
+tree with a material context, the constant fields as "same as before", children bytewise. Blocks are
+independent (parallel), each with record count, length and FNV-1a checksum; pack decodes every block again
+and compares (verify=1 default). Value data (9M records of the 1B file): **5.54 bytes per record**
+(19 raw, zstd -9 9.27, zstd -19 8.36, xz 8.29), i.e. 4B ~22 GB instead of ~37 GB with zstd -9; policy
+file new.val: 49.9 MB vs 62.7 MB (zstd -19). Speed per thread ~430k records/s pack, ~375k/s unpack
+(memory bound; 4B with 16 threads ~11 min unpack, ~25 min pack with verification). Board model studies
+(9M records): all context variants (piece counts first, real diagonals, ...) end at 37.8-38.0 bits per
+board, endgames are not much cheaper (7-8 pieces 4.5 bytes, 13-16 pieces 4.9: kings anywhere carry
+information); context mixing might give 5-10 % more at much lower speed, not done. The binary needs
+glibc 2.39 (Ubuntu 24.04).
 
 ## Opening book (drop-out expansion, 2026-11-30)
 
@@ -465,6 +509,65 @@ resumes correctly, no duplicates, no train/val overlap, block is a subset of tra
   print their filter size at the start.
 
 ## Current state (2026-11-25)
+
+- **New embedded value net (2026-12-06): residual 8-bucket net `value2048_res8_r1b40`** (the "rehearsal":
+  40 epochs on the same 1B data and labels as the old embedded net, 4B recipe: `--ft8 --residual
+  --res-buckets 8 --min-pieces 9 --batch-size 16384 --lr 1e-2 --schedule cosine --warmup 0.01 --avg
+  --swa-start 0.8`, run on a rented RTX 5090; SWA weights of epoch 39). Validation (4B run's set, 9+
+  pieces, `val4b_9plus.samples`): SWA 0.008839 / EMA 0.008844 / normal 0.008988 vs the old embedded net
+  0.009307 (-5.0 %). SPRT vs the old embedded net (20 ms, [0,3], mixed_40_100, 8-piece TB search for both,
+  TB adjudication): **H1 +3.7 +- 2.9** (7,181 games). Embedded as `value2048_res8_r1b40.dhn` (NetPack
+  format DHN5 = residual layout, 9.46 MB -> 6.23 MB) + `.perm` (non-zero blocks 86.4 -> 61.8 of 512,
+  bench bit-exact with and without it on AVX2 / VNNI / AVX-512 / portable). `DH_VALUE_RES` defaults to
+  8 now (MainEngine, -vnni, -avx512, the Dark DLL); plain-net builds: `MainEngine-avx512-plain` (new),
+  -vl*, -dual, -vb* set DH_VALUE_RES=0; the control page maps plain value nets to -plain. Bench 2058299.
+  The 4B net (same recipe, 15 epochs) is compared against this net: its SPRT measures the gain from the
+  new data and labels alone.
+- **New embedded value net (2026-12-07): the 4B net `value2048_res8_4b`** (= value4b_res8_lk01 SWA epoch 14) with its
+  own tune `full_4b` (VALUE_SCALE tune 600 it -> stays 100; full SPSA 4000 it from the full_rehearsal values, 10 ms;
+  61 values in types.h, 47 changed). Why (owner): with tablebases about equal to the rehearsal net (SPRTs [0, 2]: -0.3,
+  -3.8, own tune vs own tune -1.7 +- 2.6; combined ~-1.6 +- 1.7), but WITHOUT tablebases ~100 Elo stronger: vs the
+  November engine github-6f18d6d (1 ms, drawbook, no TB for either, played out, ~11,300 games each) rehearsal +
+  full_rehearsal **-54.9 +- 3.5** (21 % of games ended differently from the database value of their first <= 8-piece
+  position), 4B + full_4b **+44.9 +- 3.0** (5 %). The minp9 rehearsal net cannot judge <= 8-piece endgames without a
+  database; low-keep 0.1 fixes it. Rule: value nets keep `--low-keep 0.1` (never plain --min-pieces 9).
+  Embedded as value2048_res8_4b.dhn (DHN5, 9.46 MB -> 6.24 MB) + .perm (non-zero blocks 88.1 -> 61.7); bench 1744095
+  on AVX2 (pair and one-group path), VNNI, AVX-512 and portable = the previous build with --value_file + the 61 values.
+- **Label check (2026-12-07, `TrainingData/labelcheck/`):** 1M random 4B positions relabelled (value only, 9-piece TB)
+  with node budgets x1..x20 of 2500,2500,1500,750. Against the EXACT 10-piece database result (139,736 positions,
+  margin 50): old labels 96.2 % right (loss 0.00476), current engine x1 96.2 % (0.00481; engine strength does not
+  matter), 4B net x1 95.6 % (0.00461), x2 97.0 % (0.00377, -22 %), **x4 = 10k 97.6 % (0.00292, -39 %)**, x8 98.1 %
+  (-53 %), x20 98.6 % (-67 %). At 2.5k the teacher is barely better than the nets' static eval (95-96 %): this is why
+  4x data did not help. Middlegame vs the x20 search (inflated, same-engine correlation): x4 -58..-62 %. Cost per 1M
+  positions (14 workers): x1 51 s, x2 87 s, x4 168 s, x8 329 s, x20 793 s; 1B at x4 ~47 h. Proposed next: 1B random
+  4B positions at x4, then the 40-epoch recipe with --low-keep 0.1, its own tune, SPRT [0, 2].
+- **SPSA `full_rehearsal` embedded (2026-12-07):** 8000 iterations, all 61 tunable parameters, 10 ms, mixed_40_100,
+  r_end 0.002, 8-piece TB search + adjudication, with the embedded rehearsal net (224,004 games, 4 h 22 min).
+  Verification SPRT tuned vs old values (20 ms, [0, 2]): **H1 +7.2 +- 4.0** (2,768 games). Largest moves: LMR_FACTOR_X100
+  68->55 (less LMR), SE_MIN_DEPTH 6->4, SE_EXT_FP 1357->1230, LMR_NOT_IMPROVING_FP 1083->1212, LMR_TTPV_FP 843->707,
+  RAZOR_QUAD_X4 39->31, LMP_TAIL_2/5 57/14->63/20, LMP_TAIL_6 8->1 (at its lower limit), QS_BLEND_W 434->491,
+  TT_DEPTH_WEIGHT_X8 38->46. All values in types.h incl. the precomputed LMR table and LMP masses (the DLL does not
+  call apply_params); bench 3400119 = old build with the tuned values as options.
+  4B net vs the default with the tuned values on BOTH sides (20 ms, [0, 2]): **H0 -3.8 +- 3.5** (4,031 games).
+- **4B value net (2026-12-06/07): SPRT H0.** `value4b_res8_lk01` (15 epochs on the 4B set, `--min-pieces 9
+  --low-keep 0.1`, else the rehearsal recipe; rented RTX 5090, ~15 min/epoch): SWA epoch 14 val (4B set, 9+)
+  0.008304 vs the default 0.008839 (-6.1 %), but on new.val (old labels, 9+) only -1.4 % (0.008230 vs 0.008348;
+  regret 13.57 vs 13.82): most of the -6.1 % is label home advantage. 11-man set (83,440 ballot positions,
+  `TrainingData/ballotval/ballot_9plus.children.samples`): loss -1.1 %, regret 15.82 vs 15.97. tb_eval
+  (static vs 8-piece database) 95.6 % right vs 93.0 % for the default (low-keep works). SPRT vs the default
+  (20 ms, [0, 3], TB search + adjudication): **H0 -0.3 +- 2.7** (6,785 games). Not embedded. Lesson: judge
+  new data on a validation set with labels of a different pipeline. Second rescoring with this net: on hold.
+  Long SPSA `full_rehearsal` (8000 it, default net) + verification SPRT [0, 2] queued after it.
+- **minp9 nets are weak without a tablebase (2026-12-06):** match vs the November engine github-6f18d6d
+  (1 ms, 14 games): both without tablebase, played out **-45.3 +- 3.5** (11,285 games; 20 % of the games
+  ended differently from the database value of their first database position); new engine with 8-piece
+  tablebase search, played out +50.8 +- 3.6; with tablebase adjudication +63.4 +- 2.8. `tb_eval.py`
+  (static eval vs the 8-piece database, 26,054 positions, margin 50): old embedded 96.1 % right (won / lost
+  mean eval +455 / -474), all positions (x01) 96.0 %, `--low-keep 0.1` (x15b) 95.4 % (+453 / -471), 0.2
+  95.4 %, minp9 (x02) 92.8 % (+278 / -259), new embedded rehearsal net 93.0 % (+252 / -223; 4 vs 4 lost
+  only 43 % right): without the positions the net is miscalibrated in endgames. **Decision (owner): the
+  4B run uses `--min-pieces 9 --low-keep 0.1`** (run `value4b_res8_lk01`, started 19:55; the minp9 run was
+  stopped after ~1 epoch). Cost on 9+ positions ~0.6 % loss (x15b -1.3 % vs x02 -1.9 % against x01).
 
 
 - **Bucket schemes and MoE (2026-11-29/30, decided: keep 128 buckets = B):** value nets, 3 epochs on 1B,
