@@ -313,7 +313,8 @@ def resolve_from_spsa(j, q):
         j.update(state="cancelled", ended=time.time(), result="tuning run ended early",
                  note=f"{j['spsa_name']} stopped at iteration {k} of {n}")
         return False
-    tuned = [f"{p['name']}={int(round(t))}" for p, t in zip(st["params"], st["theta"])
+    # names and units of the tuning run's own engine copy (engine 1 of this SPRT): no conversion here
+    tuned = [f"{p['name']}={int(math.floor(t + 0.5))}" for p, t in zip(st["params"], st["theta"])
              if p.get("tune") and p.get("c_end", 0) > 0]
     extra = (st.get("args") or {}).get("extra") or []  # fixed options of the run (e.g. a net) on both sides
     nodes = [o for o in j["opts1"] if o.startswith("nodes=")]
@@ -419,7 +420,7 @@ def data_file(v, what):
 TRAIN_EXTRA = {"--ft8": None, "--residual": None, "--res-buckets": int, "--res-depth": int, "--avg": None,
                "--swa-start": float, "--ema-half": int, "--batch-size": int, "--limit-val-batches": int,
                "--dual-act": None, "--optimizer": ("rangerlite", "radam", "adamw"), "--weight-decay": float,
-               "--min-pieces": int, "--low-keep": float}
+               "--min-pieces": int, "--low-keep": float, "--lut-act": int}
 
 
 def train_extra(text):
@@ -1229,6 +1230,7 @@ def data_run(action, run_dir):
 
 
 # ---------------- status ----------------
+rescore_hist = {}         # rescoring runs: name -> [(time, positions done)] for the speed
 _st_cache = {}            # run_dir -> (time, status): shared by all open pages (each event stream asks every 3 s)
 _st_lock = threading.Lock()
 
@@ -1251,6 +1253,7 @@ def _status_data(run_dir):
     except (OSError, ValueError):
         st = dict(updated=time.time(), state="unknown", running=False, total=0, generated=0, pieces=[],
                   throttle={}, segments=[], text="status.js of the data run not found", log="", log_tail=[])
+    st["rescore_runs"] = rs.rescore_runs(rescore_hist)   # cloud_rescore.sh runs (Training/rescore_runs.json)
     with lock:
         st["jobs"] = rs.collect_jobs(known_jobs)
         q = load_queue()

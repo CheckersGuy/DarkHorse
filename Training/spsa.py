@@ -43,6 +43,9 @@ SCALE_PARAMS = {"VALUE_SCALE_X100", "POLICY_SCALE_X100"}
 # their first position with at most 8 pieces, as in CheckerBoard matches with the 8-piece database
 TB_DEFAULT = os.path.join(ROOT, "Training", "TableBases", "kr_wld8")
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts"))
+import param_units  # noqa: E402
+
 FINAL_RE = re.compile(r"^Final: games (\d+)\s+W-L-D (\d+)-(\d+)-(\d+)")
 
 
@@ -66,8 +69,12 @@ def clamp(x, lo, hi):
     return max(lo, min(hi, x))
 
 
-def opts_string(params, values):
-    return [f"{p['name']}={int(round(v))}" for p, v in zip(params, values)]
+def opts_string(params, values, offsets=None):
+    """integer options; offsets: per-parameter rounding offsets in [0, 1) (stochastic rounding, the
+    same offset for theta+ and theta-), None = round half up"""
+    if offsets is None:
+        offsets = [0.5] * len(params)
+    return [f"{p['name']}={int(math.floor(v + u))}" for p, v, u in zip(params, values, offsets)]
 
 
 def play(args, plus, minus, seed):
@@ -167,7 +174,8 @@ def main():
         if args.start_from:
             with open(args.start_from) as f:
                 prev = json.load(f)
-            prev_theta = {q["name"]: t for q, t in zip(prev["params"], prev["theta"])}
+            # values of an older engine are converted to the current units (param_units.py)
+            prev_theta = dict(param_units.convert(prev["params"], prev["theta"]))
             theta = [prev_theta.get(p["name"], t) for p, t in zip(params, theta)]
         only = set(args.only.split(",")) if args.only else None
         if only:
@@ -205,10 +213,21 @@ def main():
             c_k = p["c_end"] * c_scale
             delta.append(d)
             steps.append(c_k)
-            plus.append(clamp(th + c_k * d, p["min"], p["max"]))
-            minus.append(clamp(th - c_k * d, p["min"], p["max"]))
+            # both test points stay inside [min, max] at the same distance: near a limit the pair
+            # is centred c_k inside it (clamping one side alone made the pair asymmetric and the
+            # gradient estimate wrong, e.g. LMP_TAIL_6 near its lower limit)
+            centre = th
+            if d != 0 and p["max"] - p["min"] >= 2 * c_k:
+                centre = clamp(th, p["min"] + c_k, p["max"] - c_k)
+            plus.append(clamp(centre + c_k * d, p["min"], p["max"]))
+            minus.append(clamp(centre - c_k * d, p["min"], p["max"]))
+        # stochastic rounding (own generator: the delta sequence stays the same as before): the
+        # match result is then a smooth function of theta also for small integer parameters
+        # (depths with c 0.5-0.8); fixed round-half-up made it a step function
+        rrng = random.Random(args.seed * 7919 + k)
+        offs = [rrng.random() if dd != 0 else 0.5 for dd in delta]
 
-        w, l, dr = play(args, opts_string(params, plus), opts_string(params, minus),
+        w, l, dr = play(args, opts_string(params, plus, offs), opts_string(params, minus, offs),
                         seed=args.seed * 1000003 + k)
         totals["w"] += w
         totals["l"] += l
@@ -244,11 +263,11 @@ def main():
 
     print("\nTuned values:")
     for p, t in zip(params, theta):
-        print(f"  {p['name']:22s} {p['default']:5d} -> {int(round(t)):5d}   ({t:.2f})")
+        print(f"  {p['name']:22s} {p['default']:5d} -> {int(math.floor(t + 0.5)):5d}   ({t:.2f})")
     print("\nMatch tool options:\n  --opts1 " + " ".join(opts_string(params, theta)))
     print("\nC++ defaults:")
     for p, t in zip(params, theta):
-        print(f"  {p['name']} = {int(round(t))};")
+        print(f"  {p['name']} = {int(math.floor(t + 0.5))};")
 
 
 if __name__ == "__main__":

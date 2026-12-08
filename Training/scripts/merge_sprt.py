@@ -51,28 +51,18 @@ PARAMS_H = os.path.join(SRC, "Params.h")
 
 def param_var(name):
     """tuning name -> C++ variable (Params.h table, e.g. PROBCUT_MARGIN -> prob_cut)"""
+    m = re.fullmatch(r"LMP_TAIL_(\d)", name)
+    if m:  # one tail per depth, defaults in the array literal LMP_TAIL_DEFAULT (types.h)
+        return f"LMP_TAIL_DEFAULT[{m.group(1)}]"
     m = re.search(rf'\{{"{re.escape(name)}",\s*&(\w+),', open(PARAMS_H).read())
     if not m:
         raise Abort(f"{name}: not a tunable parameter (not in Params.h)")
     return m.group(1)
 
 
-def sync_lmp_mass(src):
-    """LMP_MASS is initialised with literals of the tails (recomputed at runtime only when a
-    tail is set): rewrite them from the current LMP_TAIL_1..6 (depths 6-8 use TAIL_6)"""
-    tails = [int(src[slice(*decl_value(src, f"LMP_TAIL_{i}"))]) for i in range(1, 7)]
-    per_depth = tails + [tails[5], tails[5]]
-    for d in range(1, 9):
-        src, n = re.subn(rf"(1\.0f - )\d+( / 10000\.0f,?\s*// depth {d}\b)", rf"\g<1>{per_depth[d - 1]}\g<2>", src)
-        if n != 1:
-            raise Abort(f"LMP_MASS initialiser: line for depth {d} not found exactly once")
-    return src
-
-
 def sync_derived(src):
     """everything apply_params() derives, written as literals in types.h (the CheckerBoard DLL
     does not call apply_params, so these initialisers must match the parameter defaults)"""
-    src = sync_lmp_mass(src)
     v = lambda name: int(src[slice(*decl_value(src, name))])
     src, n = re.subn(r"(LMR_TABLE_2D = compute_lmr_table\()-?\d+, -?\d+, -?\d+(\))",
                      rf"\g<1>{v('LMR_BASE_X100')}, {v('LMR_FACTOR_X100')}, {v('LMR_TABLE_MAX_FP')}\g<2>", src)
@@ -88,6 +78,18 @@ def sync_derived(src):
 def decl_value(src, var):
     """(start, end) of the default value of `var` in an `inline int` declaration of types.h
     (also inside `inline int A = 1, B = 2;`); exactly one is required"""
+    m = re.fullmatch(r"(\w+)\[(\d+)\]", var)
+    if m:  # element of a constexpr default array, e.g. LMP_TAIL_DEFAULT[3]
+        code = re.sub(r"//[^\n]*|/\*.*?\*/", lambda c: " " * len(c.group()), src, flags=re.S)
+        arr = list(re.finditer(rf"inline constexpr std::array<int,\s*\w+>\s+{re.escape(m.group(1))}\s*=\s*\{{([^}}]*)\}}", code))
+        if len(arr) != 1:
+            raise Abort(f"{m.group(1)}: {len(arr)} array declarations in types.h (need exactly one)")
+        els = list(re.finditer(r"-?\d+", arr[0].group(1)))
+        i = int(m.group(2))
+        if i >= len(els):
+            raise Abort(f"{var}: the array has {len(els)} elements")
+        off = arr[0].start(1)
+        return (off + els[i].start(), off + els[i].end())
     hits = []
     code = re.sub(r"//[^\n]*|/\*.*?\*/", lambda c: " " * len(c.group()), src, flags=re.S)  # comments blanked, offsets kept
     for m in re.finditer(rf"\b{re.escape(var)}\s*=\s*(-?\d+)(?=\s*[;,])", code):
@@ -121,12 +123,25 @@ def find_job(jid):
     raise Abort(f"SPRT {jid} not found")
 
 
+def tails_per_depth(o):
+    """options of an engine from before 2026-12-07 evening, where LMP_TAIL_6 covered depths 6-8: a tuning
+    result there has LMP_TAIL_1..6 and no LMP_TAIL_7; the current engine needs LMP_TAIL_7 = LMP_TAIL_8 = 6.
+    (A test of single tails on the current engine never lists all six.)"""
+    if all(f"LMP_TAIL_{i}" in o for i in range(1, 7)) and "LMP_TAIL_7" not in o:
+        o["LMP_TAIL_7"] = o["LMP_TAIL_8"] = o["LMP_TAIL_6"]
+    if "FH_BLEND_K" in o:
+        raise Abort("FH_BLEND_K: an option of an older engine (now FH_BLEND_K_X4 = 4x): merge by hand")
+    return o
+
+
 def parse_opts(lst):
     out = {}
     for o in lst or []:
         if "=" not in o:
             raise Abort(f"cannot interpret engine option '{o}'")
         k, v = o.split("=", 1)
+        if k in ("policy_perm", "value_perm", "mlh_perm"):
+            continue   # the merge computes the permutation itself; a permutation never changes the bench
         out[k] = v
     return out
 
@@ -152,6 +167,13 @@ def plan(opts1, opts2, ended=None, changed_at=None):
     o1, o2 = dict(o.split("=", 1) for o in opts1 or [] if "=" in o), dict(o.split("=", 1) for o in opts2 or [] if "=" in o)
     if len(o1) != len(opts1 or []) or len(o2) != len(opts2 or []):
         return dict(state="manual", changes=[], reason="an engine option is not of the form name=value")
+    for o in (o1, o2):   # permutations: computed by the merge itself (parse_opts drops them too)
+        for k in ("policy_perm", "value_perm", "mlh_perm"):
+            o.pop(k, None)
+    try:
+        o1 = tails_per_depth(o1)
+    except Abort as e:
+        return dict(state="manual", changes=[], reason=str(e))
     if o1.get("nodes") is not None and o1.get("nodes") == o2.get("nodes"):
         o1.pop("nodes"), o2.pop("nodes")
     if o2:
@@ -202,7 +224,7 @@ def main():
     j = json.load(open(jid)) if jid.endswith(".json") else find_job(jid)  # a .json file: tests
     if j.get("kind") != "sprt" or j.get("result") != "H1":
         raise Abort(f"{j.get('name')}: only a passed SPRT (H1) can be merged (result: {j.get('result')})")
-    o1, o2 = parse_opts(j.get("opts1")), parse_opts(j.get("opts2"))
+    o1, o2 = tails_per_depth(parse_opts(j.get("opts1"))), parse_opts(j.get("opts2"))
     for k in ("nodes",):  # node-limited SPRTs give both engines the node budget
         if o1.get(k) == o2.get(k):
             o1.pop(k, None)

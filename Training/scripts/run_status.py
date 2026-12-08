@@ -600,3 +600,80 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ---------------------------------------------------------------- rescoring runs (cloud_rescore.sh)
+# Runs listed in Training/rescore_runs.json (name, title, note, workdir, optional start_log of a script that
+# waits before it starts the rescoring). Progress from WORKDIR/cloud_rescore.log + the files of the chunk in
+# progress; speed over the last hour from samples kept in `hist` (name -> [(time, done)]).
+RESCORE_LIST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rescore_runs.json")
+_SPLIT_RE = re.compile(r"splitting .* \((\d+) positions\) into (\d+) random chunks")
+_DONE_RE = re.compile(r"chunk (\d+)/(\d+): done, (\d+) positions")
+
+
+def rescore_runs(hist):
+    try:
+        runs = json.load(open(RESCORE_LIST))
+    except (OSError, ValueError):
+        return []
+    procs = None
+    now = time.time()
+    out = []
+    for r in runs:
+        w = r.get("workdir", "")
+        s = dict(name=r.get("name"), title=r.get("title") or r.get("name"), note=r.get("note", ""), workdir=w,
+                 log=os.path.join(w, "cloud_rescore.log"), total=0, chunks=0, chunks_done=0, done=0, state="waiting",
+                 rate=None, eta_h=None, finish_at=None, log_tail=[])
+        try:
+            lines = open(s["log"], errors="replace").read().splitlines()
+        except OSError:
+            lines = []
+        for ln in lines:
+            m = _SPLIT_RE.search(ln)
+            if m:
+                s["total"], s["chunks"] = int(m.group(1)), int(m.group(2))
+            m = _DONE_RE.search(ln)
+            if m:
+                s["chunks_done"] += 1
+                s["done"] += int(m.group(3))
+                s["chunks"] = s["chunks"] or int(m.group(2))
+        s["done"] += sum(size(f, 19) for f in glob.glob(os.path.join(w, "*.tmp[0-9]*")))
+        s["total"] = s["total"] or int(r.get("total") or 0)
+        s["log_tail"] = [ln for ln in lines if ln[:2] == "20"][-6:]
+        if r.get("start_log"):
+            try:
+                st_lines = open(r["start_log"]).read().splitlines()
+                s["start_tail"] = st_lines[-3:]
+            except OSError:
+                st_lines = []
+        else:
+            st_lines = []
+        if procs is None:
+            procs = [(a, c) for _, a, c, _ in processes()]
+        # the script itself (bash cloud_rescore.sh ... WORKDIR) or one of its movegen processes
+        running = any(any(x.endswith("cloud_rescore.sh") for x in a[:3]) and w in a for a, _ in procs) or \
+            any(a and os.path.basename(a[0]) == "movegen" and c.startswith(w) for a, c in procs)
+        sdir = os.path.dirname(r.get("start_log") or "")
+        waiting = bool(sdir) and any(any(x.endswith("start.sh") for x in a[:2]) and c == sdir for a, c in procs)
+        if os.path.exists(os.path.join(w, "train.ready")):
+            s["state"] = "finished"
+            s["result"] = pol1_count(os.path.join(w, "train.children.samples"))
+        elif running:
+            s["state"] = "merging" if s["chunks"] and s["chunks_done"] >= s["chunks"] else "running"
+        elif waiting:
+            s["state"] = "waiting"
+            s["waiting_for"] = (st_lines[-1] if st_lines else "")
+        else:
+            s["state"] = "stopped" if lines else "not started"
+        h = hist.setdefault(s["name"], [])
+        if not h or h[-1][1] != s["done"] or now - h[-1][0] > 300:
+            h.append((now, s["done"]))
+        h[:] = [x for x in h if now - x[0] <= 3600 * 2]
+        win = [x for x in h if now - x[0] <= 3600] or h
+        if s["state"] == "running" and len(win) >= 2 and win[-1][0] - win[0][0] >= 120 and win[-1][1] > win[0][1]:
+            s["rate"] = (win[-1][1] - win[0][1]) / ((win[-1][0] - win[0][0]) / 60)   # positions per minute
+            left = max(0, (s["total"] or 0) - s["done"])
+            s["eta_h"] = left / s["rate"] / 60
+            s["finish_at"] = now + s["eta_h"] * 3600
+        out.append(s)
+    return out

@@ -6,6 +6,7 @@ import { Card, CardTitle } from "@/components/ui/card";
 import { Bar } from "@/components/ui/progress";
 import { Pill, Dot, ResultPill } from "@/components/common";
 import { ChevronRight } from "lucide-react";
+import { stateLabel } from "@/components/RescoreRuns";
 
 const go = (tab) => { location.hash = tab; window.scrollTo(0, 0); };
 
@@ -107,6 +108,15 @@ export default function NowTab({ st }) {
   ].sort((a, b) => b.t - a.t).slice(0, 8);
   return (
     <div className="mx-auto grid max-w-[720px] grid-cols-[minmax(0,1fr)] gap-3 [&>*]:min-w-0">
+      {(st.rescore_runs || []).filter((r) => r.state !== "finished" || r.result).map((r) => (
+        <Tap key={r.name} to="run" title={r.title} right={<Pill tone={r.state === "running" ? "good" : r.state === "waiting" ? "warn" : "none"} dot={r.state === "running"}>{stateLabel(r)}</Pill>}>
+          <div className="text-[22px] font-bold tracking-tight tnum">{big(r.done)} <span className="text-sm font-semibold text-muted-foreground">/ {big(r.total || 0)}</span></div>
+          <Bar value={(100 * r.done) / (r.total || 1)} className="my-2" thin />
+          <Row label="speed (per minute)">{r.rate ? big(Math.round(r.rate)) : "–"}</Row>
+          {r.finish_at && <Row label="finished">{date(r.finish_at)} <span className="font-normal text-muted-foreground">({hours(r.eta_h)})</span></Row>}
+          {r.state === "waiting" && r.waiting_for && <Row label="waiting">{r.waiting_for.replace(/^\S+ \S+ /, "")}</Row>}
+        </Tap>
+      ))}
       <Generation st={st} />
       {jobs.map((j) => j.kind === "sprt" ? <Sprt key={j.id} j={j} /> : j.kind === "train" ? <Train key={j.id} j={j} /> : <Spsa key={j.id} j={j} />)}
       {tools.map((j) => (

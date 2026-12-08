@@ -179,6 +179,25 @@ reads by default (DELETE_INPUTS=1) and checks the free disk space before the chu
   adjudication; SPSA drove it to ~0),
   less LMR when the last move left the static eval unchanged (H0 -4.7 +- 4.9 with adjudication).
 
+## SPSA parameter units and driver (2026-12-07)
+
+- `LMP_TAIL_1..6` in units of 1e-5 (mass = 1 - tail/100000; values x10, range 0..3000, c 50/40/30/30/25/15;
+  0 = no LMP at that depth); `FH_BLEND_K` (1..8) -> `FH_BLEND_K_X4` (0..32, c 1.5, 0 = off); MLH_BONUS lower limit
+  100 (was 200). Bench unchanged (1744095). `scripts/param_units.py` converts state files of older engines
+  (spsa.py --start-from, the control page's SPRT after a tune); `merge_sprt.py` writes the new mass literals.
+- LMP tails as one array (types.h `LMP_TAIL_DEFAULT` = {0, tail depth 1..8}, `LMP_TAIL`, `LMP_MASS` derived at
+  compile time and by apply_params), one tunable per depth `LMP_TAIL_1..8` (depths 6-8 shared LMP_TAIL_6 before;
+  7 and 8 start at its value 10, bench unchanged). Why: in full_4b_v2 LMP_TAIL_5 rose to ~260 while the shared
+  depth-6..8 tail stayed ~10; one value had to serve three depths. merge_sprt.py writes the array literal and
+  copies LMP_TAIL_6 to 7/8 for results of six-tail engines (all of LMP_TAIL_1..6 listed, no 7).
+- Tune `full_4b_v2` (8000 it, 10 ms, from the full_4b values, new units, six tails): verification SPRT vs full_4b
+  (20 ms, [0, 2]) **H0 -0.6 +- 2.1** (11,332 games, penta [1 600 4481 581 0]); full_4b stays (2026-12-07).
+  The 10k relabelling of 1B positions was dropped (owner, 2026-12-07; never started).
+- spsa.py: near a limit the pair theta+-c is centred c inside it (before: one side clamped = asymmetric pair,
+  wrong gradient, e.g. LMP_TAIL_6 = 1 with c 5); stochastic rounding of the test points (same offset for both
+  sides, own generator: delta sequence unchanged), so small integer parameters (depths, c 0.5-0.8) see a smooth
+  objective; final values round half up (Python's round() rounded half to even).
+
 ## Moves-left (MLH) net, 2026-12-02
 
 - **Default `MLH_MAX_PIECES = 10`** (types.h/Params.h): the moves-left blend only for positions
@@ -286,6 +305,33 @@ with Gilbert on the better side in all 10; the static eval is usually much too c
 16, SE_DOUBLE_MARGIN 12) made 6 of 9 scores more extreme, 1-4 plies less depth, 2 best moves changed
 (374, 2093); 100 ms noise ~+-15. **To do (owner): repeat with the 4B value net** (`-- --value_file ...`
 with the residual build) and compare.
+
+## Policy net ft8, learned activations, bucket screen (2026-12-07/08)
+
+- **Policy net `policy_ft8_1B40`** (train_policy.py --ft8 --avg --swa-start 0.8, 40 epochs on the 1B set, plain 1024 net,
+  rented 5090, ~3 h): engine --policy_eval on new.val, EMA 39: regret 21.88 vs embedded 22.35, tie10 0.8802 vs 0.8789,
+  blunder 0.0796 vs 0.0809, CE 1.3652 vs 1.3788; same calibration at scale 2.24 (pmax 0.576, entropy 1.057). Speed
+  only ~+2 % (noisy). Permutation `vast_sync/Networks/policy_ft8_1B40_998.5M-ema_39.perm` (blocks 48.1 -> 37.0).
+  SPRT vs embedded (20 ms, [0, 2]): stopped by the owner at **-0.1 +- 2.1** (12,022 games). Then a tune of the
+  policy-dependent parameters with this net (`policy_ft8_tune`: POLICY_SCALE, LMR_BASE/FACTOR/PROB_FLOOR,
+  LMP_MIN_INDEX, LMP_TAIL_1..8; 2000 it, 10 ms) and a verification SPRT; if H0, the policy topic is closed.
+- **Learned activation curves** (`train_value.py --lut-act N`, residual net only; training side only, tables written
+  to NET.quant.lut, engine support not built): each of the 2 x 4 residual curves = fixed curve + piecewise-linear
+  correction (knots every N inputs), exactly a 256-entry table (checked). 3-epoch test vs a fresh baseline on the
+  same data: epoch 0 train loss -0.2 %, EMA val +1.6 % (worse), equal mid epoch 1; half the training speed.
+  Stopped by the owner, idea dropped.
+- **Bucket screen** (128-bucket alternatives to B, 1 epoch each on 1B, x15b recipe, local GPU,
+  `exp_logs/bucket_screen/`, schemes 1282-1286 in Experimental.bucket_ids, training only): EMA val vs B 0.008041:
+  1282 own centre +1.7 %, 1283 B one row deeper +2.7 %, **1284 mix (opponent on 9,10,13,14 + own on 17,18,21)
+  -0.8 %**, 1285 opponent centre + own back rank +6.0 %, 1286 tempo bands x opponent on 5 squares +4.8 %.
+- **Net analysis of the 4B value net** (probes and weight edits, 2026-12-08; scripts were in the session scratchpad):
+  ~133 of 2048 first-layer features active per position; a core of ~30 features carries material/mobility/tempo/eval
+  (removing it: loss x10), the rest are local pattern detectors (8 concepts explain a median 2 % of a feature).
+  Linear probes (R^2, net features vs raw board): capture threats 0.85 vs 0.05, mobility 0.81 vs 0.66, runaway men
+  0.73 vs 0.54 (computed by the net), material/tempo/back rank ~0.9 (linear anyway), opposition parity ("the move")
+  -0.02 vs 0.00 (not represented). Edits (fit on half of new.val, checked on the other half): no feature can be
+  removed without loss (64 least important: +5 %), single-removal gains do not hold out of sample; only output x0.95
+  lowers the loss (-0.45 %, calibration, VALUE_SCALE covers it in search). Candidate: explicit parity input.
 
 ## 8-bit input layer and engine speed (2026-12-02)
 

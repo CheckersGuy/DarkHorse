@@ -620,11 +620,15 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
             ab = ab.unsqueeze(1)                                                # [nblk, 1, 4, 2, W]
         acts = []
         depth = getattr(self, "res_depth", 4)
+        lut = getattr(self, "lut_step", 0)
         for i in range(depth):
             sq_in = torch.clamp(s + ab[:, :, i, 0], -127.0, 127.0)
             sq = sq_in * sq_in / 128.0
             sq = torch.clamp(self._ste(sq, torch.floor(sq)), 0.0, 127.0)
             lin = torch.clamp(s + ab[:, :, i, 1], 0.0, 127.0)
+            if lut:
+                sq = self._lut_correct(sq, s + ab[:, :, i, 0], i, 0)
+                lin = self._lut_correct(lin, s + ab[:, :, i, 1], i, 1)
             a = torch.cat([sq, lin], dim=-1)
             acts.append(a)
             if i < depth - 1:
@@ -634,6 +638,30 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
                 t = (s + d) / 2.0
                 s = self._ste(t, torch.floor(t))
         return torch.cat(acts, dim=-1)
+
+    def _lut_correct(self, base, u, i, branch):
+        """base (integer, 0..127) + 127 * piecewise-linear correction at the integer input u, clamped
+        to -128..127 (outside, both fixed curves are constant), rounded, clamped 0..127: a pure function
+        of the clamped u, i.e. one 256-entry table per curve."""
+        step = self.lut_step
+        k = self.lut_knots[i, branch]
+        pos = (torch.clamp(u, -128.0, 127.0) + 128.0) / step
+        j = torch.clamp(torch.floor(pos).detach(), 0, k.shape[0] - 2)
+        frac = pos - j
+        j = j.long()
+        v = base + 127.0 * (k[j] * (1.0 - frac) + k[j + 1] * frac)
+        return torch.clamp(self._ste(v, torch.round(v)), 0.0, 127.0)
+
+    def lut_tables(self):
+        """the learned curves as uint8 tables [D][2][256] for u = -128..127 (engine order)"""
+        dev = self.lut_knots.device
+        u = torch.arange(-128.0, 128.0, device=dev)
+        sq_in = torch.clamp(u, -127.0, 127.0)
+        base = [torch.clamp(torch.floor(sq_in * sq_in / 128.0), 0.0, 127.0), torch.clamp(u, 0.0, 127.0)]
+        with torch.no_grad():
+            t = torch.stack([torch.stack([self._lut_correct(base[b], u, i, b) for b in range(2)])
+                             for i in range(self.res_depth)])
+        return t.cpu().numpy().astype(np.uint8)
 
     def _forward_qat(self, x, blocks):
         """Engine arithmetic (Network.h / Layer.h / LinearSparse.h / Simd.h), computed
@@ -986,6 +1014,10 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
             # integer units (x127), after all layers
             ab = (self.act_shared_bias.unsqueeze(0) + self.act_delta_bias).detach() * 127.0
             hidden_buf.extend(torch.round(ab).numpy().astype(np.int32).tobytes())
+            if getattr(self, "lut_step", 0):
+                # not read by the engine yet: the tables go to a file next to the net
+                with open(output + ".lut", "wb") as f:
+                    f.write(self.lut_tables().tobytes())
         file.write(ft_weights_buf)
         file.write(ft_bias_buf)
         file.write(hidden_buf)
@@ -1006,7 +1038,7 @@ class ValueNetwork(PolicyNetwork):
     EVAL_SCALE = 127.0
 
     def __init__(self, run_name, l1=2048, num_buckets=128, dual_act=False, residual=False, res_buckets=None,
-                 res_depth=4):
+                 res_depth=4, lut_act=0):
         """dual_act: the second hidden layer gets [c, (c*c) >> 7] (2*L2 inputs, engine DH_VALUE_DUAL).
         residual: L2-wide residual stack of four layers (see _forward_residual; engine DH_VALUE_RES)"""
         pl.LightningModule.__init__(self)
@@ -1035,6 +1067,13 @@ class ValueNetwork(PolicyNetwork):
             self.output = BucketLinear(D * 2 * L2, 1, rb)
             self.act_shared_bias = nn.Parameter(torch.zeros(D, 2, L2))
             self.act_delta_bias = nn.Parameter(torch.zeros(rb, D, 2, L2))
+            # --lut-act N: learned activation curves (exported as 256-entry tables, u = -128..127): each of
+            # the 2*D curves = its fixed curve (sq / lin) + a piecewise-linear correction with knots every
+            # N input units (float units, x127), zero at the start = exactly the plain residual net
+            self.lut_step = lut_act
+            if lut_act:
+                assert 256 % lut_act == 0
+                self.lut_knots = nn.Parameter(torch.zeros(D, 2, 256 // lut_act + 1))
             self.layers = [self.accu, self.layer_one, *self.res_layers, self.output]
             return
         self.layer_sec = BucketLinear(2 * L2 if dual_act else L2, L3, self.num_buckets)
@@ -1319,8 +1358,19 @@ def white_has_jumps(wp, bp, k):
 BUCKET_SCHEMES = {1: "A: no buckets", 128: "B: central squares (7,10,11,14,15,18,19) of the opponent",
                   12: "C: piece count", 32: "D: piece bands x kings", 36: "E: piece count x material",
                   2561: "F: B x phase (>=13 / <=12 pieces), 256", 2562: "G: B x kings on the board (no / yes), 256",
-                  512: "I: B x 4 piece bands (>=18, 13-17, 9-12, <=8), 512"}
-_SCHEME_COUNT = {2561: 256, 2562: 256}
+                  512: "I: B x 4 piece bands (>=18, 13-17, 9-12, <=8), 512",
+                  # 128-bucket alternatives to B (screen 2026-12-08); bits 4*row+col, white (own) to move
+                  1282: "Bown: own men/kings on the central squares of the own half (13,14,17,18,21,22,25)",
+                  1283: "Bdeep: opponent on 10,13,14,17,18,21,22 (B one row closer to the own side)",
+                  1284: "mix: opponent on 9,10,13,14 + own on 17,18,21",
+                  1285: "back: opponent on 10,13,14 + own back rank 28..31",
+                  1286: "tempo: 4 tempo-difference bands (<=-4, -3..0, 1..3, >=4) x opponent on 9,10,13,14,17"}
+_SCHEME_COUNT = {2561: 256, 2562: 256, 1282: 128, 1283: 128, 1284: 128, 1285: 128, 1286: 128}
+# 128-bucket schemes as (own squares, opponent squares) bit lists; the bucket = their pext bits,
+# opponent bits first (ascending), then own bits (ascending); tempo scheme: band * 32 + bits
+_SQ_SCHEMES = {1282: ((13, 14, 17, 18, 21, 22, 25), ()), 1283: ((), (10, 13, 14, 17, 18, 21, 22)),
+               1284: ((17, 18, 21), (9, 10, 13, 14)), 1285: ((28, 29, 30, 31), (10, 13, 14)),
+               1286: ((), (9, 10, 13, 14, 17))}
 
 
 def scheme_count(scheme):
@@ -1355,6 +1405,16 @@ def bucket_ids(pos, B, num_buckets):
     if num_buckets == 36:
         m = cnt(wp) + cnt(wp & k) - cnt(bp) - cnt(bp & k)
         return pc12[n] * 3 + torch.where(m < 0, 0, torch.where(m == 0, 1, 2))
+    if num_buckets in _SQ_SCHEMES:
+        own_sq, opp_sq = _SQ_SCHEMES[num_buckets]
+        sq = [((bp >> q) & 1) for q in opp_sq] + [((wp >> q) & 1) for q in own_sq]
+        idx = sum(v << j for j, v in enumerate(sq))
+        if num_buckets == 1286:   # tempo difference: own men advance toward row 0, the opponent's toward row 7
+            row = sh // 4
+            bits = lambda v: (v[:, None] >> sh) & 1
+            t = (bits(wp & ~k) * (7 - row)).sum(1) - (bits(bp & ~k) * row).sum(1)
+            idx = ((t > -4).long() + (t > 0).long() + (t >= 4).long()) * 32 + idx
+        return idx
     # B and its extensions: occupancy of the central squares by the opponent (white to move)
     central = sum(((bp >> s) & 1) << j for j, s in enumerate(_CENTRAL))
     if num_buckets == 128:

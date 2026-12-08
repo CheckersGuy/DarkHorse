@@ -9,6 +9,7 @@ import { Bar } from "@/components/ui/progress";
 import { DataTable } from "@/components/DataTable";
 import { SideLayout, SideCard, Grid, KV, Pill } from "@/components/common";
 import { LogButton } from "@/components/LogButton";
+import { RescoreCard } from "@/components/RescoreRuns";
 
 const pieceCols = (maxM) => [
   { accessorKey: "piece", header: "piece" },
@@ -63,6 +64,7 @@ export default function DataRun({ st }) {
   const maxM = Math.max(1, ...P.map((p) => p.minutes || 0));
   return (
     <SideLayout side={side}>
+      {(st.rescore_runs || []).map((r) => <RescoreCard key={r.name} r={r} />)}
       <Card>
         <CardTitle right={<Pill tone={stateTone} dot>{idle ? "idle" : st.state}</Pill>}>Progress</CardTitle>
         <div className="flex flex-wrap justify-between gap-3">

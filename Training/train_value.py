@@ -45,13 +45,16 @@ if __name__ == "__main__":
     ap.add_argument("--res-buckets", type=int, default=None,
                     help="--residual: buckets of the residual layers, output and activation biases "
                          "(default: the net's 128; 8 = piece-count bands, engine DH_VALUE_RES=8)")
+    ap.add_argument("--lut-act", type=int, default=0,
+                    help="--residual: learned activation curves (piecewise-linear correction with knots every N "
+                         "input units, exported as 256-entry tables NET.quant.lut; engine support not built yet)")
     ap.add_argument("--dual-act", action="store_true",
                     help="dual activation: the second hidden layer gets [c, c*c >> 7] of the first's outputs "
                          "(engine build DH_VALUE_DUAL); pass it again with --resume")
     ap.add_argument("--ft8", action="store_true",
                     help="8-bit input layer: accumulator weights limited to int8 (engine: int8 updates); "
                          "pass it again with --resume")
-    ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128, 2561, 2562, 512),
+    ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128, 2561, 2562, 512, 1282, 1283, 1284, 1285, 1286),
                     help="bucket scheme (Position::bucket_index): 128 central squares (the engine's), "
                          "1 none, 12 piece count, 32 piece bands x kings, 36 piece count x material")
     ap.add_argument("--l1", type=int, default=2048, help="accumulator half size")
@@ -111,7 +114,8 @@ if __name__ == "__main__":
 
     model = Experimental.ValueNetwork(run_name=os.path.join("Networks", run), l1=args.l1, num_buckets=args.buckets,
                                       dual_act=args.dual_act, residual=args.residual,
-                                      res_buckets=args.res_buckets, res_depth=args.res_depth)
+                                      res_buckets=args.res_buckets, res_depth=args.res_depth, lut_act=args.lut_act)
+    assert not args.lut_act or args.residual, "--lut-act needs --residual"
     model.ft8 = args.ft8
     model.opt_name = args.optimizer
     model.weight_decay = args.weight_decay

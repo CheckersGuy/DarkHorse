@@ -212,22 +212,22 @@ inline double TM_GROWTH_MAX = 3.0;
 inline std::array<double, 5> TM_STABILITY = {1.0, 1.0, 0.9, 0.8, 0.7};
 inline int TM_MIN_DEPTH = 6;
 
-// LMP tails in units of 1e-4 (mass = 1 - tail/10000); depths 7-8 use TAIL_6.
-// LMP_MASS is only recomputed from the tails when one of them is set
-// (apply_params); the initialiser below uses the same formula.
-inline int LMP_TAIL_1 = 99, LMP_TAIL_2 = 61, LMP_TAIL_3 = 38, LMP_TAIL_4 = 34,
-           LMP_TAIL_5 = 23, LMP_TAIL_6 = 1;
-inline std::array<float, 9> LMP_MASS = {
-    1.0f,                    // depth 0 (unused, never prunes)
-    1.0f - 99 / 10000.0f,    // depth 1  (same formula as apply_params)
-    1.0f - 61 / 10000.0f,    // depth 2
-    1.0f - 38 / 10000.0f,    // depth 3
-    1.0f - 34 / 10000.0f,    // depth 4
-    1.0f - 23 / 10000.0f,    // depth 5
-    1.0f - 1 / 10000.0f,    // depth 6
-    1.0f - 1 / 10000.0f,    // depth 7
-    1.0f - 1 / 10000.0f     // depth 8
-};
+// Late move pruning by policy mass: at depth d (1..8) the remaining quiet moves are skipped once the moves
+// searched so far cover 1 - LMP_TAIL[d] / 100000 of the policy (0 = no LMP at that depth; index 0 unused).
+// Tuned per depth as LMP_TAIL_1..LMP_TAIL_8 (Params.h); units of 1e-5 since 2026-12-07 (1e-4 before), one
+// tail per depth since 2026-12-07 (depths 6-8 shared LMP_TAIL_6 before). The defaults are the one literal
+// below; LMP_MASS is derived from them at compile time and recomputed by apply_params().
+inline constexpr int LMP_DEPTHS = 9;
+inline constexpr std::array<int, LMP_DEPTHS> LMP_TAIL_DEFAULT = {0, 990, 610, 380, 340, 230, 10, 10, 10};
+inline std::array<int, LMP_DEPTHS> LMP_TAIL = LMP_TAIL_DEFAULT;
+constexpr std::array<float, LMP_DEPTHS> lmp_mass(const std::array<int, LMP_DEPTHS> &tail) {
+  std::array<float, LMP_DEPTHS> m{};
+  m[0] = 1.0f; // depth 0 never prunes
+  for (int d = 1; d < LMP_DEPTHS; ++d)
+    m[d] = 1.0f - tail[d] / 100000.0f;
+  return m;
+}
+inline std::array<float, LMP_DEPTHS> LMP_MASS = lmp_mass(LMP_TAIL_DEFAULT);
 
 // search switches under test (0 = old behaviour; SPRT procedure: H1 -> default)
 inline int PC_EXCL_FIX = 1;   // no ProbCut TT store inside singular searches (NR-SPRT H1 +2.5, 2026-11-28)
@@ -249,7 +249,8 @@ inline int SE_DEPTH_FP = 498;     // singular search depth = (depth - 1) * this 
 inline int PROBCUT_TT_DEPTH = 4;  // ProbCut skipped if a TT bound of depth >= depth - this blocks
 inline int TT_SHALLOW_DEPTH = 1;  // TT_LOWER cutoff from an entry this many plies too shallow
 inline int LMP_MIN_INDEX = 2;     // LMP never prunes the first this many moves
-inline int FH_BLEND_K = 1;        // fail high: (best*depth + K*beta) / (depth + K)
+inline int FH_BLEND_K_X4 = 4;     // fail high: (4*best*depth + K4*beta) / (4*depth + K4); 0 = off
+                                  // (= FH_BLEND_K 1 before 2026-12-07, bit-exact)
 inline int ASP_MAX_RESEARCH = 5;  // aspiration re-searches before the full window
 inline int SE_DOUBLE_MARGIN = 30; // same scale as prob_cut
 

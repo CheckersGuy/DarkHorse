@@ -1060,9 +1060,9 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       }
     }
   }
-  if (excluded.is_empty() && !is_root && best_score >= beta &&
+  if (FH_BLEND_K_X4 > 0 && excluded.is_empty() && !is_root && best_score >= beta &&
       isEval(best_score) && !isDecesive(best_score) && !isDecesive(beta)) {
-    best_score = (best_score * depth + FH_BLEND_K * beta) / (depth + FH_BLEND_K);
+    best_score = (best_score * depth * 4 + FH_BLEND_K_X4 * beta) / (depth * 4 + FH_BLEND_K_X4);
   }
   if (excluded.is_empty() && !is_root) {
     // a node failing low below a tt-pv parent keeps the pv flag

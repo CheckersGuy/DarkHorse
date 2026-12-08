@@ -59,24 +59,18 @@ inline std::vector<TuneParam> &tune_params() {
       {"PROBCUT_TT_DEPTH", &PROBCUT_TT_DEPTH, 1, 8, 0.8},
       {"TT_SHALLOW_DEPTH", &TT_SHALLOW_DEPTH, 0, 3, 0.5},
       {"LMP_MIN_INDEX", &LMP_MIN_INDEX, 1, 5, 0.6},
-      {"FH_BLEND_K", &FH_BLEND_K, 1, 8, 0.6},
+      {"FH_BLEND_K_X4", &FH_BLEND_K_X4, 0, 32, 1.5},
       {"ASP_MAX_RESEARCH", &ASP_MAX_RESEARCH, 2, 8, 0.6},
       {"SE_DOUBLE_MARGIN", &SE_DOUBLE_MARGIN, 5, 80, 4},
       {"LMR_BASE_X100", &LMR_BASE_X100, 0, 150, 8},
       {"LMR_FACTOR_X100", &LMR_FACTOR_X100, 30, 130, 6},
       {"LMR_PROB_FLOOR_X1000", &LMR_PROB_FLOOR_X1000, 5, 100, 4},
-      {"LMP_TAIL_1", &LMP_TAIL_1, 1, 300, 5},
-      {"LMP_TAIL_2", &LMP_TAIL_2, 1, 300, 5},
-      {"LMP_TAIL_3", &LMP_TAIL_3, 1, 300, 5},
-      {"LMP_TAIL_4", &LMP_TAIL_4, 1, 300, 5},
-      {"LMP_TAIL_5", &LMP_TAIL_5, 1, 300, 5},
-      {"LMP_TAIL_6", &LMP_TAIL_6, 1, 300, 5},
       {"ASP_WINDOW", &asp_wind, 5, 40, 2},
       {"ASP_SLOPE_FP", &ASP_SLOPE_FP, 32, 512, 16},
       {"ASP_THRESHOLD", &ASP_THRESHOLD, 100, 500, 20},
       {"ASP_GROWTH_X100", &ASP_GROWTH_X100, 110, 250, 10},
       {"MLH_RAMP_LO", &MLH_RAMP_LO, 150, 450, 15},
-      {"MLH_BONUS", &MLH_BONUS, 200, 450, 15},
+      {"MLH_BONUS", &MLH_BONUS, 100, 450, 15},
       {"PROBCUT_MIN_DEPTH", &PROBCUT_MIN_DEPTH, 3, 10, 0.8},
       {"PROBCUT_RED_FP", &PROBCUT_RED_FP, 2048, 6144, 256},
       {"SE_TT_DEPTH_MARGIN", &SE_TT_DEPTH_MARGIN, 1, 8, 0.8},
@@ -106,12 +100,19 @@ inline std::vector<TuneParam> &tune_params() {
       {"MLH_MAX_PIECES", &MLH_MAX_PIECES, 2, 24, 0},
       {"RAZOR_MAX_DEPTH", &RAZOR_MAX_DEPTH, 1, 1000, 0},
   };
+  static bool once = [] {
+    // LMP tails, one per depth (types.h LMP_TAIL): LMP_TAIL_1 .. LMP_TAIL_8, perturbation sizes shrink with the
+    // tail (deep tails are small)
+    static const char *const names[LMP_DEPTHS] = {nullptr,      "LMP_TAIL_1", "LMP_TAIL_2", "LMP_TAIL_3",
+                                                  "LMP_TAIL_4", "LMP_TAIL_5", "LMP_TAIL_6", "LMP_TAIL_7",
+                                                  "LMP_TAIL_8"};
+    static const double c_end[LMP_DEPTHS] = {0, 50, 40, 30, 30, 25, 15, 15, 15};
+    for (int d = 1; d < LMP_DEPTHS; ++d)
+      params.push_back({names[d], &LMP_TAIL[d], 0, 3000, c_end[d]});
+    return true;
+  }();
+  (void)once;
   return params;
-}
-
-inline bool &lmp_tails_set() {
-  static bool set = false;
-  return set;
 }
 
 // Sets a parameter by name (clamped to its range); false if unknown.
@@ -119,8 +120,6 @@ inline bool set_param(const char *name, int value) {
   for (auto &p : tune_params()) {
     if (std::strcmp(p.name, name) == 0) {
       *p.value = std::clamp(value, p.min, p.max);
-      if (std::strncmp(name, "LMP_TAIL_", 9) == 0)
-        lmp_tails_set() = true;
       return true;
     }
   }
@@ -132,14 +131,7 @@ inline void apply_params() {
   POLICY_SCALE = POLICY_SCALE_X100 / 100.0f;
   LMR_TABLE_2D =
       compute_lmr_table(LMR_BASE_X100, LMR_FACTOR_X100, LMR_TABLE_MAX_FP);
-  if (lmp_tails_set()) {
-    const int tails[9] = {0,          LMP_TAIL_1, LMP_TAIL_2,
-                          LMP_TAIL_3, LMP_TAIL_4, LMP_TAIL_5,
-                          LMP_TAIL_6, LMP_TAIL_6, LMP_TAIL_6};
-    LMP_MASS[0] = 1.0f; // depth 0 never prunes
-    for (int d = 1; d < 9; ++d)
-      LMP_MASS[d] = 1.0f - tails[d] / 10000.0f;
-  }
+  LMP_MASS = lmp_mass(LMP_TAIL);
 }
 
 inline void print_params(std::ostream &out) {
