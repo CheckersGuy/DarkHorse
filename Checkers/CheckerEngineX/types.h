@@ -125,9 +125,9 @@ inline int LMR_CARRY_PCT = 35;    // % of the fractional LMR remainder carried (
 inline int RAZOR_BASE = 167;   // razoring: eval + BASE + QUAD*d*d <= alpha
 inline int RAZOR_QUAD_X4 = 34;      // razoring margin per depth^2 (x4)
 inline int PROBCUT_IMPROVING = 15; // prob_beta = beta + prob_cut + this*imp
-inline int LMR_BASE_X100 = 57;     // LMR: BASE/100 + FACTOR/100 * ln d * ln m
+inline int LMR_BASE_X100 = 58;     // LMR: BASE/100 + FACTOR/100 * ln d * ln m
 inline int LMR_FACTOR_X100 = 54;
-inline int LMR_PROB_FLOOR_X1000 = 27; // policy probability floor in reduce()
+inline int LMR_PROB_FLOOR_X1000 = 25; // policy probability floor in reduce()
 inline int ASP_SLOPE_FP = 141;        // aspiration: wind + (|s|-THRESHOLD)*SLOPE/1024
 inline int ASP_THRESHOLD = 277;       // aspiration widening starts here
 inline int ASP_GROWTH_X100 = 167;     // window growth per re-search (x100)
@@ -189,15 +189,15 @@ inline LmrTable compute_lmr_table(int base_x100, int factor_x100,
   }
   return table;
 }
-inline LmrTable LMR_TABLE_2D = compute_lmr_table(57, 54, 5945); // = LMR_BASE_X100, LMR_FACTOR_X100, LMR_TABLE_MAX_FP
+inline LmrTable LMR_TABLE_2D = compute_lmr_table(58, 54, 5945); // = LMR_BASE_X100, LMR_FACTOR_X100, LMR_TABLE_MAX_FP
 
 // Policy logits (out / 127) are multiplied by this before every softmax.
 // > 1 sharpens the move probabilities used by LMP, LMR and futility pruning;
 // the move ranking is unaffected. Set with --policy_scale.
-inline float POLICY_SCALE = 2.24f; // = POLICY_SCALE_X100 / 100
+inline float POLICY_SCALE = 2.35f; // = POLICY_SCALE_X100 / 100
 // tunable form of POLICY_SCALE (x100); apply_params sets POLICY_SCALE from it,
 // --policy_scale still overrides it afterwards
-inline int POLICY_SCALE_X100 = 224; // embedded policy net policy_500M_40ep (entropy-matched)
+inline int POLICY_SCALE_X100 = 235; // embedded policy net policy_500M_40ep (entropy-matched)
 
 // Time management (off = always search until the hard deadline, as before).
 // With TM on, after each iteration the main thread predicts the duration of
@@ -218,7 +218,7 @@ inline int TM_MIN_DEPTH = 6;
 // tail per depth since 2026-12-07 (depths 6-8 shared LMP_TAIL_6 before). The defaults are the one literal
 // below; LMP_MASS is derived from them at compile time and recomputed by apply_params().
 inline constexpr int LMP_DEPTHS = 9;
-inline constexpr std::array<int, LMP_DEPTHS> LMP_TAIL_DEFAULT = {0, 990, 610, 380, 340, 230, 10, 10, 10};
+inline constexpr std::array<int, LMP_DEPTHS> LMP_TAIL_DEFAULT = {0, 973, 617, 392, 355, 246, 11, 10, 12};
 inline std::array<int, LMP_DEPTHS> LMP_TAIL = LMP_TAIL_DEFAULT;
 constexpr std::array<float, LMP_DEPTHS> lmp_mass(const std::array<int, LMP_DEPTHS> &tail) {
   std::array<float, LMP_DEPTHS> m{};

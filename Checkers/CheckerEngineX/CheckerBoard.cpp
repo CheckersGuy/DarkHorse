@@ -60,8 +60,8 @@ INCBIN(mlh_perm, "sharing_mlh_25.perm"); // neuron permutation (sparsity)
 INCBIN(network, "value2048_res8_4b.dhn");
 INCBIN(network_perm,
        "value2048_res8_4b.perm"); // neuron permutation (sparsity)
-INCBIN(policy, "policy_500M_40ep.dhn");
-INCBIN(policy_perm, "policy_500M_40ep.perm"); // neuron permutation (sparsity)
+INCBIN(policy, "policy_ft8_1B40_998.5M-ema_39.dhn");
+INCBIN(policy_perm, "policy_ft8_1B40_998.5M-ema_39.perm"); // neuron permutation (sparsity)
 extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
                                  char str[1024], int *playnow, int info,
                                  int moreinfo, struct CBmove *move) {
