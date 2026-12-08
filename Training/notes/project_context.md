@@ -45,7 +45,8 @@ training data and nets. Detailed history, SPRT results and all decisions:
 - Engine: `Checkers/CheckerEngineX/` (main.cpp = CLI, `MainEngine --help` lists every
   option). CMake from the repo root: `cmake . && cmake --build . --target MainEngine
   MainEngine-vnni Train` -> binaries in `cmake-build-debug/`. Bench signature:
-  `MainEngine --bench` -> `bench nodes 1744095` (must stay identical for refactors; since the 4B net + its tune
+  `MainEngine --bench` -> `bench nodes 1842407` (must stay identical for refactors; since the policy net
+  policy_ft8_1B40 + its policy-parameter tune were embedded on 2026-12-08; 1744095 since the 4B net + its tune
   `full_4b` were embedded on 2026-12-07; 3400119 with the rehearsal net + `full_rehearsal` (2026-12-07); 2058299 since the residual value net was embedded on 2026-12-06; 1444082 before, reproducible with `MainEngine-avx512-plain
   --value_file value2048_1B40.quant --value_perm value2048_1B40.perm`; 1267152 before
   MLH_MAX_PIECES=10 on 2026-12-02).
@@ -314,7 +315,10 @@ with the residual build) and compare.
   only ~+2 % (noisy). Permutation `vast_sync/Networks/policy_ft8_1B40_998.5M-ema_39.perm` (blocks 48.1 -> 37.0).
   SPRT vs embedded (20 ms, [0, 2]): stopped by the owner at **-0.1 +- 2.1** (12,022 games). Then a tune of the
   policy-dependent parameters with this net (`policy_ft8_tune`: POLICY_SCALE, LMR_BASE/FACTOR/PROB_FLOOR,
-  LMP_MIN_INDEX, LMP_TAIL_1..8; 2000 it, 10 ms) and a verification SPRT; if H0, the policy topic is closed.
+  LMP_MIN_INDEX, LMP_TAIL_1..8; 2000 it, 10 ms; every value moved < 1 c: scale 224 -> 235, LMP_TAIL_5 230 -> 246).
+  SPRT net + tune vs embedded (20 ms, [0, 2]): **H1 +2.9 +- 2.2** (9,675 games). **Embedded 2026-12-08** (merge
+  4de0243, `policy_ft8_1B40_998.5M-ema_39.dhn` + `.perm`, bench 1842407 on AVX2 / VNNI / AVX-512). Caution: untuned
+  -0.1 +- 2.1 and tuned +2.9 +- 2.2 with a near-unchanged tune: the true gain is likely ~+1..2 Elo.
 - **Learned activation curves** (`train_value.py --lut-act N`, residual net only; training side only, tables written
   to NET.quant.lut, engine support not built): each of the 2 x 4 residual curves = fixed curve + piecewise-linear
   correction (knots every N inputs), exactly a 256-entry table (checked). 3-epoch test vs a fresh baseline on the

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Merge the change of a passed SPRT (H1) into the engine and commit it (no manual steps).
 
-    merge_sprt.py JOB_ID [--dry-run]
+    merge_sprt.py JOB_ID [--dry-run] [--same-engine]
+
+--same-engine: the defaults files were committed after the SPRT without a change (refactor);
+checked: the SPRT's engine copy must be byte-identical to the current MainEngine-avx512 build.
 
 The change is read from the SPRT's engine-1 options (engine 2 = the defaults):
   NAME=VALUE        a search parameter / switch: new default in types.h
@@ -235,7 +238,17 @@ def main():
         raise Abort("engine 1 had no options: the change was in the code; merge it by hand")
     say(f"SPRT {j['name']}: H1, engine-1 options {o1}")
 
-    p = plan(j.get("opts1"), j.get("opts2"), j.get("ended"))
+    changed_at = None
+    if "--same-engine" in sys.argv:
+        # a commit after the SPRT touched the default files without changing them (e.g. a refactor):
+        # allowed only if the SPRT's engine copy is byte-identical to the current build
+        eng = os.path.join(TRAIN, "Engines", j.get("engine", ""))
+        cur = os.path.join(BUILD, "MainEngine-avx512")
+        if not (os.path.isfile(eng) and open(eng, "rb").read() == open(cur, "rb").read()):
+            raise Abort("--same-engine: the SPRT's engine copy differs from the current MainEngine-avx512 build")
+        say("--same-engine: the SPRT's engine copy is byte-identical to the current build")
+        changed_at = 0.0
+    p = plan(j.get("opts1"), j.get("opts2"), j.get("ended"), changed_at)
     if p["state"] != "mergeable":
         raise Abort(p["reason"])
 

@@ -21,7 +21,7 @@ SUITE_RESULTS = os.path.join(TRAIN, "testsuite_results.json")
 BUILD_STATUS = os.path.join(TRAIN, "build_status.json")
 BENCH_EXPECTED = os.path.join(TRAIN, "bench_expected.txt")
 DEFAULT_VAL = "/mnt/c/TrainingData/new.val.children.samples"
-EMBEDDED = {"policy": "policy_500M_40ep.quant", "value": "value2048_1B40.quant"}
+EMBEDDED = {"policy": "policy_ft8_1B40_998.5M-ema_39.quant", "value": "value2048_res8_4b.quant"}
 # loadable sizes of .quant files: Network<1024,32,32,128,128> policy, Network<2048,32,32,1,128> value
 SIZES = {5443584: "policy", 9548288: "value"}
 BUCKET_COUNTS = (128, 1, 12, 32, 36, 256, 512)   # bucket counts of the Position::bucket_index schemes
