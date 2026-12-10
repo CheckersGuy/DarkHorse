@@ -104,6 +104,10 @@ struct Reservoir {
 };
 
 extern Reservoir reservoir;
+// --generate --sample_captures 1: positions with a capture for the side to move (not
+// sampled into `reservoir`), kept with the same probability and cap in their own reservoir
+// and printed with the result field "CAPTURE:<legal captures>:<distinct from-to pairs>"
+extern Reservoir capture_reservoir;
 struct SearchGlobal {
   uint32_t sel_depth;
 #ifdef CHECKERBOARD

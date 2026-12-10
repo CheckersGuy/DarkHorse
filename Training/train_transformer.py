@@ -7,10 +7,14 @@ evaluated on the same validation batches by the same metric code.
     ~/training/bin/python train_transformer.py --run tf8x256 [--layers 8 --dim 256 --heads 8]
         [--train /mnt/c/TrainingData/train.children.samples --positions 300000000 --epochs 1]
         [--val ../TrainingData/new.val.children.samples] [--resume]
+        [--captures caps.train.cap1 --captures-val caps.val.cap1 --capture-frac 0.072]
 
 Input: one token per square (empty / own man / own king / opponent man / opponent king), side to move
-always "white" as in the data; learned square embeddings. Policy: 4 logits per square token = the
-engine's move encoding 4 * from + direction (captures are not part of the data: quiet positions only).
+always "white" as in the data; learned square embeddings. Policy (--head ft, default): one logit per
+from-to square pair, 32 x 32 = 1024, from a bilinear query-key product of the from and to tokens (Lc0
+style), masked to the legal moves; quiet moves map from the data's 128 codes (4 * from + direction) to
+32 * from + to, captures come from a CAP1 file (scripts/capture_data.py, --captures). --head enc = the
+old head (4 logits per square token = the 128 codes, quiet moves only).
 Value: mean over the tokens -> MLP -> logit; loss as the NNUE value net (MSE of sigmoid(logit) against
 sigmoid(value / 127)). Policy loss as train_policy.py: soft label softmax(q / 20), rows with >= 2 moves.
 Log: exp_logs/<run>.log, checkpoint Networks/<run>_tf_ckpt/last.pt (every --eval-every steps).
@@ -37,6 +41,39 @@ EVAL_SCALE = 127.0
 TEMPERATURE = 20.0
 TIE_TOL = 10.0
 BLUNDER = 50.0
+
+
+# the data's quiet-move code e = 4 * from + direction -> from-to index 32 * from + to (white's view, as the
+# engine's Move::get_move_encoding; checked against the engine's --children_ft output). -1: no such move.
+_L3, _L5, _R3, _R5 = 14737632, 117901063, 117901056, 3772834016
+
+
+def _enc_to_ft(e):
+    f, d = divmod(e, 4)
+    m = 1 << f
+    t = {0: ((m & _L3) << 3) | ((m & _L5) << 5), 1: m << 4, 2: m >> 4, 3: ((m & _R3) >> 3) | ((m & _R5) >> 5)}[d]
+    t &= 0xFFFFFFFF
+    return 32 * f + t.bit_length() - 1 if t else -1
+
+
+ENC2FT = torch.tensor([_enc_to_ft(e) for e in range(128)], dtype=torch.long)
+ENC_VALID = ENC2FT >= 0
+assert len(set(ENC2FT[ENC_VALID].tolist())) == int(ENC_VALID.sum()), "the quiet table must be one-to-one"
+
+
+def enc_to_ft(t, fill):
+    """[B, 128] per-code values -> [B, 1024] per from-to pair (codes without a move dropped, rest = fill)"""
+    out = torch.full((t.shape[0], 1024), fill, dtype=t.dtype, device=t.device)
+    out[:, ENC2FT[ENC_VALID].to(t.device)] = t[:, ENC_VALID.to(t.device)]
+    return out
+
+
+def tokens_from_bitboards(wp, bp, k):
+    """mover's-view bitboards [B] (int64) -> square states [B, 32] (as tokens_from_inputs)"""
+    sh = torch.arange(32, device=wp.device)
+    bit = lambda v: (v[:, None] >> sh) & 1   # noqa: E731
+    kk = bit(k)
+    return (bit(wp) * (1 + kk) + bit(bp) * (3 + kk)).long()
 
 
 def tokens_from_inputs(x):
@@ -67,13 +104,18 @@ class Block(nn.Module):
 
 
 class CheckersTransformer(nn.Module):
-    def __init__(self, layers=8, dim=256, heads=8, ff=4, value=True):
+    def __init__(self, layers=8, dim=256, heads=8, ff=4, value=True, head="ft", head_dim=64):
         super().__init__()
         self.tok = nn.Embedding(5, dim)
         self.sq = nn.Parameter(torch.randn(32, dim) * 0.02)
         self.blocks = nn.ModuleList(Block(dim, heads, ff) for _ in range(layers))
         self.norm = nn.LayerNorm(dim)
-        self.pol = nn.Linear(dim, 4)
+        self.head = head
+        if head == "ft":   # logit(from, to) = q(from token) . k(to token) / sqrt(head_dim)
+            self.pq, self.pk = nn.Linear(dim, head_dim), nn.Linear(dim, head_dim)
+            self.scale = head_dim ** -0.5
+        else:
+            self.pol = nn.Linear(dim, 4)
         self.val = nn.Sequential(nn.Linear(dim, 128), nn.GELU(), nn.Linear(128, 1)) if value else None
 
     def forward(self, t):
@@ -82,7 +124,11 @@ class CheckersTransformer(nn.Module):
             h = b(h)
         h = self.norm(h)
         v = self.val(h.mean(1)).view(-1) if self.val is not None else None
-        return self.pol(h).flatten(1), v   # [B, 128] (4 * sq + dir), [B] or None (--policy-only)
+        if self.head == "ft":
+            pol = torch.einsum("bfd,btd->bft", self.pq(h), self.pk(h)).flatten(1) * self.scale   # [B, 1024]
+        else:
+            pol = self.pol(h).flatten(1)   # [B, 128] (4 * sq + dir)
+        return pol, v   # v: [B] or None (--policy-only)
 
 
 def policy_terms(logits, q, m):
@@ -159,6 +205,48 @@ class CpuBatches:
             yield slot["evals"].clone().view(B, 1), slot["buckets"].clone().view(B, 1), x, q, m
 
 
+class CaptureBatches:
+    """CAP1 file (scripts/capture_data.py) -> (root values, tokens, scores [B, 1024], mask [B, 1024], material taken
+    [B, 1024]); training: random batches forever, validation: one pass in file order"""
+
+    def __init__(self, path, batch, train, dev, seed=1):
+        sys.path.insert(0, os.path.join(HERE, "scripts"))
+        import capture_data as CD   # noqa: E402
+        r = CD.read_cap1(path)
+        self.n_pos, self.B, self.train, self.dev = len(r), batch, train, dev
+        self.wp, self.bp, self.k = (torch.from_numpy(r[f].astype(np.int64)) for f in ("wp", "bp", "k"))
+        self.root = torch.from_numpy(r["root"].astype(np.float32))
+        n = torch.from_numpy(r["n"].astype(np.int64))
+        self.valid = torch.arange(CD.MAXC)[None, :] < n[:, None]
+        self.idx = torch.from_numpy(r["frm"].astype(np.int64) * 32 + r["to"].astype(np.int64))
+        self.score = torch.from_numpy(r["score"].astype(np.float32))
+        taken = torch.from_numpy(r["taken"].astype(np.float32))
+        self.mat = (taken % 16) + 1.5 * torch.div(taken, 16, rounding_mode="floor")
+        self.gen = torch.Generator().manual_seed(seed)
+
+    def __len__(self):
+        return (self.n_pos + self.B - 1) // self.B
+
+    def batch(self, sel):
+        B = len(sel)
+        valid, idx = self.valid[sel], self.idx[sel]
+        rows = torch.arange(B)[:, None].expand_as(idx)
+        q = torch.zeros(B, 1024); m = torch.zeros(B, 1024, dtype=torch.bool); mat = torch.zeros(B, 1024)
+        q[rows[valid], idx[valid]] = self.score[sel][valid]
+        m[rows[valid], idx[valid]] = True
+        mat[rows[valid], idx[valid]] = self.mat[sel][valid]
+        d = self.dev
+        t = tokens_from_bitboards(self.wp[sel].to(d), self.bp[sel].to(d), self.k[sel].to(d))
+        return self.root[sel].to(d), t, q.to(d), m.to(d), mat.to(d)
+
+    def sample(self, B):
+        return self.batch(torch.randint(0, self.n_pos, (B,), generator=self.gen))
+
+    def __iter__(self):
+        for s in range(0, self.n_pos, self.B):
+            yield self.batch(torch.arange(s, min(s + self.B, self.n_pos)))
+
+
 def make_loader(path, batch, limit, train, dev):
     if dev == "cpu":
         return CpuBatches(path, batch, limit, shuffle=train, one_pass=not train)
@@ -185,11 +273,16 @@ def evaluate(model, loader, dev, refs, max_batches=0, amp=True):
         nine, ten = x.sum(1) >= 9, x.sum(1) >= 10
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and dev != "cpu"):
             pl_, vl = model(tokens_from_inputs(x))
+        ft = model.head == "ft"
         outs = {"transformer": (pl_.float(), vl.float() if vl is not None else None)}
         if refs:
             blocks = E.bucket_blocks_gpu(bk, 128)
-            outs["embedded NNUE"] = (refs["policy"].forward(x, bk, blocks).float() if "policy" in refs else None,
-                                     refs["value"].forward(x, bk, blocks).view(-1).float() if "value" in refs else None)
+            pr = refs["policy"].forward(x, bk, blocks).float() if "policy" in refs else None
+            if pr is not None and ft:
+                pr = enc_to_ft(pr, E.NEG)
+            outs["embedded NNUE"] = (pr, refs["value"].forward(x, bk, blocks).view(-1).float() if "value" in refs else None)
+        if ft:   # quiet targets in the from-to layout
+            q, m = enc_to_ft(q, 0.0), enc_to_ft(m, False)
         for name, (plog, vlog) in outs.items():
             if vlog is not None:
                 se = value_terms(vlog, ev)
@@ -202,6 +295,41 @@ def evaluate(model, loader, dev, refs, max_batches=0, amp=True):
                 add(name, "regret", regret)
                 add(name, "top1 tie10", (regret <= TIE_TOL).float())
                 add(name, "blunder", (regret > BLUNDER).float())
+    model.train()
+    return {name: {k: a / n for k, (a, n) in s.items() if n} for name, s in acc.items()}
+
+
+@torch.no_grad()
+def evaluate_captures(model, caps, dev, amp=True):
+    """capture validation: CE / regret / top1 / blunder of the transformer and of "take the most material" (a
+    random pick among the moves that take the most, kings 1.5: its expected regret), value loss"""
+    model.eval()
+    acc = {}
+
+    def add(name, key, t):
+        s = acc.setdefault(name, {})
+        a, n = s.get(key, (0.0, 0))
+        s[key] = (a + float(t.double().sum()), n + t.numel())
+
+    for root, t, q, m, mat in caps:
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and dev != "cpu"):
+            pl_, vl = model(t)
+        ce, regret = policy_terms(pl_.float(), q, m)
+        add("transformer", "policy CE", ce)
+        add("transformer", "regret", regret)
+        add("transformer", "top1 tie10", (regret <= TIE_TOL).float())
+        add("transformer", "blunder", (regret > BLUNDER).float())
+        if vl is not None:
+            add("transformer", "value loss", value_terms(vl.float(), root))
+        qm = q.clamp(-500, 500).masked_fill(~m, E.NEG)
+        best = qm.max(1).values
+        mm = mat.masked_fill(~m, -1.0)
+        greedy = (mm == mm.max(1, keepdim=True).values) & m
+        g = (q.clamp(-500, 500) * greedy).sum(1) / greedy.sum(1)
+        r = best - g
+        add("most material", "regret", r)
+        add("most material", "top1 tie10", (r <= TIE_TOL).float())
+        add("most material", "blunder", (r > BLUNDER).float())
     model.train()
     return {name: {k: a / n for k, (a, n) in s.items() if n} for name, s in acc.items()}
 
@@ -236,6 +364,14 @@ def main():
                     help="NAME=FILE value sets evaluated at every validation (label check: the same 1M positions "
                          "labelled with 2.5k nodes = the training labels' quality, and with 50k nodes = near truth)")
     ap.add_argument("--policy-only", action="store_true", help="no value head (policy loss and metrics only)")
+    ap.add_argument("--head", choices=["ft", "enc"], default="ft",
+                    help="ft: 32 x 32 from-to policy (captures possible); enc: the old 128-code head (quiet only)")
+    ap.add_argument("--head-dim", type=int, default=64, help="query / key width of the from-to head")
+    ap.add_argument("--captures", default="", help="CAP1 training file (scripts/capture_data.py), mixed into every batch")
+    ap.add_argument("--captures-val", default="", help="CAP1 validation file (capture metrics at every validation)")
+    ap.add_argument("--capture-frac", type=float, default=0.072,
+                    help="capture rows per quiet row in a batch (0.072 = the share measured in self-play: positions "
+                         "with >= 2 legal captures per quiet sampled position)")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--no-refs", action="store_true", help="skip the embedded-net comparison")
@@ -245,7 +381,10 @@ def main():
 
     dev = a.device
     torch.backends.cuda.matmul.allow_tf32 = True
-    model = CheckersTransformer(a.layers, a.dim, a.heads, value=not a.policy_only).to(dev)
+    if a.captures and a.head != "ft":
+        raise SystemExit("--captures needs --head ft")
+    model = CheckersTransformer(a.layers, a.dim, a.heads, value=not a.policy_only, head=a.head,
+                                head_dim=a.head_dim).to(dev)
     nparams = sum(p.numel() for p in model.parameters())
     decay = [p for n, p in model.named_parameters() if p.dim() >= 2 and "sq" not in n]
     no_decay = [p for n, p in model.named_parameters() if not (p.dim() >= 2 and "sq" not in n)]
@@ -269,7 +408,8 @@ def main():
         ck = torch.load(os.path.join(ckdir, "last.pt"), map_location=dev, weights_only=False)
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); step = ck["step"]
         print(f"resumed at step {step}", flush=True)
-    print(f"run {a.run}: transformer {a.layers} x {a.dim} ({a.heads} heads), {nparams / 1e6:.2f}M parameters; "
+    print(f"run {a.run}: transformer {a.layers} x {a.dim} ({a.heads} heads, {a.head} policy head), "
+          f"{nparams / 1e6:.2f}M parameters; "
           f"{a.positions:,} positions x {a.epochs} epochs = {total:,} steps of {a.batch_size}; lr {a.lr} cosine, "
           f"{'policy only' if a.policy_only else f'value weight {a.value_weight}'}; train {a.train}; val {a.val}", flush=True)
 
@@ -281,6 +421,12 @@ def main():
         name, path = spec.split("=", 1)
         if os.path.exists(path):
             vals.append((name, make_loader(path, a.batch_size, 0, False, dev)))
+    caps_train = CaptureBatches(a.captures, a.batch_size, True, dev) if a.captures else None
+    caps_val = CaptureBatches(a.captures_val, a.batch_size, False, dev) if a.captures_val else None
+    n_cap = round(a.capture_frac * a.batch_size) if caps_train else 0
+    if caps_train:
+        print(f"captures: {caps_train.n_pos:,} training positions ({a.captures}), {n_cap} per batch of "
+              f"{a.batch_size} quiet positions" + (f"; validation {caps_val.n_pos:,}" if caps_val else ""), flush=True)
     ref_done = set()
     t0, seen, run_pol, run_val = time.time(), 0, 0.0, 0.0
 
@@ -295,6 +441,9 @@ def main():
             res = evaluate(model, loader, dev, refs if name not in ref_done else {}, a.eval_batches)
             ref_done.add(name)
             print(f"validation on {name} after step {step}:\n{fmt(res)}", flush=True)
+        if caps_val:
+            print(f"validation on the capture positions after step {step}:\n{fmt(evaluate_captures(model, caps_val, dev))}",
+                  flush=True)
 
     model.train()
     while step < total:
@@ -303,10 +452,17 @@ def main():
                 break
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
+            tok, evs = tokens_from_inputs(x), ev.view(-1)
+            if a.head == "ft":
+                q, m = enc_to_ft(q, 0.0), enc_to_ft(m, False)
+            if n_cap:   # capture rows appended to the batch (one forward pass)
+                croot, ctok, cq, cm, _ = caps_train.sample(n_cap)
+                tok, evs = torch.cat([tok, ctok]), torch.cat([evs, croot])
+                q, m = torch.cat([q, cq]), torch.cat([m, cm])
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev != "cpu"):
-                pl_, vl = fwd(tokens_from_inputs(x))
+                pl_, vl = fwd(tok)
             ce, _ = policy_terms(pl_, q, m)
-            vloss = value_terms(vl, ev.view(-1)).mean() if vl is not None else torch.zeros((), device=x.device)
+            vloss = value_terms(vl, evs).mean() if vl is not None else torch.zeros((), device=x.device)
             loss = ce.mean() + a.value_weight * vloss if vl is not None else ce.mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()

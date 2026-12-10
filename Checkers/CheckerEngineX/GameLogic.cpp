@@ -42,6 +42,7 @@ Network<128, 32, 32, 1, 128> mlh_net;
 Network<1024, 32, 32, 128, POLICY_BUCKETS, false, DH_POLICY_RES> policy;
 
 Reservoir reservoir;
+Reservoir capture_reservoir;
 
 void egdb_message_callback(EGDB_MSG_ARG msg) {
   if (msg == nullptr)
@@ -785,6 +786,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   if (reservoir.enabled && isEval(static_eval) &&
       !board.get_position().has_jumps(board.get_mover())) {
     reservoir.add_sample(board.get_position(), static_eval);
+  } else if (capture_reservoir.enabled && board.get_position().has_jumps(board.get_mover())) {
+    capture_reservoir.add_sample(board.get_position(), 0);
   }
 
   const auto static_eval_index = ply + 4;

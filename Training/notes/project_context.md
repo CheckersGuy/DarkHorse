@@ -128,8 +128,11 @@ training data and nets. Detailed history, SPRT results and all decisions:
 - **Next public release = 1.1** (the last public one was 1.0, owner): DARKHORSE_VERSION stays "1.1". The opening
   book is a separate download (not finished; the DLL's default book level is 0).
 - **Owner's CheckerBoard match vs Kingsrow 1.21** (DLL = review + PGO AVX-512 build, 100 ms per move with
-  CheckerBoard's bank clock, 11-man ballots, both colours): after 2,872 games **+120 -8 =2,744, +13.6 Elo**
-  (95 % +11.1..+16.0, penta by ballot pair [0 1 1322 113 0]; the match was still running). CheckerBoard's 11-man
+  CheckerBoard's bank clock, 11-man ballots, both colours), complete set (match 1, 4,506 games = every ballot
+  twice): **+173 -13 =4,320, +12.3 Elo** (95 % +10.5..+14.2, penta by ballot pair [0 2 2089 162 0]; DarkHorse
+  won 123 games as Black, 50 as White). Ballots with a loss: #114, #188, #914, #1313, #1390, #1391, #1498, #1505,
+  #1809, #2104, #2132, #2140, #2238 (all 13 in the focus list at bonus 8; 12 of them in Gilbert's top 100,
+  #2132 rank 111). Interim at 2,872 games: +120 -8 =2,744, +13.6. CheckerBoard's 11-man
   set = Ed Gilbert's 2,253 DRAWN ballots (edgilbert.org 11-man_difficulty_ratings_by_value.htm, numbers up to
   2,500; the 247 not on the list are excluded; all 848 ballots checked matched by number and moves). 7 of the 8
   losses were win+loss pairs (the same colour won both games, e.g. #1313/#1390/#1391 = Gilbert's hardest);
@@ -630,9 +633,8 @@ glibc 2.39 (Ubuntu 24.04).
   Cake 1.89f `book.bin` 9.6 MB (216 3-move openings); formats differ, position counts unknown.
 - **Focus on hard ballots (owner, 2026-12-10):** roots may carry `bonus=B` (the root starts at cost -B, its lines are
   expanded ~B plies deeper; checked with bookgen_check.py: 0 cost mismatches on 435,455 positions).
-  `Positions/book_roots_focus.txt` = book_roots.txt + the 8 ballots lost to Kingsrow (#114, #188, #914, #1313, #1390,
-  #1391, #1498, #1505; bonus 8) + the rest of Gilbert's top 100 by |difficulty| (92 ballots, bonus 4); all 8 losses
-  are in the top 100 (ranks 5-98). Before: five of the eight had only 3 book positions (the main line), a typical
+  `Positions/book_roots_focus.txt` = book_roots.txt + the 13 ballots lost to Kingsrow (bonus 8) + the rest of
+  Gilbert's top 100 by |difficulty| (88 ballots, bonus 4); 12 of the 13 losses are in the top 100. Before: five of the eight had only 3 book positions (the main line), a typical
   top-100 ballot ~35 positions / 6 plies. Estimate (~2.1x positions per ply): ~100k positions for the losses + ~60k
   for the others, ~1 day. To start after the Kingsrow match (book run paused at 92,867 positions), with any further
   lost ballots added at bonus 8.

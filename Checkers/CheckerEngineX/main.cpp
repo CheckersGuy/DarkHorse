@@ -256,6 +256,8 @@ NETWORKS (the embedded nets are the default)
 RESCORING (--eval-loop)
   --children                also search every quiet child move; prints
                             "root n enc capture score ..." (policy labels)
+  --children_ft             with --children: every legal move incl. captures,
+                            "root n from to captures score ..." (white's view)
   --nodes N                 node budget per search (time is only a safety net)
   --nodes_phase A,B,C,D     node budget by pieces: >=17, 13-16, 9-12, <=8
   --time MS / --child-time MS   time budget per root / child search
@@ -1130,6 +1132,10 @@ int main(int argl, const char **argc) {
 
 #endif
     const bool children = parser.has_option("children");
+    // --children_ft (with --children): every legal move, captures included, printed as
+    // "from to captures score" (squares 0..31 and the captured-pieces bitmask, white's
+    // perspective as the policy encoding): labels for a from-to policy (research nets)
+    const bool children_ft = children && parser.has_option("children_ft");
     // --label_diag MS: per position one "diag" line (search bookkeeping of the
     // normal root search, then a reference search of MS ms with a cleared TT)
     const int label_diag_ms =
@@ -1222,7 +1228,7 @@ int main(int argl, const char **argc) {
       MoveListe liste;
       Position tmp = pos;
       const bool must_capture = pos.has_jumps(pos.get_color());
-      if (!must_capture)
+      if (!must_capture || children_ft)
         get_moves(tmp, liste);
 
       std::ostringstream out;
@@ -1235,8 +1241,12 @@ int main(int argl, const char **argc) {
 
         // same encoding the policy net uses: white's perspective
         const Move scored = (pos.color == BLACK) ? m.flipped() : m;
-        out << " " << scored.get_move_encoding() << " " << m.is_capture() << " "
-            << q;
+        if (children_ft)
+          out << " " << scored.get_from_index() << " " << scored.get_to_index() << " "
+              << scored.captures << " " << q;
+        else
+          out << " " << scored.get_move_encoding() << " " << m.is_capture() << " "
+              << q;
       }
       std::cout << out.str() << std::endl;
     }
@@ -1277,6 +1287,12 @@ int main(int argl, const char **argc) {
           throw std::runtime_error("--sample_bands needs 4 values");
         reservoir.band_accept[b] = std::stod(item);
       }
+    }
+    if (parser.has_option("sample_captures") && parser.as<int>("sample_captures") != 0) {
+      capture_reservoir.enabled = true;
+      capture_reservoir.generator.seed(adj_seed ^ 0x2545F4914F6CDD1Dull);
+      capture_reservoir.sample_prob = reservoir.sample_prob;
+      capture_reservoir.max_samples = reservoir.max_samples;
     }
     const bool node_budget = parser.has_option("nodes");
     if (node_budget && !parser.has_option("time"))
@@ -1335,6 +1351,7 @@ int main(int argl, const char **argc) {
         std::exit(-1);
       }
       reservoir.clear();
+      capture_reservoir.clear();
       const auto start_pos = Position::pos_from_fen(next_line);
       rep_history.clear();
       rep_values.clear();
@@ -1465,6 +1482,18 @@ int main(int argl, const char **argc) {
                   << (int)reservoir.samples[i].pos.color << "!"
                   << "UNKNOWN" << "!" << reservoir.samples[i].evaluation
                   << std::endl;
+      }
+      for (const auto &s : capture_reservoir.samples) { // --sample_captures 1 only
+        MoveListe caps;
+        Position p = s.pos;
+        get_moves(p, caps);
+        std::vector<std::pair<uint32_t, uint32_t>> ft;
+        for (int k = 0; k < caps.length(); ++k)
+          ft.emplace_back(caps[k].from, caps[k].to);
+        std::sort(ft.begin(), ft.end());
+        const auto distinct = std::unique(ft.begin(), ft.end()) - ft.begin();
+        std::cout << s.pos.WP << "!" << s.pos.BP << "!" << s.pos.K << "!" << (int)s.pos.color
+                  << "!CAPTURE:" << caps.length() << ":" << distinct << "!0" << std::endl;
       }
       std::cout << "END" << std::endl;
     }

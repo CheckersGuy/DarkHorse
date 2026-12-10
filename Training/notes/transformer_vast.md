@@ -65,6 +65,29 @@ works on the Vast 5090 image, PyTorch 2.9 + cu128):
    paths), mix them in. Policy head from-square x to-square (32 x 32 bilinear query-key head, Lc0 style; masked to the
    legal moves; the quiet targets map from the 128 codes to from -> to). A dense 1024-way output layer would leave
    rare moves with untrained weight rows: avoid it.
+   **Measured and built (2026-12-10):**
+   - Measurement (engine `--generate --sample_captures 1`, 20,000 games, the 1B settings incl. draw adjudication and
+     2-PV deviations, tiny_plus4 without ballots, no tablebase): 4.28M unique quiet positions, 1.97M capture
+     positions (r = 0.46), of these 309k with >= 2 legal captures (**r = 0.072**; 84 % of capture positions are
+     forced single captures and need no policy label). Options: 2: 91 %, 3: 8.6 %, 4: 0.8 %, max 7. Two paths with
+     the same from and to: 0.16 % of the multi-capture positions (merged, better score). Piece counts spread over the
+     whole game (4-22, peak 10-16).
+   - "Take the most material" (kings 1.5, random among ties) on 20,000 labelled positions (2.5k-node budget): in
+     70 % of the positions all captures take the same material; the rule is worse than the best capture by > 20 in
+     36 %, mean regret ~80. Captures have to be learned.
+   - Tools: `scripts/capture_data.py generate OUT.raw GAMES WORKERS` (resumable blocks of 10,000 games; ~15.5
+     positions per game; ~0.12 s per game and worker), `label OUT.raw OUT WORKERS` (dedup + shuffle, every capture
+     searched with 2500,2500,1500,750 nodes via `--eval-loop --children --children_ft --no_mlh`; ~150 positions/s
+     per worker; resumable chunks; writes OUT.train.cap1 / OUT.val.cap1, 64-byte records), `stats FILE.cap1`.
+     Records checked against the engine (stored moves = legal captures of the stored mover's-view board, 300/300).
+   - Training: `train_transformer.py --head ft` (default; `--head-dim 64`) = 32 x 32 bilinear head; quiet codes
+     mapped to 32 * from + to (table from the board masks, agrees with the engine; the embedded NNUE's regret in this
+     layout is unchanged), `--captures X.train.cap1 --captures-val X.val.cap1 --capture-frac 0.072` (capture rows
+     appended to every batch, metrics on the capture set next to the "most material" baseline). Smoke-tested
+     (policy-only and with value head).
+   - Volume for 1B quiet: ~4.7M games -> ~70M positions before dedup (~4.5 GB CAP1). Time: generation ~11 h +
+     labelling ~10 h with 14 local workers, or ~2.5 h + ~2 h on a ~60-core rented machine. The engine binary needs
+     the current build (`--sample_captures`, `--children_ft`) and glibc 2.39, else build it on the machine.
 4. **Teacher distance** (owner): if the net gets close to its teacher, relabelling at a higher budget is reasonable for
    it (exception to "no relabelling"). Value yardstick (label check, 10+ pieces, loss vs 50k labels): 2.5k labels
    0.0035, 5k 0.0024, 10k 0.0015, 20k 0.0007, embedded NNUE static 0.0125. Policy: a deep comparison set is still
