@@ -71,10 +71,26 @@ static book::Book opening_book;
 static int book_level = 0;
 static std::mt19937_64 book_rng{std::random_device{}()};
 
+// The book narrows the root moves to those within LEVEL_MARGIN[level] of the best book move;
+// the engine searches them and picks (one such move: played at once). --book_filter 0 = the
+// old behaviour, a random book move (weaker: SPRT 2026-12-10, level 3, 20 ms, ballots: -3.9 +- 3.5,
+// because the book's many exact draw scores tie sharp and quiet moves)
+static bool book_filter = true;
+
+// the book move to play, or none (then search; with the filter the root filter for that search
+// is set here and cleared by the next call)
 static std::optional<Move> book_move(const Position &pos) {
+  set_root_filter({});
   if (book_level <= 0 || !opening_book.loaded())
     return std::nullopt;
-  return opening_book.probe(pos, book_level, book_rng);
+  if (!book_filter)
+    return opening_book.probe(pos, book_level, book_rng);
+  const auto keep = opening_book.candidates(pos, book_level);
+  if (keep.size() == 1)
+    return keep.front();
+  if (keep.size() > 1)
+    set_root_filter(keep);
+  return std::nullopt;
 }
 
 // Book generation: expands 'depth' plies from the board and prints every
@@ -182,6 +198,10 @@ MODES
   --book_file FILE          opening book (.dhbook, made by BookGen) for the
                             match protocol and --search; --book_level 1..3 =
                             all kinds / good / best moves (default 2)
+  --book_filter 0|1         1: the book only narrows the root moves to those
+                            within the level's margin of the best book move;
+                            the engine searches them and picks (default 1);
+                            0: plays a random one of these moves
   --book_probe FEN          print the book moves of a position and exit
   --list_params             print the tunable search parameters
                             (name,value,min,max,step) and exit
@@ -956,8 +976,10 @@ int main(int argl, const char **argc) {
     } else {
       book_level =
           parser.has_option("book_level") ? parser.as<int>("book_level") : 2;
+      if (parser.has_option("book_filter"))
+        book_filter = parser.as<int>("book_filter") != 0;
       std::cerr << "book: " << opening_book.size() << " positions, level "
-                << book_level << std::endl;
+                << book_level << (book_filter ? ", as a move filter" : ", random book moves") << std::endl;
     }
   }
   if (parser.has_option("book_probe")) {

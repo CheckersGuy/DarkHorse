@@ -115,20 +115,27 @@ std::vector<std::pair<Move, int>> Book::lookup(const Position &pos) const {
   return out;
 }
 
-std::optional<Move> Book::probe(const Position &pos, int level,
-                                std::mt19937_64 &rng) const {
+std::vector<Move> Book::candidates(const Position &pos, int level) const {
+  std::vector<Move> ok;
   if (level <= 0 || level > 3 || entries.empty())
-    return std::nullopt;
+    return ok;
   const auto cand = lookup(pos);
   if (cand.empty())
-    return std::nullopt;
+    return ok;
   int best = cand.front().second;
   for (const auto &c : cand)
     best = std::max(best, c.second);
-  std::vector<Move> ok;
   for (const auto &c : cand)
     if (c.second >= best - LEVEL_MARGIN[level])
       ok.push_back(c.first);
+  return ok;
+}
+
+std::optional<Move> Book::probe(const Position &pos, int level,
+                                std::mt19937_64 &rng) const {
+  const auto ok = candidates(pos, level);
+  if (ok.empty())
+    return std::nullopt;
   return ok[std::uniform_int_distribution<size_t>(0, ok.size() - 1)(rng)];
 }
 

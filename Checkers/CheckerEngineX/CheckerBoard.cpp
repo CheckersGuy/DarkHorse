@@ -19,7 +19,6 @@ static book::Book cb_book;
 static std::mutex cb_book_mutex; // ensure_book: from getmove and from enginecommand
 static bool cb_book_tried = false;
 static std::string cb_book_msg = "no book loaded";
-static std::mt19937_64 cb_book_rng{std::random_device{}()};
 
 static std::string dll_directory() {
   HMODULE h = nullptr;
@@ -322,16 +321,24 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
 
   Value value = 0;
   std::optional<Move> bm;
+  // the book narrows the root moves to the book moves within the level's margin of the best;
+  // the engine searches them and picks (one such move: played at once). A random book move was
+  // weaker (SPRT 2026-12-10: level 3, 20 ms, 11-man and 3-move ballots, -3.9 +- 3.5)
+  std::vector<Move> book_moves;
   if (active.book_level > 0) {
     ensure_book();
-    bm = cb_book.probe(game_board.get_position(), active.book_level, cb_book_rng);
+    book_moves = cb_book.candidates(game_board.get_position(), active.book_level);
+    if (book_moves.size() == 1)
+      bm = book_moves.front();
   }
   if (bm) {
     best = *bm;
     snprintf(str, 1024, "book move");
   } else {
+    set_root_filter(book_moves.size() > 1 ? book_moves : std::vector<Move>{});
     auto root_moves = searchValueMultiPV(game_board, 1, MAX_PLY, time_to_use,
                                          max_nodes, false, std::cout);
+    set_root_filter({});
     if (root_moves.empty()) { // no legal move (CheckerBoard does not ask then)
       snprintf(str, 1024, "DarkHorse: no legal move");
       return CB_LOSS;

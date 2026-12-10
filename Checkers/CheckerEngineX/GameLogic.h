@@ -157,6 +157,10 @@ Depth reduce(bool improving, int move_index, Depth depth, Ply ply, Board &board,
 
 } // namespace Search
 
+// Root move filter (opening book as a move filter, main.cpp --book_filter): when not empty,
+// the next searches consider only these root moves (those that are legal). Off by default.
+void set_root_filter(const std::vector<Move> &moves);
+
 std::vector<RootMove> searchValueMultiPV(Board board, int numPV, int depth,
                                          uint32_t time, size_t max_nodes,
                                          bool print, std::ostream &stream);

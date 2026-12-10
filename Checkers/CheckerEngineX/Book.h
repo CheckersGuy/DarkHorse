@@ -83,8 +83,12 @@ public:
   // the position is not in the book
   std::vector<std::pair<Move, int>> lookup(const Position &pos) const;
 
+  // the book moves within LEVEL_MARGIN[level] of the best (level 1..3; empty if the
+  // position is not in the book or level is 0)
+  std::vector<Move> candidates(const Position &pos, int level) const;
+
   // the move to play at a CheckerBoard book level (1..3; 0 = none): a random move
-  // among those within LEVEL_MARGIN[level] of the best
+  // among the candidates
   std::optional<Move> probe(const Position &pos, int level, std::mt19937_64 &rng) const;
 
 private:

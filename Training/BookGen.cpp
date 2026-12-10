@@ -15,8 +15,10 @@
 // start). The cheapest positions are expanded next, by WORKERS engine processes
 // (MainEngine --book_worker). Main lines grow deep, bad moves are not followed.
 //
-// ROOTS: one per line, "FEN [move ...] [free=K]" (moves like 11-15 or 15x24 are
-// played first; '#' starts a comment). WORK/expansions.log holds every finished
+// ROOTS: one per line, "FEN [move ...] [free=K] [bonus=B]" (moves like 11-15 or 15x24 are
+// played first; '#' starts a comment). bonus=B: the root starts at cost -B, so its lines are
+// expanded about B plies deeper than those of the other roots (e.g. hard ballots). A position
+// that is the root of several lines gets the lowest cost. WORK/expansions.log holds every finished
 // expansion (append only); a restart replays it, so the run can be stopped and
 // resumed at any time (a lock file prevents two runs on the same WORK).
 #include "Book.h"
@@ -84,6 +86,7 @@ struct Settings {
 struct Root {
   int node;
   int free;
+  double bonus = 0.0; // the root's start cost is -bonus
   std::string label;
 };
 
@@ -164,10 +167,11 @@ struct Tree {
     std::vector<int> leaf_score(nodes.size(), 0); // edge score a leaf was reached with
     for (const auto &r : roots) {
       Node &n = nodes[r.node];
-      if (n.cost > 0 || r.free > n.free) {
-        n.cost = 0;
-        n.free = std::max(n.free, r.free);
-        pq.emplace(0.0, r.node);
+      const double c0 = -r.bonus;
+      if (c0 < n.cost || (c0 == n.cost && r.free > n.free)) {
+        n.free = c0 < n.cost ? r.free : std::max(n.free, r.free);
+        n.cost = c0;
+        pq.emplace(c0, r.node);
       }
     }
     std::vector<char> done(nodes.size(), 0);
@@ -294,10 +298,15 @@ void load_roots(Tree &t, const std::string &path) {
       continue;
     Position pos = Position::pos_from_fen(fen);
     int free = 0;
+    double bonus = 0.0;
     std::string tok, label;
     while (ss >> tok) {
       if (tok.rfind("free=", 0) == 0) {
         free = std::stoi(tok.substr(5));
+        continue;
+      }
+      if (tok.rfind("bonus=", 0) == 0) {
+        bonus = std::stod(tok.substr(6));
         continue;
       }
       if (!play_text_move(pos, tok)) {
@@ -306,7 +315,7 @@ void load_roots(Tree &t, const std::string &path) {
       }
       label += (label.empty() ? "" : " ") + tok;
     }
-    t.roots.push_back(Root{t.get(pos), free, label.empty() ? fen : label});
+    t.roots.push_back(Root{t.get(pos), free, bonus, label.empty() ? fen : label});
   }
   if (t.roots.empty()) {
     std::cerr << "no roots in " << path << std::endl;
@@ -772,7 +781,8 @@ int dump(const std::string &work, const std::string &roots, Settings s) {
   t.compute_values();
   t.compute_costs(s);
   for (const auto &r : t.roots)
-    std::cout << "root " << t.nodes[r.node].pos.get_fen_string() << " " << r.free << "\n";
+    std::cout << "root " << t.nodes[r.node].pos.get_fen_string() << " " << r.free << " " << r.bonus
+              << "\n";
   for (size_t u = 0; u < t.nodes.size(); ++u) {
     const Node &n = t.nodes[u];
     if (n.cost == INFINITY)

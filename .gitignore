@@ -1048,3 +1048,23 @@ reports/
 # local experiment output (logs, campaign results)
 Training/experiments/
 Training/exp_logs/
+
+# files synced from the rented training machine (nets, logs)
+Training/vast_sync/
+
+# experiment outputs next to the nets (bucket schemes, region-input screen, packed test nets)
+Training/Networks/*.scheme
+Training/Networks/patscreen/
+Training/Networks/*.dhn
+
+# generated opening sets (movegen book), large
+Training/Positions/ballot11.book
+Training/Positions/ballot11_all.book
+Training/Positions/ballot11_p8.book
+
+# working data of the test-suite mining (the finished suites are tracked)
+Training/testsuite/mining_mid/
+
+# compiled tools (sources Training/tools/*.cpp are tracked)
+Training/tools/partition_samples
+Training/tools/threat_dump

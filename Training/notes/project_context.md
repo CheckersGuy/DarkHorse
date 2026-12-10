@@ -123,6 +123,45 @@ training data and nets. Detailed history, SPRT results and all decisions:
   [0, 2], mixed_40_100, TB search + adjudication, build `-vb2562-res8` ~12 % slower) **H0 +0.3 +- 1.4** (16,476
   games). Not embedded.
 
+## Kingsrow match, loss analysis, time odds on the ballots (2026-12-10)
+
+- **Next public release = 1.1** (the last public one was 1.0, owner): DARKHORSE_VERSION stays "1.1". The opening
+  book is a separate download (not finished; the DLL's default book level is 0).
+- **Owner's CheckerBoard match vs Kingsrow 1.21** (DLL = review + PGO AVX-512 build, 100 ms per move with
+  CheckerBoard's bank clock, 11-man ballots, both colours): after 2,872 games **+120 -8 =2,744, +13.6 Elo**
+  (95 % +11.1..+16.0, penta by ballot pair [0 1 1322 113 0]; the match was still running). CheckerBoard's 11-man
+  set = Ed Gilbert's 2,253 DRAWN ballots (edgilbert.org 11-man_difficulty_ratings_by_value.htm, numbers up to
+  2,500; the 247 not on the list are excluded; all 848 ballots checked matched by number and moves). 7 of the 8
+  losses were win+loss pairs (the same colour won both games, e.g. #1313/#1390/#1391 = Gilbert's hardest);
+  only #1505 was a lost pair. Thinking time per searched move: DarkHorse 0.120 s, Kingsrow 0.110 s (Kingsrow
+  spends unevenly: 1,176 moves > 0.2 s vs 292).
+- **Loss analysis** (#114, #188, #914, DarkHorse White; reference = the current engine 60 s x 4 threads,
+  multi-PV, 9-piece database, plus 30 s single-line searches to depth 49-55): each game was lost by ONE early
+  move (White's 1st / 2nd / 4th, 20-21 pieces) in a position with a single holding move: #114 26x19 (ref -345)
+  instead of 27x18 (-12), #188 32-27 (-349) instead of 26-23 (-73), #914 17-13 (-488) instead of 26-23 (-88,
+  everything else <= -435). After the holding moves the deep searches give 0 / +1 / +17 (draw), after the played
+  ones +293..+500 for Black; Kingsrow played the refutation each time. Cause: depth (100 ms = depth 21-25, the
+  refutations need ~26-30): at 1 s (5 runs each) and at 2-6M nodes all three are found; at the match budget
+  #114 is always wrong (up to 550k nodes, right from ~1M), #188 flips (26-23 up to 400k, 32-27 425k-1M), #914
+  is right in a fresh search (in the game the TT from the earlier moves led to 17-13; 26-23 has a 2 % policy
+  prior). The training labels cannot teach it: at 2,500 / 10,000 nodes the holding and the played move differ by
+  only 4-57 points (#188 at 10k even prefers 32-27). Kingsrow lost the same White sides in the twin games (in
+  #914 by 24-20, ref -500). The book held the right move for #114 (27x18 -74 vs 26x19 -159). Time management
+  was declined by the owner.
+- **Time odds on the 11-man ballots:** the same engine at 100 ms vs 50 ms (ballots11_cb, 12 games in parallel,
+  TB search + adjudication): **+3.7 +- 1.5** for 100 ms (3,672 games, penta [0 14 1766 53 0], stopped) = ~3-4
+  Elo per halving, against ~14 on mixed_40_100 (the ballots are far more drawish: 96 % of pairs 1-1). By that,
+  DarkHorse at 50 ms would still be ~+10 against Kingsrow at 100 ms (self-play extrapolation).
+- **Parallel search (Lazy SMP) experiments, removed again** (patch `Training/experiments/2026-12-10/smp_switches.patch`):
+  four multi-thread-only switches (one thread bit-exact): voting between threads by (score - lowest + 14) x completed
+  depth (Stockfish style), helpers with a fixed pseudo-random offset +-40 on the policy ordering values, helpers
+  without depth skipping, helper aspiration windows wider by (id % 4) x 10. SPRTs 20 ms, mixed_40_100, [0, 2], 4 search
+  threads per engine, 4 games in parallel, TB search + adjudication: voting alone +1.4 +- 2.2 (5,429 games), all four
+  together +0.9 +- 2.4 (4,702 games); both stopped by the owner without a decision. Huge pages for the hash were
+  already on (Linux, madvise; the whole hash in 2 MB pages): ~+5 % nodes/s at 16 threads (noisy); in the Windows DLL
+  they would need SeLockMemoryPrivilege. A test-suite measurement of thread scaling was dropped: doubling the time at
+  one thread moved the suites' mean loss only 11.1 -> 10.8.
+
 ## Local value-data run (vrun): 4B unique (owner, 2026-12-01)
 
 `/mnt/c/TrainingData/vrun` (local_run.sh, value-only labels) was started for 8B; lowered to
@@ -574,8 +613,29 @@ glibc 2.39 (Ubuntu 24.04).
   (all kinds / good / best moves = within 25 / 10 / 0 units of the best), off by default;
   `--book_probe FEN`. CheckerBoard DLL: `DarkHorse.book` next to the DLL, level via
   CheckerBoard's Engine -> Book menu (`set book N`, saved in the registry, default 0).
-- To measure: Train --match book on vs off from the 11-man/3-move ballots
-  (`--opts1 book_file=/abs/X.dhbook book_level=2`).
+- **Book use = move filter (default since 2026-12-10, owner; MainEngine and the DLL):** the book only narrows
+  the root moves to those within the level's margin of the best book move, the engine searches them and picks
+  (one such move: played at once; `set_root_filter` in GameLogic). `--book_filter 0` = the old random book move.
+  Why: 45 % of all book scores and the best score of 82 % of the positions are EXACTLY 0 (the workers search with
+  the 8-piece database, and in 11-man ballots the 2M-node searches find exchange lines into drawn database
+  endings), so level 3 ties 3-8 moves, often sharp lines that are drawn only with precise play. No bias between
+  expanded and once-searched moves (mean +0.7). Tests (book `DarkHorse_85k.dhbook`, 85,877 positions, 4.2 MB,
+  level 3, vs the same engine without a book, TB search + adjudication): random book move, 20 ms, ballots_cb
+  **H0 -3.9 +- 3.5** (1,623 games); filter, 20 ms, ballots_cb +0.8 +- 1.6 (4,953 games, stopped); filter, 50 ms,
+  ballots11_cb +0.8 +- 0.8 (12,152 games, penta [0 95 5854 123 0], stopped): no clear gain at this size.
+  Start files: `Positions/ballots_cb.book` (174 3-move ballots + the 2,253 drawn 11-man ballots = CheckerBoard's
+  sets), `ballots11_cb.book` (the 2,253 only). Book size ~49 bytes per position; the run makes ~6,100 positions
+  per hour (15 workers); each further ply after the ballot costs ~2.1x the positions of the last.
+  For comparison (CheckerBoard engines folder): Kingsrow `Kingsrow.odb` 47.7 MB (3-move) + `11-man.odb` 15.9 MB,
+  Cake 1.89f `book.bin` 9.6 MB (216 3-move openings); formats differ, position counts unknown.
+- **Focus on hard ballots (owner, 2026-12-10):** roots may carry `bonus=B` (the root starts at cost -B, its lines are
+  expanded ~B plies deeper; checked with bookgen_check.py: 0 cost mismatches on 435,455 positions).
+  `Positions/book_roots_focus.txt` = book_roots.txt + the 8 ballots lost to Kingsrow (#114, #188, #914, #1313, #1390,
+  #1391, #1498, #1505; bonus 8) + the rest of Gilbert's top 100 by |difficulty| (92 ballots, bonus 4); all 8 losses
+  are in the top 100 (ranks 5-98). Before: five of the eight had only 3 book positions (the main line), a typical
+  top-100 ballot ~35 positions / 6 plies. Estimate (~2.1x positions per ply): ~100k positions for the losses + ~60k
+  for the others, ~1 day. To start after the Kingsrow match (book run paused at 92,867 positions), with any further
+  lost ballots added at bonus 8.
 
 ## Data pipeline
 

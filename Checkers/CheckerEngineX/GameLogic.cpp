@@ -13,6 +13,7 @@
 #include "Position.h"
 #include "Thread.h"
 #include "types.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -258,6 +259,23 @@ Value evaluate(Position pos, Ply ply) {
 
 std::atomic<bool> stop_search{false};
 
+// root move filter (set_root_filter): empty = all legal moves
+static std::vector<Move> root_filter;
+
+void set_root_filter(const std::vector<Move> &moves) { root_filter = moves; }
+
+// keeps only the filtered root moves; unchanged if none of them is legal
+static void apply_root_filter(MoveListe &liste) {
+  if (root_filter.empty())
+    return;
+  MoveListe kept;
+  for (int idx = 0; idx < liste.length(); ++idx)
+    if (std::find(root_filter.begin(), root_filter.end(), liste[idx]) != root_filter.end())
+      kept.add_move(liste[idx]);
+  if (kept.length() > 0)
+    liste = kept;
+}
+
 [[noreturn]] static void stop_and_throw(const char *why) {
   stop_search.store(true, std::memory_order_relaxed);
   throw std::string{why};
@@ -461,6 +479,7 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
 
   MoveListe rootList;
   get_moves(board.get_position(), rootList);
+  apply_root_filter(rootList);
 
   endTime = getSystemTime() + static_cast<uint64_t>(time) * 1000000;
   search_start_time = getSystemTime();
@@ -641,6 +660,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   }
 
   if constexpr (is_root) {
+    apply_root_filter(liste);
     if (td.num_pv_excluded > 0) {
       MoveListe filtered;
       for (int idx = 0; idx < liste.length(); ++idx) {

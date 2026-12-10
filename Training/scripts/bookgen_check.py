@@ -14,7 +14,7 @@ roots, nodes = [], {}
 for line in open(sys.argv[1]):
     t = line.split()
     if t[0] == "root":
-        roots.append((t[1], int(t[2])))
+        roots.append((t[1], int(t[2]), float(t[3]) if len(t) > 3 else 0.0))
         continue
     fen, exp, val, cost, ply, free, pieces = t[1], t[2] == "1", int(t[3]), float(t[4]), int(t[5]), int(t[6]), int(t[7])
     edges = [(t[i], int(t[i + 1])) for i in range(8, len(t), 2)]
@@ -46,10 +46,12 @@ def ev(c, sc):
     return -nodes[c]["val"] if c in nodes and nodes[c]["exp"] else sc
 cost = {}; free = {}
 pq = []
-for f, k in roots:
-    if f not in cost or k > free[f]:
-        cost[f] = 0.0; free[f] = max(free.get(f, 0), k)
-        heapq.heappush(pq, (0.0, f))
+for f, k, bonus in roots:  # a root starts at cost -bonus
+    c0 = -bonus
+    if f not in cost or c0 < cost[f] - 1e-9 or (abs(c0 - cost[f]) < 1e-9 and k > free[f]):
+        free[f] = k if f not in cost or c0 < cost[f] - 1e-9 else max(free[f], k)
+        cost[f] = c0
+        heapq.heappush(pq, (c0, f))
 done = set()
 while pq:
     c0, f = heapq.heappop(pq)
