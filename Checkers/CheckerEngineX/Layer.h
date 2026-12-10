@@ -99,6 +99,17 @@ template <int In, int Out, Activation ac, int NUM_BUCKETS> struct QLayer {
       }
     }
   }
+  // a single output o, the same value as forward() writes to buffer[o] (OutDim % 4 == 0 layout,
+  // one 32-byte input chunk: output o's weights are the 32 bytes at o * 32 of its bucket)
+  int32_t forward_one(const uint8_t *input, int bucket_index, int o) const {
+    static_assert(OutDim % 4 == 0 && PadInDim == 32 && ac == Id, "single outputs of the policy layout only");
+    __m256i acc = _mm256_setzero_si256();
+    Simd::m256_add_dpbusd_epi32(
+        acc, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(input)),
+        _mm256_load_si256(reinterpret_cast<const __m256i *>(weights + bucket_index * PadInDim * OutDim + o * 32)));
+    return (Simd::hsum_8x32(acc) + biases[bucket_index * OutDim + o]) >> 6;
+  }
+
   auto *forward(uint8_t *input, int bucket_index, int32_t *buffer) const {
     const auto w_offset = bucket_index * PadInDim * OutDim;
     if constexpr ((OutDim % 4) != 0) {

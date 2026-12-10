@@ -280,6 +280,26 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false, i
 
   int32_t *get_raw_eval(State &st, Position pos) const;
 
+  // policy net (plain hidden layers, 128 outputs): the forward pass up to the last hidden layer,
+  // then only the outputs of the quiet moves in `liste` (encoding of the move from white's view,
+  // as the search reads them). The other entries of the returned buffer are not written. The
+  // values are identical to get_raw_eval's; the search needs ~8 of the 128 outputs.
+  template <typename List> int32_t *eval_moves(State &st, Position pos, const List &liste) const {
+    static_assert(Out == 128 && !RES && !DUAL, "policy net only");
+    const int bucket_index = pos.bucket_index<NUM_BUCKETS>();
+    uint8_t *out = st.acc.forward(accumulator, st.input, pos);
+    out = first_layer.forward(out, bucket_index, st.first_buffer, st.nnz);
+    out = second_layer.forward(out, bucket_index, st.second_buffer);
+    const bool flip = pos.color == BLACK;
+    for (int k = 0; k < liste.length(); ++k) {
+      if (liste[k].is_capture())
+        continue;
+      const int enc = liste[k].policy_index(flip);
+      st.out_buffer[enc] = out_layer.forward_one(out, bucket_index, enc);
+    }
+    return st.out_buffer;
+  }
+
   // Convenience for single-threaded callers (tools, book code): a lazily
   // initialised state per OS thread. The search uses its own per-thread State.
   State &default_state() const {

@@ -26,10 +26,18 @@ Transposition TT;
 Transposition::Transposition(size_t capacity) { resize(capacity); }
 
 void Transposition::resize(size_t capa) {
-  capacity = capa;
+  capa = std::max<size_t>(capa, 1);
   entries.reset(nullptr);   // free the old table first (peak memory)
-  // Cluster is trivially copyable: raw memory, clear() writes every cluster
-  entries.reset(static_cast<Cluster *>(alloc_huge(capacity * sizeof(Cluster))));
+  // Cluster is trivially copyable: raw memory, clear() writes every cluster.
+  // A size the system cannot provide (CheckerBoard's hash setting): halve it until the
+  // allocation succeeds instead of keeping a null table
+  Cluster *p = nullptr;
+  while (!(p = static_cast<Cluster *>(alloc_huge(capa * sizeof(Cluster)))) && capa > 1)
+    capa /= 2;
+  if (!p)
+    throw std::bad_alloc{};
+  capacity = capa;
+  entries.reset(p);
   clear();
 }
 

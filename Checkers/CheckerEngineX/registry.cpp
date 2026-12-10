@@ -2,9 +2,27 @@
 #include "registry.h"
 #define GC_REGISTRY_NAME "Software\\DarkHorse"
 
+#ifdef DH_TEST_REGISTRY
+// Test builds only: settings written by "set" commands are kept in memory and never reach the
+// registry (which holds the user's CheckerBoard settings); reads fall back to the registry. The
+// export lets a test driver check that it talks to such a build before it sends "set" commands.
+#include <cstdio>
+#include <map>
+#include <mutex>
+static std::mutex test_mutex;
+static std::map<std::string, int> test_ints;
+static std::map<std::string, std::string> test_strings;
+extern "C" __declspec(dllexport) int dh_test_registry() { return 1; }
+#endif
+
 namespace Registry {
 
 void reg_set_int(const char *name, int val) {
+#ifdef DH_TEST_REGISTRY
+  std::lock_guard<std::mutex> lock(test_mutex);
+  test_ints[name] = val;
+  return;
+#endif
   HKEY hKey;
   unsigned long result;
   int stat;
@@ -18,6 +36,15 @@ void reg_set_int(const char *name, int val) {
 }
 
 int reg_get_int(const char *name, int *val) {
+#ifdef DH_TEST_REGISTRY
+  {
+    std::lock_guard<std::mutex> lock(test_mutex);
+    if (const auto it = test_ints.find(name); it != test_ints.end()) {
+      *val = it->second;
+      return 0;
+    }
+  }
+#endif
   HKEY hKey;
   unsigned long datatype = REG_DWORD;
   DWORD buffersize = sizeof(DWORD);
@@ -35,6 +62,11 @@ int reg_get_int(const char *name, int *val) {
 }
 
 void reg_set_string(const char *name, const char *string) {
+#ifdef DH_TEST_REGISTRY
+  std::lock_guard<std::mutex> lock(test_mutex);
+  test_strings[name] = string;
+  return;
+#endif
   HKEY hKey;
   unsigned long result;
   DWORD stat;
@@ -49,6 +81,15 @@ void reg_set_string(const char *name, const char *string) {
 }
 
 int reg_get_string(const char *name, char *string, int maxlen) {
+#ifdef DH_TEST_REGISTRY
+  {
+    std::lock_guard<std::mutex> lock(test_mutex);
+    if (const auto it = test_strings.find(name); it != test_strings.end()) {
+      snprintf(string, maxlen, "%s", it->second.c_str());
+      return 0;
+    }
+  }
+#endif
   HKEY hKey;
   unsigned long datatype = REG_SZ;
   DWORD buffersize = maxlen;
@@ -136,8 +177,9 @@ std::optional<int> get_max_db_pieces() {
   return std::nullopt;
 }
 std::optional<std::string> get_db_path() {
-  char data[REG_MSG_SIZE];
-  if (reg_get_string("DarkHorse_db_path", data, REG_MSG_SIZE) == 0) {
+  // room for any path CheckerBoard can send ("set dbpath ..." is at most 255 characters)
+  char data[1024] = {0};
+  if (reg_get_string("DarkHorse_db_path", data, sizeof data - 1) == 0) {
     return std::make_optional(std::string(data));
   }
   return std::nullopt;

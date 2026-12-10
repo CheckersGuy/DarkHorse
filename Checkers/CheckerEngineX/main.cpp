@@ -1,3 +1,4 @@
+#include "Bench.h"
 #include "Bits.h"
 #include "Book.h"
 #include "CmdParser.h"
@@ -142,51 +143,6 @@ struct SearchThread {
   }
 };
 
-// Fixed bench positions (--bench without --position): the node count is a
-// signature of the engine version, the NPS is used to calibrate time controls
-// across machines (see Training/bench_parallel.sh).
-static const char *BENCH_FENS[] = {
-    "W:W6,17,18,21,22,26,27,28:B7,9,10,11,15,19",
-    "W:W5,10,17,18,22,28,29,31:B1,3,11,12,13,19",
-    "W:W20,21,22,23,24,32:B3,4,9,10,13,15",
-    "W:W21,23,24,25,26,32:B1,2,4,12,14,15",
-    "W:W13,17,21,23,24,27,28,29,31,32:B2,3,4,5,6,7,10,12,14,20",
-    "W:W13,17,25,28,29,31,32:B1,4,5,6,12,15,20",
-    "W:W14,16,17,18,20,22,25,28,31:B5,6,7,9,11,12,13",
-    "W:WK2,13,18,19,21,24,30,32:B3,5,6,8,9,12,23,K27",
-    "W:WK2,19,21,23,24,26,31:B3,7,9,11,12,16,K29",
-    "W:W21,22,23,24,25,26,28,31:B2,5,7,9,10,11,13,16",
-    "W:WK3,K12,13,20,21,24:B1,5,6,K15,26,K27",
-    "W:W19,22,23,26,27,28,29,30,32:B2,3,4,8,9,10,11,14,20",
-    "W:W13,19,21,22,23,24,27,29,30,32:B1,3,5,6,8,10,12,14,15,20",
-    "W:WK2,13,20,21,25,26,30:B1,8,10,14,18",
-    "W:W13,15,21,24,28,30:B1,5,8,12,14,23",
-    "W:W11,13,22,27,29,30,32:B2,4,6,7,9,19,28",
-    "W:W16,20,24,26,29,31:B2,4,6,7,11,21",
-    "W:W14,21,22,27,28,32:B7,11,12,16,19,20",
-    "W:W17,21,22,24,25,26,27,28,30,31:B2,3,4,5,6,9,11,15,16,20",
-    "W:W16,18,20,21,24,28,29,32:B2,5,6,7,8,11,13",
-    "W:W14,15,17,24,27,32:B3,5,6,8,12,19",
-    "W:W17,18,21,22,24,27,31,32:B2,3,4,5,8,10,12,20",
-    "W:W14,18,19,21,23,27,30,31:B2,3,4,5,7,9,12,16,20,K29",
-    "W:W18,20,23,24,26,32:B6,9,10,11,16,17",
-    "W:W18,19,21,22,23,24,25,26,27,29,32:B2,3,4,5,7,9,10,12,13,14,20",
-    "W:W13,19,22,23,27,29,32:B2,4,6,8,10,12,20",
-    "W:W13,14,15,21,26,27,28,31:B3,5,6,7,8,16,19,20",
-    "W:W9,13,19,21,23,25,27,30,31,32:B2,3,5,6,8,10,12,14,15,20",
-    "W:W13,17,18,20,22,26,28,29,30,32:B1,3,4,6,7,9,11,12,16,19",
-    "W:W17,18,21,24,27,28,29,31:B2,3,4,6,7,12,13,20",
-    "W:W13,17,19,21,22,28,31:B6,10,12,14,15,16,24",
-    "W:W12,21,22,26,28,29:B1,2,10,11,13,14",
-    "W:W14,17,21,22,24,27,28,32:B2,7,10,11,12,15,20",
-    "W:W10,20,21,23,24,29,30,31,32:B1,3,4,6,8,9,11,13",
-    "W:W19,20,23,25,27,29,30,31:B2,6,7,8,10,11,12,14",
-    "W:W11,18,20,22,23,25,27,32:B2,4,5,7,9,16,19,28",
-    "W:W18,20,21,22,23,27,28,29,31,32:B2,3,4,6,8,9,11,12,13,15",
-    "W:W17,18,21,28,29,30:B1,4,5,11,12,20",
-    "W:W21,22,23,24,25,27,28,29,31:B1,2,5,6,8,12,13,14,15,20",
-    "W:W7,11,15,17,21,28:B1,5,9,K18,19,20",
-};
 
 static void print_help() {
   std::cout << R"HELP(DarkHorse engine (MainEngine / MainEngine-vnni)
@@ -974,7 +930,8 @@ int main(int argl, const char **argc) {
 #ifdef _WIN32
   if (maxdb > 0) {
     tablebase.cache_size = 250;
-    tablebase.load_table_base("C:\\kr_english_wld", maxdb);
+    if (!tablebase.load_table_base("C:\\kr_english_wld", maxdb))
+      std::exit(-1);
   }
 
 #endif
@@ -983,9 +940,10 @@ int main(int argl, const char **argc) {
   if (parser.has_option("tb_path")) {
     tablebase.cache_size =
         parser.has_option("tb_cache") ? parser.as<int>("tb_cache") : 64;
-    tablebase.load_table_base(
-        parser.as<std::string>("tb_path"),
-        parser.has_option("tb_pieces") ? parser.as<int>("tb_pieces") : 8);
+    if (!tablebase.load_table_base(
+            parser.as<std::string>("tb_path"),
+            parser.has_option("tb_pieces") ? parser.as<int>("tb_pieces") : 8))
+      std::exit(-1);
   }
 
   // Opening book for play (Book.h): --book_file FILE [--book_level N]
@@ -1096,20 +1054,9 @@ int main(int argl, const char **argc) {
     // small default hash: clearing a large TT 40 times would dominate the
     // timing under parallel load (memory bandwidth); only searches are timed
     TT.resize_in_mb(parser.has_option("hash_size") ? hash_size : 16);
-    uint64_t bench_nodes = 0;
-    double ms = 0.0;
-    for (const char *fen : BENCH_FENS) {
-      TT.clear();
-      board = Board{};
-      board.get_position() = Position::pos_from_fen(fen);
-      const auto t0 = std::chrono::steady_clock::now();
-      searchValueMultiPV(board, 1, depth, 1000000000, max_nodes, false,
-                         std::cout);
-      ms += std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - t0)
-                .count();
-      bench_nodes += total_nodes();
-    }
+    const BenchResult bench = run_bench(depth, max_nodes, std::cout);
+    const uint64_t bench_nodes = bench.nodes;
+    const double ms = bench.ms;
     std::cout << "bench nodes " << bench_nodes << " time_ms " << (uint64_t)ms
               << " nps " << (uint64_t)(bench_nodes / std::max(ms, 1.0) * 1000.0)
               << std::endl;
@@ -1156,7 +1103,8 @@ int main(int argl, const char **argc) {
 
     tablebase.cache_size = 250;
     // tablebase.load_dtw_base("C:\\kr_english_dtw", 10);
-    tablebase.load_table_base("C:\\kr_english_wld", 8);
+    if (!tablebase.load_table_base("C:\\kr_english_wld", 8))
+      std::exit(-1);
 
 #endif
     const bool children = parser.has_option("children");
@@ -1278,7 +1226,8 @@ int main(int argl, const char **argc) {
 
     tablebase.cache_size = 1500;
     tablebase.load_dtw_base("D:\\kr_english_dtw", 10);
-    tablebase.load_table_base("C:\\kr_english_wld", 10);
+    if (!tablebase.load_table_base("C:\\kr_english_wld", 10))
+      std::exit(-1);
 
 #endif
 

@@ -329,6 +329,7 @@ static void iterative_deepening(ThreadData &td, int actualPV, int depth,
       td.root_partial = Move{};
       td.root_partial_score = -SCORE_INFINITE;
       td.root_partial_lower = false;
+      td.root_partial_stale = false;
       td.asp_fail_lows = td.asp_fail_highs = 0;
       network.refresh(td.net_state);
       mlh_net.refresh(td.mlh_state);
@@ -460,13 +461,26 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
 
   MoveListe rootList;
   get_moves(board.get_position(), rootList);
+
+  endTime = getSystemTime() + static_cast<uint64_t>(time) * 1000000;
+  search_start_time = getSystemTime();
+  search_time_ms = time;
+
   if (rootList.length() == 1) {
+    // one legal move: played at once; the quiescence score is only informational. A stop
+    // (time, CheckerBoard's "play now", node limit) inside it must not escape as an exception.
     RootMove root;
-    Line line;
-    root.score = Search::qs<ROOT>(td, board, 0, line, -EVAL_INFINITE,
-                                  EVAL_INFINITE, depth, Move{}, false);
-    ;
     root.move = rootList[0];
+    root.pv.addMove(rootList[0]);
+    try {
+      Line line;
+      root.score = Search::qs<ROOT>(td, board, 0, line, -EVAL_INFINITE,
+                                    EVAL_INFINITE, depth, Move{}, false);
+    } catch (std::string &) {
+      root.score = 0;
+    }
+    stop_search.store(false, std::memory_order_relaxed);
+    td.board = root_board; // the interrupted qsearch left moves on the board
     return {root};
   }
 
@@ -474,10 +488,6 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
   if (actualPV <= 0) {
     return {};
   }
-
-  endTime = getSystemTime() + static_cast<uint64_t>(time) * 1000000;
-  search_start_time = getSystemTime();
-  search_time_ms = time;
 
   for (auto &t : threads)
     reset_thread(*t, root_board, actualPV);
@@ -499,6 +509,24 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
     h.join();
 
   std::vector<RootMove> &results = td.results;
+  for (int k = 0; k < (int)results.size(); ++k) {
+    if (!results[k].move.is_empty())
+      continue;
+    // stopped before this line had a move: any legal move not listed yet, no score
+    for (int m = 0; m < rootList.length(); ++m) {
+      bool used = false;
+      for (int j = 0; j < (int)results.size(); ++j)
+        used = used || results[j].move == rootList[m];
+      if (!used) {
+        results[k].move = rootList[m];
+        results[k].pv.clear();
+        results[k].pv.addMove(rootList[m]);
+        if (!isEval(results[k].score))
+          results[k].score = 0;
+        break;
+      }
+    }
+  }
   last_eval = results[0].score;
   root_diag.returned_score = results[0].score;
   root_diag.nodes = td.nodes.load(std::memory_order_relaxed);
@@ -584,9 +612,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   // fractional depth carried in from the parent (1/1024 ply); reductions of
   // this node (alpha raise) adjust it, children receive the remainder
   int node_acc = td.ext_acc[ply];
-  // SE_SUBTREE: only the node of a singular verification search is excluded from
-  // singular extensions, not its whole subtree
-  const bool child_sing = SE_SUBTREE ? false : is_sing_search;
 
   if (depth <= 0) {
     return Search::qs<next_type>(td, board, ply, pv, alpha, beta, depth, Move{},
@@ -614,8 +639,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   if (liste.length() == 0) {
     return loss(ply);
   }
-  // number of legal moves before the MultiPV / singular-search filters below
-  const int legal_moves = liste.length();
 
   if constexpr (is_root) {
     if (td.num_pv_excluded > 0) {
@@ -808,19 +831,18 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     }
 
     if (!computed) {
-      out = policy.get_raw_eval(td.policy_state, board.get_position());
+      // logits of the listed (legal) moves only
+      if constexpr (POLICY_EMBEDDED)
+        out = policy.eval_moves(td.policy_state, board.get_position(), liste);
+      else
+        out = policy.get_raw_eval(td.policy_state, board.get_position());
       computed = true;
     }
 
-    if (board.get_position().color == BLACK) {
-      move = move.flipped();
-    }
-    auto encoding = move.get_move_encoding();
-    auto score = out[encoding];
-    return score;
+    return out[move.policy_index(board.get_position().color == BLACK)];
   };
 
-  std::array<float, MAX_MOVES> move_prob{};
+  std::array<float, MAX_MOVES> move_prob; // valid (and read) only when have_prob
   bool have_prob = false;
   const Value old_alpha = alpha;
   const Value prob_beta = beta + prob_cut + PROBCUT_IMPROVING * improving;
@@ -841,8 +863,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
         const bool flip = board.get_position().color == BLACK;
         float max_l = -1e9f;
         for (int k = 0; k < liste.length(); ++k) {
-          Move m = flip ? liste[k].flipped() : liste[k];
-          move_prob[k] = out[m.get_move_encoding()] / 127.0f * POLICY_SCALE;
+          move_prob[k] = out[liste[k].policy_index(flip)] / 127.0f * POLICY_SCALE;
           max_l = std::max(max_l, move_prob[k]);
         }
         float sum = 0.0f;
@@ -880,8 +901,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     } else if (PROMO_EXT_FP && !move.is_capture() && move.is_promotion(kings) &&
                !gives_capture) {
       ext_fp = PROMO_EXT_FP; // quiet promotion, the new king cannot be taken at once
-    } else if (TWO_REPLY_EXT_FP && legal_moves == 2) {
-      ext_fp = TWO_REPLY_EXT_FP; // only two legal moves (blockade / zugzwang-like)
     }
 
     if (!is_root && excluded.is_empty() && !sing_move.is_empty() &&
@@ -918,7 +937,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     Value val = -SCORE_INFINITE;
 
     Depth reduction = Search::reduce(improving, i, depth, ply, board, move,
-                                     in_pv, cutnode, move_prob[i], have_prob);
+                                     in_pv, cutnode, have_prob ? move_prob[i] : 0.0f,
+                                     have_prob);
 
     // reduction is in 1/1024 ply until here
     if (is_tt_pv && !in_pv) {
@@ -928,9 +948,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
                !move.is_capture()) { // captures are not reduced
       reduction += LMR_CUTNODE_FP;
     }
-    // endgames: less reduction (king endgames need deep tactics, the net is weaker)
-    if (ENDGAME_LMR_FP && board.get_position().piece_count() < ENDGAME_PIECES)
-      reduction -= ENDGAME_LMR_FP;
     // LMR_CARRY_PCT: this percentage of the fractional part of the reduction is not thrown away but
     // carried into the reduced child's depth
     const int lmr_rem = (LMR_CARRY_PCT && reduction > 0 && extension <= 0)
@@ -950,12 +967,12 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       Depth newDepth = std::max(0, depth + fp_whole(pc_acc));
       td.ext_acc[ply + 1] = pc_acc - fp_whole(pc_acc) * LMR_ONE;
       Value board_val = -qs<NONPV>(td, board, ply + 1, line, -prob_beta,
-                                   -prob_beta + 1, 0, Move{}, child_sing);
+                                   -prob_beta + 1, 0, Move{}, is_sing_search);
 
       if (board_val >= prob_beta) {
         Value value = -Search::search<NONPV>(td, !cutnode, board, ply + 1, line,
                                              -prob_beta, -prob_beta + 1,
-                                             newDepth, Move{}, child_sing);
+                                             newDepth, Move{}, is_sing_search);
 
         if (value >= prob_beta) {
           board.undo_move();
@@ -978,24 +995,24 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       td.ext_acc[ply + 1] -= lmr_rem;
       val = -Search::search<NONPV>(
           td, true, board, ply + 1, local_pv, -alpha - 1, -alpha,
-          std::max(0, new_depth - reduction), Move{}, child_sing);
+          std::max(0, new_depth - reduction), Move{}, is_sing_search);
       td.ext_acc[ply + 1] += lmr_rem;
 
       if (val > alpha) {
         val = -Search::search<NONPV>(td, !cutnode, board, ply + 1, local_pv,
                                      -alpha - 1, -alpha, new_depth, Move{},
-                                     child_sing);
+                                     is_sing_search);
       }
     } else if (!in_pv || i != 0) {
 
       val = -Search::search<NONPV>(td, !cutnode, board, ply + 1, local_pv,
                                    -alpha - 1, -alpha, new_depth, Move{},
-                                   child_sing);
+                                   is_sing_search);
     }
 
     if (in_pv && (i == 0 || val > alpha)) {
       val = -Search::search<PV>(td, false, board, ply + 1, local_pv, -beta,
-                                -alpha, new_depth, Move{}, child_sing);
+                                -alpha, new_depth, Move{}, is_sing_search);
     }
 
     board.undo_move();
@@ -1011,10 +1028,11 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
         best_move = move;
 
         if constexpr (is_root) {
-          if (val > td.root_partial_score) {
+          if (val > td.root_partial_score || td.root_partial_stale) {
             td.root_partial = move;
             td.root_partial_score = val;
             td.root_partial_lower = val >= beta;
+            td.root_partial_stale = false;
           }
         }
 
@@ -1217,6 +1235,7 @@ Value search_asp(ThreadData &td, Board &board, Value last_score, Depth depth) {
     Value beta = std::min(last_score + delta, (Value)EVAL_INFINITE);
     int failed_high = 0;
     for (int tries = 0; tries < MAX_RESEARCH; ++tries) {
+      td.root_partial_stale = !td.root_partial.is_empty();
       Line line;
       // after a fail high the re-search may be shallower (Stockfish-style)
       const int asp_acc = -ASP_FH_RED_FP * failed_high;
@@ -1249,6 +1268,7 @@ Value search_asp(ThreadData &td, Board &board, Value last_score, Depth depth) {
   }
   Line line;
   td.ext_acc[0] = 0;
+  td.root_partial_stale = !td.root_partial.is_empty();
   const Value value = search<ROOT>(td, false, board, 0, line, -EVAL_INFINITE,
                                    EVAL_INFINITE, depth, Move{}, false);
   td.main_pv = line;

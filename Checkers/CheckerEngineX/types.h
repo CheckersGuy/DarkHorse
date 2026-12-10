@@ -232,13 +232,9 @@ inline std::array<float, LMP_DEPTHS> LMP_MASS = lmp_mass(LMP_TAIL_DEFAULT);
 // search switches under test (0 = old behaviour; SPRT procedure: H1 -> default)
 inline int PC_EXCL_FIX = 1;   // no ProbCut TT store inside singular searches (NR-SPRT H1 +2.5, 2026-11-28)
 // second round (2026-11-28)
-inline int ENDGAME_PIECES = 8;   // ENDGAME_LMR_FP applies below this piece count
-inline int ENDGAME_LMR_FP = 0;   // less LMR in endgames (1/1024 ply)
 inline int FORCING_LMP = 0;      // no LMP for quiet moves that give the opponent a capture
 inline int QS_THREAT_PLIES = 0;  // qsearch threat check also at qs depth >= -this
 inline int PROMO_EXT_FP = 0;     // quiet promotion whose king cannot be taken at once
-inline int TWO_REPLY_EXT_FP = 0; // extension when there are exactly two legal moves
-inline int SE_SUBTREE = 0;       // singular extensions inside singular-search subtrees
 // moves-left (MLH) blend only for positions with at most this many pieces (24 = always);
 // 10 since 2026-12-02: without it above 10 pieces +6.0 +- 6.0 (non-regression SPRT, owner)
 inline int MLH_MAX_PIECES = 10;

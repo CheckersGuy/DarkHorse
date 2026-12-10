@@ -34,6 +34,10 @@ training data and nets. Detailed history, SPRT results and all decisions:
   depth-1 |score| 30-300, then depth 12 |score| 40-100; `movegen bookargs`), mixed with
   seed 20261128. 53,643 openings. Before: `mixed_70_150.book` (same recipe, 70-150; used
   for all SPRTs/SPSA 2026-11-28/29, Elo values of the two books are not comparable).
+  **Time odds at 100 ms (2026-12-08):** the same engine (bench 1842407) at 100 ms vs 70 ms (-30 % time), both with
+  8-piece TB search, TB adjudication, mixed_40_100, 12 games in parallel: **+6.9 +- 2.0** for the 100 ms side (6,012
+  games, penta [0 95 2693 214 0]) = ~14 Elo per doubling of time at 100 ms. Use: a change costing x % speed must gain
+  ~6.9 * ln(1/(1-x)) / ln(1/0.7) Elo at equal nodes (G -12 %: ~2.5 Elo; full region inputs -30 %: ~7).
   Why: time-odds test 100 ms vs 20 ms (current engine): 70_150 +52 +- 13 Elo (364 games,
   31 % draws, penta [0 3 119 56 0]), 40_100 +60 +- 13 (399 games, 62 % draws, penta
   [0 5 120 70 1]); same sensitivity per game pair ((mean-1)/sd: 0.61 vs 0.64), 40_100 is closer to the
@@ -45,13 +49,31 @@ training data and nets. Detailed history, SPRT results and all decisions:
 - Engine: `Checkers/CheckerEngineX/` (main.cpp = CLI, `MainEngine --help` lists every
   option). CMake from the repo root: `cmake . && cmake --build . --target MainEngine
   MainEngine-vnni Train` -> binaries in `cmake-build-debug/`. Bench signature:
-  `MainEngine --bench` -> `bench nodes 1842407` (must stay identical for refactors; since the policy net
+  `MainEngine --bench` -> `bench nodes 1842465` (must stay identical for refactors; since the engine review of
+  2026-12-10, whose fix of duplicate king captures changed it; 1842407 since the policy net
   policy_ft8_1B40 + its policy-parameter tune were embedded on 2026-12-08; 1744095 since the 4B net + its tune
   `full_4b` were embedded on 2026-12-07; 3400119 with the rehearsal net + `full_rehearsal` (2026-12-07); 2058299 since the residual value net was embedded on 2026-12-06; 1444082 before, reproducible with `MainEngine-avx512-plain
   --value_file value2048_1B40.quant --value_perm value2048_1B40.perm`; 1267152 before
   MLH_MAX_PIECES=10 on 2026-12-02).
-- Windows/CheckerBoard: target `Dark` builds `DarkHorse-<ver>-avx2.dll` and
-  `DarkHorse-<ver>-vnni.dll` (version in CMakeLists.txt, DARKHORSE_VERSION).
+- Windows/CheckerBoard: target `Dark` builds `DarkHorse-<ver>-avx2.dll`, `DarkHorse-<ver>-vnni.dll`
+  (AVX-VNNI) and `DarkHorse-<ver>-avx512.dll` (AVX-512 VNNI) (version in CMakeLists.txt, DARKHORSE_VERSION).
+  The DLLs export `dh_bench(depth, reply)` (the engine bench, 16 MB hash, one thread, no database); target
+  `dll_bench` (Checks/dll_bench.cpp): `dll_bench DLL [depth]` prints `bench nodes N time_ms T nps P` (must match
+  MainEngine). `-DDH_TEST_REGISTRY` builds keep "set ..." enginecommands in memory (never in the registry) for tests.
+- **PGO (2026-12-10, owner): every engine build and the DLLs are two-stage PGO builds** (`cmake/DhPgo.cmake`,
+  `DhPgoProfile.cmake`, GCC 11+; `-DDH_PGO=OFF` = plain builds). Per target X: X-pgo-gen (same sources and
+  flags + `-fprofile-generate`) is built and run (`--bench`; DLLs: `dll_bench`; experiment builds that need a net
+  run `--bench --value_file/--policy_file NET` from Training/Networks, builds without a net stay plain and say so
+  at configure time), then X is compiled with the profile (`-fprofile-use -fprofile-partial-training`, so code the
+  bench never runs, e.g. tablebase probes, is optimised as without a profile). A source change re-runs the profile
+  automatically. Both stages compile with `-dumpdir pgo/` (GCC names profile files and the profile ids of static
+  functions / lambdas after the object path, which differs between X and X-pgo-gen; without it ~50 functions,
+  incl. evaluate_impl and iterative_deepening, got no profile) and `-fprofile-prefix-path=<build dir>` (backslashes
+  on Windows); `--param=profile-func-internal-id=1` is no alternative: GCC 13 crashes on virtual thunks with it.
+  Bench identical (1842465) on all builds. Speed vs plain (interleaved bench pairs, idle machine): Linux one engine
+  +0.5 % (AVX2) / +0.8 % (VNNI) / +0.9 % (AVX-512), 12 engines in parallel -0.6 % / +0.3 % (AVX2 / AVX-512);
+  MinGW DLLs (GCC 15) +3.7 % / +2.8 % / +7.5 % (plain MinGW code is slower, PGO brings it to the Linux speed).
+  Build time about doubles. SPRTs: compare PGO builds with PGO builds.
 - Match/SPRT tool: `cmake-build-debug/Train --match ...` (`Train --help`); engines are
   taken from `Training/Engines/<name>`, run from `cmake-build-debug/`.
   `Training/scripts/sprt.sh <name> <opt=val>...` copies MainEngine and starts an SPRT.
@@ -66,6 +88,40 @@ training data and nets. Detailed history, SPRT results and all decisions:
   `Training/train_value.py`, model code `Training/Experimental.py`, loop
   `Training/lean_loop.py`. Defaults: QAT (bit-exact engine int8), cosine LR, epoch
   rotation of the loader, CUDA graphs, soft labels T=20 for policy runs.
+
+## Engine review and CheckerBoard DLL (2026-12-10)
+
+- **Engine review** (owner: "dig deep one last time"; patch `Training/experiments/2026-12-10/engine_review.patch`,
+  applied): speed +8.7 % nodes/s Linux AVX-512, +10.5 % AVX-512 DLL (move lists / PV lines no longer zeroed per
+  node: +4.7 %; policy net computes only the legal moves' outputs). Bugs fixed: duplicate king captures (same
+  pieces along two routes; 4,850 of 3M random positions, a single forced capture counted as two moves; the only
+  bench change, 1842407 -> 1842465); no move after an early stop (play now / tiny time); stale aspiration result
+  after a re-search; exception escaping on a forced move (killed CheckerBoard with play now); position stack
+  overflow after ~700 reversible plies; failed hash allocation (now halves the size); corrupt book header (size
+  checked). DLL: missing database no longer exit()s (status and match log say "NO DATABASE at ..."); database
+  reload leaked handle + cache, disabling it did not close it; "set dbpath" without a path; "set hashsize/threads"
+  apply at the next move; loss claims only from the exact database result after the move (CheckerBoard ends the
+  game on any claim); no legal move handled. Non-regression SPRT (20 ms, mixed_40_100, [-3, 1], TB search +
+  adjudication): **H1 +5.7 +- 5.9** (1,277 games). Owner's 1,018-game match vs Cake (90-3-924): all 1,403
+  positions that reached the database were draws; the 3 losses: 2 on Cake's win claims (DarkHorse eval -720), 1
+  own loss claim in a lost position.
+  Follow-up fix (Train): the review leaves a move list's unused slots uninitialised; `Interface::is_legal_move`
+  looped over all 64 slots, and an empty move ("no answer yet" while polling an engine) only passed because the
+  unused slots used to be zero. A Train built from the reviewed sources aborted every match at once ("Got an
+  illegal move / The move was empty"). Now it checks the legal moves only, treats an empty move as "no answer
+  yet" and rejects malformed answers.
+  SPRT at 100 ms of the new build (review + PGO, MainEngine-avx512) vs the pre-review engine (plain,
+  MainEngine-avx512-revbase), [0, 2], mixed_40_100, TB search + adjudication: **H1 +1.7 +- 1.4** (6,760 games,
+  penta [0 78 3187 112 0], 38 min) = what the Linux speed gain (~+9-10 %) predicts by the 100 ms time-odds rule.
+- **DLL set-up outside the time bank:** the first enginecommand (CheckerBoard sends "name" right after loading)
+  starts a background thread that decodes the nets, sizes the hash and threads and opens the database (2.8-3.9 s
+  with the 8-piece database), so the first getmove no longer pays it; if getmove still has to wait (or apply
+  changed settings), the wait is taken off its search time. "set ..." only writes the registry and marks the
+  settings dirty; they are applied before the next search, only the changed parts (registry = the single source).
+- **G value net on the 4B data** (`value4b_G_res8_lk01`, 256 buckets = B x "any king", else the 4B recipe, 15
+  epochs; SWA 14 val4b_9plus 0.007981 vs 0.008304 for the embedded B net, -3.9 %): SPRT vs the default (50 ms,
+  [0, 2], mixed_40_100, TB search + adjudication, build `-vb2562-res8` ~12 % slower) **H0 +0.3 +- 1.4** (16,476
+  games). Not embedded.
 
 ## Local value-data run (vrun): 4B unique (owner, 2026-12-01)
 
@@ -170,6 +226,21 @@ reads by default (DELETE_INPUTS=1) and checks the free disk space before the chu
     400: -0.1 +- 2.5).
   - Research report with further ideas (incl. an error-estimate output on the value net):
     `reports/Novel checkers search heuristics.md`.
+- **SPRT series at 50 ms (2026-12-09, all H0, code removed; patch of the new switches in
+  `Training/experiments/2026-12-09/switches_50ms.patch`):** 50 ms, mixed_40_100, [0, 2], 8-piece TB search for both
+  + TB adjudication, logs `Training/exp_logs/<name>_sprt_50ms.log`. TWO_REPLY_EXT_FP=400 +0.5 +- 1.1 (25,246 games),
+  triple singular extension +0.4 +- 1.2 (23,358), SE_SUBTREE +0.1 +- 1.5 (13,266), endgame LMR (eglmr12) -1.6 +- 2.6,
+  deeper/shallower LMR re-search -0.6 +- 2.0, decisive TT scores stored as bounds (Stockfish) -0.1 +- 1.7 (10,327; was
+  +7.6 after 1,000 games), cut-node LMR blend +0.5 +- 1.1 (23,487), TT cutoff blend (3 tt + beta) / 4 -0.8 +- 2.2,
+  TT cutoff only at matching node type up to depth 8 -2.6 +- 3.0, PV TT move into qsearch at depth 1 -2.0 +- 2.8,
+  qsearch stores no exact entries -0.6 +- 2.0, captures as TT moves (bench -1.3 % nodes, -2.3..-3.3 % from depth 21)
+  -0.3 +- 1.9, IIR re-test (owner): Stockfish style (no TT move, PV + cut, depth >= 6) -0.1 +- 1.7 (12,517), no TT
+  entry at all nodes (depth >= 4) -1.6 +- 2.6, cut nodes only -3.0 +- 3.2; IID (owner, after IIR): PV nodes depth - 2
+  (bench -5..-8 % nodes) -0.7 +- 2.1, PV + cut nodes depth / 2 -1.2 +- 2.4. 17 of 17 H0: the single-thread search is
+  near a local optimum at this book and TC. The older switches TWO_REPLY_EXT_FP, SE_SUBTREE and ENDGAME_LMR_FP /
+  ENDGAME_PIECES were removed from the code too; bench 1842407 unchanged (AVX2 / VNNI / AVX-512).
+  Offline the same day: the first database win/loss at 100 ms (single thread, 240 replayed games) appears at a median
+  10 pieces (9-11), ~12 plies before the game reaches the 8-piece database.
 - **FAIL_LOW_MOVE (2026-12-05, removed):** a fail-low node stored the first move of its ordering (hash
   move or the policy's top move) instead of no move, so a revisit tries it first and skips the policy net
   if it cuts. Bench depth 16 -6 % nodes, but depth 18 +5.7 %, depth 20 +3.2 %; nps +1.9 %. SPRT 20 ms
@@ -194,6 +265,9 @@ reads by default (DELETE_INPUTS=1) and checks the free disk space before the chu
 - Tune `full_4b_v2` (8000 it, 10 ms, from the full_4b values, new units, six tails): verification SPRT vs full_4b
   (20 ms, [0, 2]) **H0 -0.6 +- 2.1** (11,332 games, penta [1 600 4481 581 0]); full_4b stays (2026-12-07).
   The 10k relabelling of 1B positions was dropped (owner, 2026-12-07; never started).
+  Relabelling in general is off the table (owner, 2026-12-08): no gain expected; capacity (G) is the lever.
+  Exception (owner, 2026-12-09): if the transformer research net gets close to its teacher (the 2.5k labels),
+  relabelling at a higher budget is reasonable for it (see the transformer section).
 - spsa.py: near a limit the pair theta+-c is centred c inside it (before: one side clamped = asymmetric pair,
   wrong gradient, e.g. LMP_TAIL_6 = 1 with c 5); stochastic rounding of the test points (same offset for both
   sides, own generator: delta sequence unchanged), so small integer parameters (depths, c 0.5-0.8) see a smooth
@@ -328,6 +402,25 @@ with the residual build) and compare.
   `exp_logs/bucket_screen/`, schemes 1282-1286 in Experimental.bucket_ids, training only): EMA val vs B 0.008041:
   1282 own centre +1.7 %, 1283 B one row deeper +2.7 %, **1284 mix (opponent on 9,10,13,14 + own on 17,18,21)
   -0.8 %**, 1285 opponent centre + own back rank +6.0 %, 1286 tempo bands x opponent on 5 squares +4.8 %.
+- **Region (pattern) inputs, 2026-12-08/09 (dropped, owner; all code removed):** 4-square regions (3 states: empty /
+  own / opponent piece, 81 rows each) added to the value accumulator, 3 epochs on 1B (scheme B, residual, ft8, low-keep
+  0.1), EMA val vs the same net without them (0.009306): 18 overlapping diamonds one table each (s3p) -11.9 %, factorised
+  (s3pf) -8.3 %, 8 non-overlapping 2x2 blocks (t3p) -6.9 %, t3p with the men's square inputs folded into the block
+  tables (vfold: men only via the blocks, kings keep their rows; trained with the fold applied) -6.6 %; band/shared
+  tables (s3b3, s3b1) and width 256 ~0. Costs (bench, 12 engines in parallel): diamonds ~-43 %, t3p -22 %, vfold -14 %
+  (rows per update 24.4 / 13.2 / 8.5 vs 5.9). At 100 ms vs the reference (TB search + adjudication, mixed_40_100):
+  s3p -7.0 +- 3.7 (2,301 games; equal nodes 20k: +9.2 +- 3.5), t3p -0.6 +- 2.2 (5,969), **vfold +0.2 +- 1.6 (10,012)**:
+  the eval gain pays the speed cost and no more. A per-thread cache of a region group's summed rows (hit rate 57-70 %)
+  was slower, not faster; an accumulator stack per ply gave nothing. With the 12 piece-count buckets (t3p_b12)
+  the loss after epoch 1 was 0.009629 (stopped).
+- **Error predictor study (2026-12-09, offline, idea dropped):** can the embedded 4B net's static error be predicted
+  (for search margins / LMR)? Static output computed in Python from the SWA checkpoint (bit-exact vs `--value_dump`),
+  small MLP heads on (a) free proxies (pieces, kings, material, mobility, capture flags, |eval|), (b) the 256 residual
+  activations, (c) both; trained on val4b_9plus (2.5k labels), checked on the 751,863 9+-piece label-check positions
+  against the 50k-node labels. The error is the net's own (corr 0.86-0.89 between errors vs 2.5k and 50k labels) and
+  predictable overall (R^2 0.42-0.49, top decile 3.2-3.7x the mean error), but the proxies give almost all of it (hidden
+  activations add +0.01..0.05 R^2). Within eval bands, where margins act: |eval| < 100 R^2 ~0.2, top decile 2.7-2.8x;
+  100-250 practically unpredictable (top decile 1.3x); only lopsided positions (>= 250) are well predicted. No error head.
 - **Net analysis of the 4B value net** (probes and weight edits, 2026-12-08; scripts were in the session scratchpad):
   ~133 of 2048 first-layer features active per position; a core of ~30 features carries material/mobility/tempo/eval
   (removing it: loss x10), the rest are local pattern detectors (8 concepts explain a median 2 % of a feature).
@@ -336,6 +429,34 @@ with the residual build) and compare.
   -0.02 vs 0.00 (not represented). Edits (fit on half of new.val, checked on the other half): no feature can be
   removed without loss (64 least important: +5 %), single-removal gains do not hold out of sample; only output x0.95
   lowers the loss (-0.45 %, calibration, VALUE_SCALE covers it in search). Candidate: explicit parity input.
+
+## Transformer research net (2026-12-09, not for the engine)
+
+- `Training/train_transformer.py`: transformer over the 32 dark squares (token per square: empty / own man / own king /
+  opponent man / opponent king), policy head 4 logits per square = the 128-move encoding, value head on the mean token;
+  losses as the NNUE nets (soft policy label T=20, value MSE of sigmoid(v/127), value weight 50). Validation on new.val
+  next to the embedded value net (4B SWA, QAT) and policy net (ft8 1B40 EMA), plus the label-check positions against the
+  2.5k labels (B_x1.val) and the 50k labels (R_x20.val): shows whether the net nears the label ceiling (2.5k labels vs
+  50k labels, 10+ pieces: loss 0.0035; embedded NNUE static 0.0125). Owner: the net is never used in the engine; a
+  transformer-only CheckerBoard DLL is an idea for later (CPU: ONNX Runtime with DirectML for GPUs is the cheapest route).
+- First run `tf8x256p` (owner: policy only, `--policy-only`; 8 x 256, 300M positions, 1 epoch) was prepared, then
+  **cancelled by the owner before it started** (2026-12-09); maybe later on a rented 5090. Everything needed for that
+  (commands, data, sizes, plan, captures, endgame, uses) is in `Training/notes/transformer_vast.md`.
+- Single-core CPU latency (PyTorch fp32, one thread, loaded 9800X3D): 8 x 256 10.9 ms per position, 12 x 384 32 ms,
+  16 x 512 80 ms (batch 16: 6.3 / 19 / 45 ms per position). 5090 estimate (~50 TFLOPS achieved, to be checked): one pass
+  over 1B positions 8 x 256 ~7 h, 12 x 384 ~22 h, 16 x 512 ~2.2 days. Plan: after tf8x256 a small scaling series locally,
+  then choose the size for a 5090 run.
+- **Teacher distance (owner, 2026-12-09):** measure how close the transformer gets to its teacher; if too close,
+  relabel at a higher budget. Yardstick (label check, 10+ pieces, loss vs the 50k labels): 2.5k labels 0.0035,
+  5k 0.0024, 10k 0.0015, 20k 0.0007; NNUE static 0.0125. "Too close": the net's loss against the 2.5k labels
+  falls to about the teacher's own error (~0.0035), i.e. the label error is as large as the net's imitation error.
+- **Captures for a pure policy player (owner, 2026-12-09, after the first transformer net):** the data has only quiet
+  positions and the 128-move encoding cannot describe captures. Plan: keep the existing data; measure with an
+  instrumented generator run (same sampling rule as the 1B set: nodes=1500 prob=0.05) the share r of positions with
+  >= 2 capture options (and how often "most material" is wrong); generate ~r x 1B such positions (or fewer with a
+  higher weight), label every capture option with the usual node budget (new child-move format: from, landing square,
+  captured pieces for ambiguous paths), mix them in; policy head from-square x to-square (32 x 32, Lc0 style), the
+  quiet targets map from the 128 codes to from -> to.
 
 ## 8-bit input layer and engine speed (2026-12-02)
 
@@ -587,8 +708,9 @@ resumes correctly, no duplicates, no train/val overlap, block is a subset of tra
   with node budgets x1..x20 of 2500,2500,1500,750. Against the EXACT 10-piece database result (139,736 positions,
   margin 50): old labels 96.2 % right (loss 0.00476), current engine x1 96.2 % (0.00481; engine strength does not
   matter), 4B net x1 95.6 % (0.00461), x2 97.0 % (0.00377, -22 %), **x4 = 10k 97.6 % (0.00292, -39 %)**, x8 98.1 %
-  (-53 %), x20 98.6 % (-67 %). At 2.5k the teacher is barely better than the nets' static eval (95-96 %): this is why
-  4x data did not help. Middlegame vs the x20 search (inflated, same-engine correlation): x4 -58..-62 %. Cost per 1M
+  (-53 %), x20 98.6 % (-67 %). The 4B net's STATIC eval on the same positions: loss 0.01325, 89.6 % right, i.e. the
+  2.5k teacher is ~2.9x better than the net (an earlier note compared it with tb_eval's 95-96 % on <= 8-piece positions,
+  a different test: wrong). So 4x data did not help because the net had learned what it can from these labels. Middlegame vs the x20 search (inflated, same-engine correlation): x4 -58..-62 %. Cost per 1M
   positions (14 workers): x1 51 s, x2 87 s, x4 168 s, x8 329 s, x20 793 s; 1B at x4 ~47 h. Proposed next: 1B random
   4B positions at x4, then the 40-epoch recipe with --low-keep 0.1, its own tune, SPRT [0, 2].
 - **SPSA `full_rehearsal` embedded (2026-12-07):** 8000 iterations, all 61 tunable parameters, 10 ms, mixed_40_100,

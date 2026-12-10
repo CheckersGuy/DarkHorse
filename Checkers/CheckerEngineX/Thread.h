@@ -36,6 +36,9 @@ struct ThreadData {
   Move root_partial{};
   Value root_partial_score = -SCORE_INFINITE;
   bool root_partial_lower = false; // root_partial_score is a fail-high bound
+  // root_partial is from an earlier aspiration try: the first move of the current try that
+  // raises alpha replaces it, whatever the scores (they come from different windows)
+  bool root_partial_stale = false;
   int asp_fail_lows = 0, asp_fail_highs = 0; // in the current iteration
   Value asp_fail_low_score = 0;                // last fail-low score (upper bound)
   Move root_prev_best{};

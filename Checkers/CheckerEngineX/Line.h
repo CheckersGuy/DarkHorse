@@ -13,11 +13,16 @@
 class Line {
 
 private:
-  std::array<Move, MAX_PLY> myArray;
+  // Only the first `counter` moves are valid. The storage is left uninitialised: the search
+  // builds a Line for every searched move, and zeroing its 3 KB each time (Move has default
+  // member initialisers) cost several percent of the search time.
+  union {
+    Move myArray[MAX_PLY];
+  };
   int counter{0u};
 
 public:
-  Line() = default;
+  Line() {}
 
   Line(const Line &other);
 
@@ -50,9 +55,9 @@ public:
   auto end();
 };
 
-inline auto Line::begin() { return myArray.begin(); }
+inline auto Line::begin() { return &myArray[0]; }
 
-inline auto Line::end() { return myArray.begin() + counter; }
+inline auto Line::end() { return &myArray[0] + counter; }
 
 std::ostream &operator<<(std::ostream &stream, Line &line);
 

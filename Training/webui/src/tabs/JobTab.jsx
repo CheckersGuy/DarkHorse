@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ArrowLeft, Clock, Plus } from "lucide-react";
 import { post, useCatalog } from "@/lib/api";
 import { useUI } from "@/lib/store";
@@ -87,7 +87,14 @@ export default function JobTab({ st, kind }) {
   const f = ui.forms[kind] || {};
   const jobs = (st.jobs || []).filter((x) => x.kind === kind);
   const [selId, setSel] = useState(null);
-  const j = jobs.find((x) => x.id === selId) || jobs[0];
+  // SPRT tab: while the shown SPRT is running (or was, until it ended), follow the queue: once it has
+  // finished, show the newest running SPRT. Picking a finished SPRT by hand stops the following.
+  const follow = useRef(true);
+  const live = jobs.find((x) => x.running), cur = jobs.find((x) => x.id === selId);
+  let j = cur || jobs[0];
+  if (kind === "sprt" && follow.current && live && !(cur && cur.running)) j = live;
+  if (kind === "sprt") follow.current = j ? (j.running || (follow.current && !live)) : true;
+  const pick = (x) => { follow.current = x.running; setSel(x.id); };
   const Form = FORM[kind], View = VIEW[kind];
   const side = f.open ? (
     <SideCard title={`${f.editId ? "Edit" : "New"} ${WORD[kind]}`} text="Fill in the options on the right and add it to the queue.">
@@ -108,7 +115,7 @@ export default function JobTab({ st, kind }) {
             {jobs.length > 1 && (
               <div className="flex flex-wrap gap-1.5">
                 {jobs.map((x) => (
-                  <button key={x.id} onClick={() => setSel(x.id)} className={cn("inline-flex items-center gap-2 rounded-full border bg-card px-3 py-1.5 text-[13px] font-semibold text-muted-foreground", x === j && "border-primary bg-primary/10 text-foreground")}>
+                  <button key={x.id} onClick={() => pick(x)} className={cn("inline-flex items-center gap-2 rounded-full border bg-card px-3 py-1.5 text-[13px] font-semibold text-muted-foreground", x === j && "border-primary bg-primary/10 text-foreground")}>
                     <Dot live={x.running} />{x.name}
                   </button>
                 ))}

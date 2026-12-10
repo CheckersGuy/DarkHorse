@@ -9,31 +9,39 @@ TableBase::~TableBase() {}
 // just default to max_pieces in that case !
 //
 
-void TableBase::load_table_base(std::string path, int num_pieces) {
-  int i, status, nerrors;
-  int max_pieces;
+bool TableBase::load_table_base(std::string path, int num_pieces) {
+  if (handle) { // a reload replaces the open database (its cache and file handles)
+    handle->close(handle);
+    handle = nullptr;
+  }
+  this->num_pieces = 0;
 
+  int max_pieces = 0;
   EGDB_TYPE egdb_type;
   /* Check that db files are present, get db type and size. */
-
-  status = egdb_identify(path.c_str(), &egdb_type, &max_pieces);
-  // std::cout << "MAX_PIECES: " << max_pieces << std::endl;
-
-  num_pieces = std::min(num_pieces, max_pieces);
-  this->num_pieces = num_pieces;
-
-  if (status) {
+  if (egdb_identify(path.c_str(), &egdb_type, &max_pieces)) {
     printf("No database found at %s\n", path.c_str());
-    std::exit(-1);
+    return false;
   }
+  num_pieces = std::min(num_pieces, max_pieces);
 
   handle = egdb_open(EGDB_NORMAL, num_pieces, cache_size, path.c_str(),
                      egdb_message_callback);
-
   if (!handle) {
     std::cerr << "Error returned from egdb_open()" << std::endl;
-    std::exit(-1);
+    return false;
   }
+  this->num_pieces = num_pieces;
+  return true;
+}
+
+void TableBase::close() {
+  for (EGDB_DRIVER **h : {&handle, &dtw_handle, &mtc_handle})
+    if (*h) {
+      (*h)->close(*h);
+      *h = nullptr;
+    }
+  num_pieces = 0;
 }
 
 void TableBase::load_dtw_base(std::string path, int num_pieces) {

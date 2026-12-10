@@ -74,7 +74,7 @@ bool Interface::is_legal_move(Move move) {
   get_moves(pos, liste);
   Position check_pos = pos;
   check_pos.make_move(move);
-  for (auto m : liste.liste) {
+  for (auto m : liste) { // the legal moves only (the list's other slots are not initialised)
     Position copy = pos;
     copy.make_move(m);
     if (copy == check_pos)
@@ -161,6 +161,12 @@ Move Engine::search() {
       searches++;
       used_ms_sum += elapsed_ms;
       maxtime_ms_sum += sent_maxtime;
+      // an answer always names from and to (an empty Move means "no answer yet" to the caller)
+      if (squares.size() < 2 ||
+          std::any_of(squares.begin(), squares.end(), [](uint32_t s) { return s > 31; })) {
+        std::cout << "Got a malformed move (" << squares.size() << " squares)" << std::endl;
+        std::exit(EXIT_FAILURE);
+      }
       move.from = 1u << squares[0];
       move.to = 1u << squares[1];
       for (auto i = 2; i < squares.size(); ++i) {
@@ -283,8 +289,10 @@ void Interface::process() {
   const int second_mover = (first_mover == 0) ? 1 : 0;
   Move move;
   move = engines[first_mover].search();
+  if (move.is_empty())
+    return; // no answer yet (search() polls the engine's pipe)
 
-  if (!move.is_empty() && Interface::is_legal_move(move)) {
+  if (Interface::is_legal_move(move)) {
     moves.emplace_back(move_text(move));
     scores.push_back(engines[first_mover].last_has_score ? engines[first_mover].last_score
                                                          : NO_SCORE);
@@ -292,12 +300,8 @@ void Interface::process() {
     history.emplace_back(pos);
     engines[second_mover].new_move(move);
     first_mover = second_mover;
-  } else if (!Interface::is_legal_move(move)) {
-
+  } else {
     std::cout << "Got an illegal move" << std::endl;
-    if (move.is_empty()) {
-      std::cout << "The move was empty" << std::endl;
-    }
     pos.print_position();
 
     std::exit(EXIT_FAILURE);

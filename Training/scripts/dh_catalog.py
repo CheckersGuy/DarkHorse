@@ -41,9 +41,9 @@ def quant_arch(path):
         return _arch_cache[size]
     # value nets with the newer hidden stacks (dual activation, residual 128 / 8 buckets): their
     # first two layers are the classic 2048 / 128-bucket ones (eval_binary picks their build)
-    lay = res_layout_of(path)
+    lay = res_layout_full(path)
     if is_dual_value(path) or lay:
-        _arch_cache[size] = ("policy", 1024, 128) if lay and lay[0] == "policy" else ("value", 2048, 128)
+        _arch_cache[size] = ("policy", 1024, 128) if lay and lay[0] == "policy" else ("value", 2048, lay[3] if lay else 128)
         return _arch_cache[size]
     res = None
     for kind, out in (("value", 1), ("policy", 128)):
@@ -68,7 +68,8 @@ def net_scheme(path):
     a = quant_arch(path)
     if not a:
         return None
-    run = re.sub(r"_\d+\.quant$", "", os.path.basename(path))
+    # NET_<epoch>.quant, and the averaged weights NET-ema_<epoch> / NET-swa_<epoch> of the same run
+    run = re.sub(r"(-ema|-swa)?_\d+\.quant$", "", os.path.basename(path))
     try:
         txt = open(os.path.join(os.path.dirname(path) or NETS, run + ".scheme")).read().strip()
     except OSError:
@@ -93,22 +94,30 @@ def is_dual_value(path):
         return False
 
 
-def res_layout_of(path):
+def res_layout_full(path):
     """net with the residual stack (train_value.py / train_policy.py --residual: first hidden layer
     32, D - 1 residual layers 64 -> 32, output over D * 64, activation biases): (kind, buckets of the
-    residual part (128 or 8), depth D) or None; the file size identifies it"""
-    nb, w = 128, 32
+    residual part (128 or 8), depth D, buckets of the first hidden layer (128, or 256 for F/G)) or
+    None; the file size identifies it"""
+    w = 32
     try:
         size = os.path.getsize(path)
     except OSError:
         return None
     for kind, l1, out in (("value", 2048, 1), ("policy", 1024, 128)):
-        for rb in (128, 8):
-            for d in (4, 6, 8):
-                if size == (120 * 2 * l1 * 2 + 2 * l1 * 2 + nb * (l1 * w + w * 4) + (d - 1) * rb * (2 * w * w + w * 4)
-                            + rb * (d * 2 * w * out + out * 4) + rb * d * 2 * w * 4):
-                    return kind, rb, d
+        for nb in (128, 256):
+            for rb in (128, 8):
+                for d in (4, 6, 8):
+                    if size == (120 * 2 * l1 * 2 + 2 * l1 * 2 + nb * (l1 * w + w * 4) + (d - 1) * rb * (2 * w * w + w * 4)
+                                + rb * (d * 2 * w * out + out * 4) + rb * d * 2 * w * 4):
+                        return kind, rb, d, nb
     return None
+
+
+def res_layout_of(path):
+    """(kind, buckets of the residual part, depth D) of a residual net, or None (see res_layout_full)"""
+    lay = res_layout_full(path)
+    return lay[:3] if lay else None
 
 
 def res_buckets_of(path):
@@ -130,6 +139,10 @@ def eval_binary(path):
         if kind == "policy":   # build with the residual policy net (8 buckets, depth 4 only)
             return os.path.join(ROOT, "cmake-build-debug", "MainEngine-avx512-pres8") if (rb, d) == (8, 4) else None
         sc = net_scheme(path)
+        if sc is None:   # a 256-bucket net without its .scheme file (F or G): no build can be chosen
+            return None
+        if sc != 128 and (rb, d) == (8, 4):   # CMake names these MainEngine-avx512-vb<scheme>-res8
+            return os.path.join(ROOT, "cmake-build-debug", f"MainEngine-avx512-vb{sc}-res8")
         return os.path.join(ROOT, "cmake-build-debug", "MainEngine-avx512-res" + ("8" if rb == 8 else "")
                             + (f"-d{d}" if d != 4 else "") + (f"-vb{sc}" if sc not in (None, 128) else ""))
     a = quant_arch(path)

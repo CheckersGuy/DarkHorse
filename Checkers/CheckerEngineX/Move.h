@@ -31,6 +31,13 @@ struct Move {
 
   int get_move_encoding() const;
 
+  // policy-net index of a quiet move: the encoding seen from the side to move (the nets see
+  // black's moves flipped); equal to flipped().get_move_encoding() for black, without the flip
+  int policy_index(bool black_to_move) const {
+    const int e = get_move_encoding();
+    return black_to_move ? 127 - e : e;
+  }
+
   static Move from_encoding(int encoding);
 
   std::string get_move_as_string() const;

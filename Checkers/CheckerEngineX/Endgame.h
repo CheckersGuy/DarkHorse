@@ -23,9 +23,9 @@ void egdb_message_callback(EGDB_MSG_ARG msg);
 struct TableBase {
 
   int num_pieces = 0;
-  EGDB_DRIVER *handle;
-  EGDB_DRIVER *dtw_handle;
-  EGDB_DRIVER *mtc_handle;
+  EGDB_DRIVER *handle{nullptr};
+  EGDB_DRIVER *dtw_handle{nullptr};
+  EGDB_DRIVER *mtc_handle{nullptr};
   uint64_t cache_size{2000};
 #ifdef CHECKERBOARD
   char *reply;
@@ -35,7 +35,9 @@ struct TableBase {
   // a WLD database is open (probe() returns UNKNOWN at once otherwise)
   bool loaded() const { return handle != nullptr; }
 
-  void load_table_base(std::string path, int num_pieces);
+  // opens the WLD database (closing one that is open); false if there is none at `path`
+  // (the engine then runs without a database)
+  bool load_table_base(std::string path, int num_pieces);
 
   void load_dtw_base(std::string path, int num_pieces);
 
@@ -47,9 +49,6 @@ struct TableBase {
 
   std::optional<int> probe_mtc(Position pos);
 
-  int get_num_pieces();
-
-  std::optional<Move> find_best_mtc(Position pos);
-
+  // closes every open database
   void close();
 };

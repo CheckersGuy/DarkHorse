@@ -5,7 +5,8 @@ extern "C" void load(char *path, int cache_size, int num_pieces) {
   // would need seperate caches for both
   base.cache_size = cache_size;
   base.num_pieces = num_pieces;
-  base.load_table_base(path, num_pieces);
+  if (!base.load_table_base(path, num_pieces))
+    std::exit(-1);
 }
 
 extern "C" void load_dtw(char *dtw_path, int cache_size, int num_pieces) {

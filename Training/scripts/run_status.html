@@ -1083,6 +1083,7 @@ function notifyJobs(st) {
 let DATA = null;
 const KINDS = {sprt: "SPRT", spsa: "Tuning", train: "Training"};
 UI.sel = {};
+UI.follow = {sprt: true};
 UI.form = {};  // kind -> the "new job" form is open
 // build a tab's static part (forms) once; later refreshes only update the dynamic parts
 function skeleton(key, html, bind) {
@@ -1161,7 +1162,12 @@ function noneCard(st, kind) {
 }
 function renderKind(st, kind) {
   const jobs = (st.jobs || []).filter((x) => x.kind === kind);
+  // SPRT tab: while the shown SPRT is (or was, until it ended) the running one, follow the
+  // queue: once it has finished, jump to the newest running SPRT. Picking a finished SPRT stops that.
+  const live = jobs.find((x) => x.running), cursel = jobs.find((x) => x.id === UI.sel[kind]);
+  if (kind === "sprt" && UI.follow.sprt && live && !(cursel && cursel.running)) UI.sel.sprt = live.id;
   let j = jobs.find((x) => x.id === UI.sel[kind]) || jobs[0];
+  if (kind === "sprt") UI.follow.sprt = j ? (j.running || (UI.follow.sprt && !live)) : true;
   const ctl = !!st.control;
   const form = ctl ? {sprt: sprtForm, spsa: spsaForm, train: trainForm}[kind](st.control) : "";
   skeleton("kind:" + kind + (ctl ? "" : ":ro"), ctl

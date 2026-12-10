@@ -260,6 +260,13 @@ def new_sprt(f, q):
         # engine 1 = the tuned values, filled in when the tuning run has finished
         j.update(from_spsa=from_spsa, spsa_name=os.path.basename(from_spsa).replace("_state.json", ""),
                  spsa_engine=os.path.basename(src), binary=os.path.basename(src), resolved=False)
+    # engine 1 from another build (binary1, e.g. a patched engine against the current one): snapshot now
+    if f.get("binary1"):
+        if from_spsa:
+            raise Bad("engine 1 build: not with a tuning run")
+        exe1 = binary(f["binary1"])
+        j.update(engine1=f"{name}-dev1", engine1_build=os.path.basename(exe1))
+        shutil.copy2(exe1, os.path.join(ENGINES, j["engine1"]))
     # engine 1 with a net of another bucket scheme needs its own build (MainEngine-avx512-vbN / -pbN);
     # engine 2 keeps the chosen build (the embedded nets)
     for o in j["opts1"]:

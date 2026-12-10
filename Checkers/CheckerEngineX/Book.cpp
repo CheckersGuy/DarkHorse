@@ -67,6 +67,15 @@ bool Book::load(const std::string &path, std::string *error) {
     return fail("not a DarkHorse book (.dhbook)");
   if (h.entries > (1ull << 32) || h.moves > (1ull << 34))
     return fail("corrupt header");
+  {
+    // a corrupt header must not allocate (up to ~100 GB, bad_alloc in the DLL)
+    const auto here = in.tellg();
+    in.seekg(0, std::ios::end);
+    const uint64_t file_size = static_cast<uint64_t>(in.tellg());
+    in.seekg(here);
+    if (file_size != sizeof(h) + h.entries * sizeof(Entry) + h.moves * sizeof(BookMove))
+      return fail("size does not match the header");
+  }
   entries.resize(h.entries);
   moves.resize(h.moves);
   if (!in.read(reinterpret_cast<char *>(entries.data()), h.entries * sizeof(Entry)) ||

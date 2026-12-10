@@ -45,6 +45,14 @@ void Board::play_move(Move move) {
     return;
   }
   assert(rep_size >= 0);
+  // positions since the last irreversible move (all with last_rev 0, see above). Keep the most
+  // recent ones when the stack would leave less than the search's room (MAX_PLY + qsearch).
+  constexpr int HISTORY_MAX = 1000 - MAX_PLY - 64, HISTORY_KEEP = 256;
+  if (pCounter + 1 >= HISTORY_MAX) {
+    std::copy(pStack.begin() + (pCounter + 1 - HISTORY_KEEP), pStack.begin() + pCounter + 1,
+              pStack.begin());
+    pCounter = HISTORY_KEEP - 1;
+  }
   last_rev[pCounter + 1] = last_rev[pCounter];
   pStack[pCounter + 1] = pStack[pCounter];
   this->pCounter++;

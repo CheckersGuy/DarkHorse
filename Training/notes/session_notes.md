@@ -41,7 +41,7 @@ Paths refer to the local machine (WSL): repo /home/leaguerobin/DarkHorse, data /
 - 32. Negative singular extension −3 and also at cut nodes (we use −1).
 - 33. RFP margin dependent on ttHit + depth limit (Stockfish depth < 19).
 - 34. ProbCut verification depth dependent on improving (depth−5 / depth−3).
-Suggested bundles: C = 26+28+29, D = 19+20+21. User explicitly does NOT want an IIR re-test.
+Suggested bundles: C = 26+28+29, D = 19+20+21. IIR re-test at 50 ms requested by the user on 2026-12-09 (variants iirsf, iirentry, iircut); if all fail, try internal iterative deepening (IID) next.
 
 **Ideas from the Cake engine (martinfierz/cake, `cakepp.c`), added on 2026-11-22, queued after #13 and before SPSA run 3:**
 - 36. ETC (enhanced transposition cutoff): before the move loop, probe the children's TT entries; cut off if one already refutes.

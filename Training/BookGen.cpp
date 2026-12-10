@@ -23,6 +23,7 @@
 #include "MGenerator.h"
 #include "MoveListe.h"
 #include "Position.h"
+#include <cstdlib>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -399,14 +400,25 @@ Settings parse_settings(int argc, char **argv, int first) {
 // would be mixed otherwise)
 void check_work_settings(const std::string &work, const Settings &s) {
   const std::string path = work + "/settings.txt";
+  // the worker options must not change during a run (the values would be mixed)
+  const char *env = std::getenv("DH_ENGINE_ARGS");
+  std::string engine_args;
+  {
+    std::istringstream words(env ? env : "");
+    for (std::string w; words >> w;)
+      engine_args += (engine_args.empty() ? "" : " ") + w;
+  }
   std::ifstream in(path);
   if (in) {
     size_t nodes = 0;
-    std::string key;
+    std::string key, stored_args;
     while (in >> key) {
       if (key == "nodes")
         in >> nodes;
-      else
+      else if (key == "engine_args") {
+        std::getline(in, stored_args);
+        stored_args.erase(0, stored_args.find_first_not_of(' '));
+      } else
         in.ignore(1 << 20, '\n');
     }
     if (nodes != s.nodes) {
@@ -414,11 +426,16 @@ void check_work_settings(const std::string &work, const Settings &s) {
                 << std::endl;
       std::exit(1);
     }
+    if (stored_args != engine_args) {
+      std::cerr << work << " was generated with DH_ENGINE_ARGS=\"" << stored_args << "\", not \""
+                << engine_args << "\"" << std::endl;
+      std::exit(1);
+    }
     return;
   }
   std::ofstream out(path);
   out << "nodes " << s.nodes << "\nply_cost " << s.ply_cost << "\nunits_per_ply "
-      << s.units_per_ply << "\n";
+      << s.units_per_ply << "\nengine_args " << engine_args << "\n";
 }
 
 // ---------------------------------------------------------------- workers
@@ -447,8 +464,18 @@ Worker spawn(const Settings &s) {
     dup2(to_child[0], STDIN_FILENO);
     dup2(from_child[1], STDOUT_FILENO);
     const std::string nodes = std::to_string(s.nodes), hash = std::to_string(s.hash);
-    execl(s.engine.c_str(), s.engine.c_str(), "--book_worker", "--nodes", nodes.c_str(),
-          "--hash_size", hash.c_str(), (char *)nullptr);
+    // extra engine options from the environment (as movegen), e.g. DH_ENGINE_ARGS="--tb_path DIR --tb_pieces 8"
+    std::vector<std::string> args = {s.engine, "--book_worker", "--nodes", nodes, "--hash_size", hash};
+    if (const char *extra = std::getenv("DH_ENGINE_ARGS")) {
+      std::istringstream in(extra);
+      for (std::string a; in >> a;)
+        args.push_back(a);
+    }
+    std::vector<char *> argv;
+    for (auto &a : args)
+      argv.push_back(a.data());
+    argv.push_back(nullptr);
+    execv(s.engine.c_str(), argv.data());
     perror(("exec " + s.engine).c_str());
     _exit(1);
   }

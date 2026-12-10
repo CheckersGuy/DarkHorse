@@ -1,4 +1,5 @@
 #include "CheckerBoard.h"
+#include "Bench.h"
 #include "Book.h"
 #include "GameLogic.h"
 #include "NetPack.h"
@@ -6,14 +7,16 @@
 #include "registry.h"
 #include "types.h"
 #include <algorithm>
-bool engine_initialized = false;
+#include <atomic>
+#include <mutex>
+#include <sstream>
 
 // Opening book: DarkHorse.book next to the DLL (a separate download, made by
 // Training/BookGen), used at CheckerBoard's book level (Engine -> Book:
 // "set book N", 0 = off, 1 = all kinds of moves, 2 = good moves, 3 = best
 // moves)
 static book::Book cb_book;
-static int cb_book_level = 0;
+static std::mutex cb_book_mutex; // ensure_book: from getmove and from enginecommand
 static bool cb_book_tried = false;
 static std::string cb_book_msg = "no book loaded";
 static std::mt19937_64 cb_book_rng{std::random_device{}()};
@@ -32,6 +35,7 @@ static std::string dll_directory() {
 }
 
 static void ensure_book() {
+  std::lock_guard<std::mutex> lock(cb_book_mutex);
   if (cb_book_tried)
     return;
   cb_book_tried = true;
@@ -46,13 +50,7 @@ static void ensure_book() {
 Board game_board;
 
 int num_draw_scores = 0;
-int hash_size_in_mb = 8;
-int num_threads = 1;
-int db_size_in_mb = 256;
-int max_db_pieces = 6;
-bool enable_wld = false;
 Position previous;
-std::string db_path;
 // embedded nets, compressed: .dhn = NetPack (netpack_tool.cpp) of the .quant
 // files of the same name, decoded and verified at startup (NetPack.h)
 INCBIN(mlh_net, "sharing_mlh_25.dhn");
@@ -62,46 +60,197 @@ INCBIN(network_perm,
        "value2048_res8_4b.perm"); // neuron permutation (sparsity)
 INCBIN(policy, "policy_ft8_1B40_998.5M-ema_39.dhn");
 INCBIN(policy_perm, "policy_ft8_1B40_998.5M-ema_39.perm"); // neuron permutation (sparsity)
+
+// Engine set-up. CheckerBoard calls enginecommand("name") right after it loads the DLL, getmove
+// on a search thread (it times only the getmove call), and enginecommand from its GUI and match
+// threads, also while getmove runs. The engine (nets, hash table, threads, endgame database) is
+// set up by apply_config() under engine_mutex, which getmove holds while it runs:
+// - the first enginecommand starts the set-up in a background thread, so opening the database
+//   and decoding the nets (~3 s with the 8-piece database) is not charged to the first move;
+// - "set" commands write the registry and start a background thread that applies the change as
+//   soon as no search runs (a search never sees a half-changed engine); only what changed is
+//   redone (a new hash size does not reopen the database);
+// - getmove applies whatever is still pending itself (a host that never calls enginecommand).
+struct EngineConfig {
+  int hash_mb = 8, threads = 1, tm = 0, book_level = 0, max_db_pieces = 6, db_mb = 256;
+  bool wld = false;
+  std::string db_path;
+};
+static std::mutex engine_mutex;                // held by getmove and by apply_config
+static std::atomic<bool> config_dirty{true};   // the registry has settings not applied yet
+static std::atomic<bool> setup_done{false};    // apply_config ran at least once
+static std::atomic<bool> setup_running{false}; // a background set-up thread exists
+static bool nets_loaded = false;               // under engine_mutex
+static EngineConfig active;                    // the applied settings, under engine_mutex
+
+static EngineConfig read_config() {
+  EngineConfig c;
+  c.hash_mb = std::max(1, Registry::get_hash_size().value_or(c.hash_mb));
+  c.threads = std::max(1, Registry::get_threads().value_or(c.threads));
+  c.tm = Registry::get_tm().value_or(c.tm) != 0 ? 1 : 0;
+  c.book_level = std::clamp(Registry::get_book_level().value_or(c.book_level), 0, 3);
+  c.max_db_pieces = Registry::get_max_db_pieces().value_or(c.max_db_pieces);
+  c.db_mb = Registry::get_db_size().value_or(c.db_mb);
+  c.wld = Registry::use_wld_db();
+  c.db_path = Registry::get_db_path().value_or(c.db_path);
+  return c;
+}
+
+// engine_mutex held
+static void load_nets() {
+  if (nets_loaded)
+    return;
+  mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
+  netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
+  static_assert(VALUE_EMBEDDED && POLICY_EMBEDDED,
+                "the CheckerBoard DLL uses the embedded nets (128 buckets)");
+  network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
+  netpack::load_packed(network, gnetworkData, gnetworkSize);
+  policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
+  netpack::load_packed(policy, gpolicyData, gpolicySize);
+  nets_loaded = true;
+}
+
+// engine_mutex held
+static void apply_config() {
+  config_dirty = false; // cleared before reading: a "set" after the read marks it again
+  const EngineConfig c = read_config();
+  const bool first = !setup_done;
+  load_nets();
+  if (first || c.threads != active.threads)
+    set_num_threads(c.threads);
+  if (first || c.hash_mb != active.hash_mb)
+    TT.resize_in_mb(c.hash_mb);
+  if (first || c.wld != active.wld || c.db_path != active.db_path ||
+      c.max_db_pieces != active.max_db_pieces || c.db_mb != active.db_mb) {
+    if (c.wld) {
+      // a missing database: play on without one (getmove says so on every move); the driver
+      // used to end the process, which closed CheckerBoard
+      tablebase.cache_size = static_cast<size_t>(c.db_mb);
+      tablebase.load_table_base(c.db_path, c.max_db_pieces);
+    } else {
+      tablebase.close(); // database turned off in CheckerBoard
+    }
+  }
+  TM_ENABLED = c.tm;
+  if (first)
+    num_draw_scores = 0;
+  active = c;
+  setup_done = true;
+}
+
+static DWORD WINAPI setup_thread(LPVOID module) {
+  for (;;) {
+    {
+      std::lock_guard<std::mutex> lock(engine_mutex); // waits while a search runs
+      if (!setup_done || config_dirty)
+        apply_config();
+    }
+    setup_running = false;
+    // a "set" that came after the check above while this thread still ran: apply it too, unless
+    // the "set" started a thread of its own
+    if (!config_dirty || setup_running.exchange(true))
+      break;
+  }
+  // the thread holds a reference to the DLL (CheckerBoard may unload it meanwhile, e.g. when
+  // the engine is changed); it is released as the thread ends
+  FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
+  return 0;
+}
+
+// the CPU has the build's instruction set (getmove reports it otherwise; the set-up runs the
+// build's vector code, so it must not start either)
+static bool cpu_supported() {
+#if defined(__AVX512BW__)
+  return __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl") &&
+         __builtin_cpu_supports("avx512vnni");
+#elif defined(__AVXVNNI__)
+  return __builtin_cpu_supports("avxvnni");
+#else
+  return true;
+#endif
+}
+
+static void start_setup() {
+  if (!cpu_supported() || setup_running.exchange(true))
+    return; // a running thread applies pending settings before it ends
+  HMODULE self = nullptr;
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                         reinterpret_cast<LPCSTR>(&start_setup), &self)) {
+    if (HANDLE h = CreateThread(nullptr, 0, setup_thread, self, 0, nullptr)) {
+      CloseHandle(h);
+      return;
+    }
+    FreeLibrary(self);
+  }
+  setup_running = false; // no thread: the next getmove sets the engine up itself
+}
+
+// The bench of MainEngine --bench (same positions, depth, 16 MB hash, one thread, no
+// database; the same node count): checks the DLL's search against the engine's and is the
+// workload of the DLLs' PGO profile run (CMakeLists.txt, Checks/dll_bench.cpp). Reads and writes
+// no settings; the next move sets the engine up again from the registry.
+extern "C" DH_EXPORT int dh_bench(int depth, char reply[1024]) {
+  if (!cpu_supported()) {
+    snprintf(reply, 1024, "the CPU lacks this build's instruction set");
+    return 0;
+  }
+  std::lock_guard<std::mutex> lock(engine_mutex);
+  load_nets();
+  set_num_threads(1);
+  TT.resize_in_mb(16);
+  tablebase.close();
+  TM_ENABLED = 0;
+  static int no_stop = 0;
+  glob.playnow = &no_stop;
+  glob.reply = nullptr;
+  std::ostringstream search_output;
+  const BenchResult r = run_bench(depth > 0 ? depth : 16, ~size_t{0}, search_output);
+  snprintf(reply, 1024, "bench nodes %llu time_ms %llu nps %llu", (unsigned long long)r.nodes,
+           (unsigned long long)r.ms,
+           (unsigned long long)(r.nodes / std::max(r.ms, 1.0) * 1000.0));
+  // everything above differs from the settings: the next set-up redoes all of it
+  if (setup_done) {
+    active.hash_mb = 0;
+    active.threads = 0;
+    active.db_path = "\n";
+  }
+  config_dirty = true;
+  return 1;
+}
+
 extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
                                  char str[1024], int *playnow, int info,
                                  int moreinfo, struct CBmove *move) {
+  if (!cpu_supported()) { // report instead of crashing
 #if defined(__AVX512BW__)
-  // AVX-512 build on a CPU without AVX-512: report instead of crashing
-  if (!__builtin_cpu_supports("avx512bw") ||
-      !__builtin_cpu_supports("avx512vl") ||
-      !__builtin_cpu_supports("avx512vnni")) {
-    snprintf(
-        str, 1024,
-        "DarkHorse-avx512 needs a CPU with AVX-512 incl. VNNI (AMD Zen 4+, "
-        "Intel Ice Lake+); use the vnni or avx2 engine");
-    return 0;
-  }
-#endif
-#if defined(__AVXVNNI__)
-  // VNNI build on a CPU without AVX-VNNI: report instead of crashing
-  if (!__builtin_cpu_supports("avxvnni")) {
+    snprintf(str, 1024,
+             "DarkHorse-avx512 needs a CPU with AVX-512 incl. VNNI (AMD Zen 4+, "
+             "Intel Ice Lake+); use the vnni or avx2 engine");
+#else
     snprintf(str, 1024,
              "DarkHorse-vnni needs a CPU with AVX-VNNI "
              "(Intel 12th gen+ / AMD Zen 5); use the avx2 engine");
+#endif
     return 0;
   }
-#endif
+  // CheckerBoard's clock runs from here: the time spent before the search (waiting for a set-up
+  // still in progress, applying new settings, clearing the hash table) is taken out of this
+  // move's search time
+  const auto entry_time = std::chrono::steady_clock::now();
+  std::unique_lock<std::mutex> engine_lock(engine_mutex);
+  if (!setup_done || config_dirty)
+    apply_config();
 
   // new game: clear the TT (entries carried over from the previous game misled
   // the first move of a game in a CheckerBoard match). The reset flag and the
-  // new-position check below usually both fire; clear once and take the time it
-  // took out of this move's search time (128 MB ~ 11 ms)
+  // new-position check below usually both fire; clear once (128 MB ~ 11 ms)
   bool cleared = false;
-  double clear_ms = 0.0;
   auto clear_tt = [&]() {
     if (cleared)
       return;
-    const auto c0 = std::chrono::steady_clock::now();
     TT.clear();
     TT.age_counter = 0;
-    clear_ms = std::chrono::duration<double, std::milli>(
-                   std::chrono::steady_clock::now() - c0)
-                   .count();
     cleared = true;
   };
   if ((info & CB_RESET_MOVES)) {
@@ -140,33 +289,6 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
     }
   }
   temp.color = (color == CB_BLACK) ? BLACK : WHITE;
-  if (!engine_initialized) {
-    hash_size_in_mb = Registry::get_hash_size().value_or(hash_size_in_mb);
-    num_threads = Registry::get_threads().value_or(num_threads);
-    set_num_threads(num_threads);
-    TM_ENABLED = Registry::get_tm().value_or(TM_ENABLED);
-    cb_book_level = Registry::get_book_level().value_or(cb_book_level);
-    db_path = Registry::get_db_path().value_or(db_path);
-    max_db_pieces = Registry::get_max_db_pieces().value_or(max_db_pieces);
-    db_size_in_mb = Registry::get_db_size().value_or(db_size_in_mb);
-    enable_wld = Registry::use_wld_db();
-
-    if (enable_wld) {
-      tablebase.cache_size = static_cast<size_t>(db_size_in_mb);
-      tablebase.load_table_base(db_path, max_db_pieces);
-    }
-    mlh_net.load_permutation_from_array(gmlh_permData, gmlh_permSize);
-    netpack::load_packed(mlh_net, gmlh_netData, gmlh_netSize);
-    static_assert(VALUE_EMBEDDED && POLICY_EMBEDDED,
-                  "the CheckerBoard DLL uses the embedded nets (128 buckets)");
-    network.load_permutation_from_array(gnetwork_permData, gnetwork_permSize);
-    netpack::load_packed(network, gnetworkData, gnetworkSize);
-    policy.load_permutation_from_array(gpolicy_permData, gpolicy_permSize);
-    netpack::load_packed(policy, gpolicyData, gpolicySize);
-    TT.resize_in_mb(hash_size_in_mb);
-    engine_initialized = true;
-    num_draw_scores = 0;
-  }
   // CheckerBoard Bug
   auto m = Position::get_move(game_board.get_position(), temp);
 
@@ -185,8 +307,11 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
     last_eval = -INFINITE;
   }
 
+  const double used_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - entry_time)
+                             .count();
   uint32_t time_to_use = static_cast<int>(
-      std::max(1.0, std::round(maxtime * 1000.0 * 0.985 - clear_ms)));
+      std::max(1.0, std::round(maxtime * 1000.0 * 0.985 - used_ms)));
 
   Move best;
   // measuring the time it took to find the move
@@ -197,9 +322,9 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
 
   Value value = 0;
   std::optional<Move> bm;
-  if (cb_book_level > 0) {
+  if (active.book_level > 0) {
     ensure_book();
-    bm = cb_book.probe(game_board.get_position(), cb_book_level, cb_book_rng);
+    bm = cb_book.probe(game_board.get_position(), active.book_level, cb_book_rng);
   }
   if (bm) {
     best = *bm;
@@ -207,6 +332,10 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
   } else {
     auto root_moves = searchValueMultiPV(game_board, 1, MAX_PLY, time_to_use,
                                          max_nodes, false, std::cout);
+    if (root_moves.empty()) { // no legal move (CheckerBoard does not ask then)
+      snprintf(str, 1024, "DarkHorse: no legal move");
+      return CB_LOSS;
+    }
     value = root_moves.front().score;
     best = root_moves.front().move;
   }
@@ -239,11 +368,25 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
       board[col][row] = CB_FREE;
     }
   }
-  // only proven results (tablebase / mate scores): heuristic evals reach ~756
-  // (MAX_EVAL + moves-left bonus) and must not end games in CheckerBoard
-  if (std::abs(value) >= TB_WIN_MAX_PLY && isEval(value)) {
-    return (value < 0) ? CB_LOSS : CB_WIN;
+  // CheckerBoard ends a match game on an engine's win or loss claim without checking it
+  // (early adjudication). A loss is only claimed when it is exact: the database result of the
+  // position after the move. A search score is no proof (a tablebase or mate score can come
+  // from a line in which pruning skipped the defence), and a wrong loss claim gives a drawn
+  // game away; otherwise the game is played on and CheckerBoard ends it when a side has no move.
+  // Wins are claimed as before from a proven search score (tablebase / mate; heuristic evals
+  // reach ~756 = MAX_EVAL + moves-left bonus and must not end games) or from the database.
+  if (active.wld && !tablebase.loaded()) {
+    // the database could not be opened: say it on every move (status bar and CheckerBoard's
+    // match log)
+    char note[1024];
+    snprintf(note, sizeof note, "NO DATABASE at %s | %s", active.db_path.c_str(), str);
+    snprintf(str, 1024, "%s", note);
   }
+  const TB_RESULT after = tablebase.probe(game_board.get_position()); // the opponent is to move
+  if (after == TB_RESULT::WIN)
+    return CB_LOSS;
+  if (after == TB_RESULT::LOSS || (value >= TB_WIN_MAX_PLY && isEval(value)))
+    return CB_WIN;
   return CB_UNKNOWN;
 }
 
@@ -256,6 +399,10 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
   param1[0] = 0;
   param2[0] = 0;
   sscanf(str, "%s %s %s", command, param1, param2);
+  // the first command (CheckerBoard sends "name" right after it loads the DLL) starts the
+  // set-up in the background
+  if (!setup_done)
+    start_setup();
 // version from CMakeLists.txt (DARKHORSE_VERSION)
 #ifndef DARKHORSE_VERSION
 #define DARKHORSE_VERSION "1.1"
@@ -284,30 +431,35 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
 
   if (strcmp(command, "about") == 0) {
     ensure_book();
+    std::lock_guard<std::mutex> lock(cb_book_mutex); // cb_book_msg
     snprintf(reply, REPLY_MAX, "Created by Robin Messemer\n%s",
              cb_book_msg.c_str());
     return 1;
   }
 
+  // Settings go to the registry (CheckerBoard keeps no engine settings itself); the engine
+  // applies them in the background as soon as no search runs, at the latest at the next move
+  // (apply_config). "get" answers with the registry's value, i.e. what the next move uses.
   if (strcmp(command, "set") == 0) {
+    auto changed = []() {
+      config_dirty = true;
+      start_setup();
+    };
     if (strcmp(param1, "hashsize") == 0) {
-      const int numMBs = strtol(param2, &stopstring, 10);
-      TT.resize_in_mb(numMBs);
-      hash_size_in_mb = numMBs;
-      // saving the hash_size in the registry
-      Registry::set_hash_size(hash_size_in_mb);
-      engine_initialized = false;
+      Registry::set_hash_size(std::max(1, (int)strtol(param2, &stopstring, 10)));
+      changed();
       return 1;
     }
 
     // Engine -> Book in CheckerBoard: "set book N" (0..3)
     if (strcmp(param1, "book") == 0) {
-      cb_book_level = std::clamp((int)strtol(param2, &stopstring, 10), 0, 3);
-      Registry::set_book_level(cb_book_level);
-      if (cb_book_level > 0)
+      const int level = std::clamp((int)strtol(param2, &stopstring, 10), 0, 3);
+      Registry::set_book_level(level);
+      changed();
+      if (level > 0)
         ensure_book();
-      snprintf(reply, REPLY_MAX, "book level %d, %s", cb_book_level,
-               cb_book_msg.c_str());
+      std::lock_guard<std::mutex> lock(cb_book_mutex); // cb_book_msg
+      snprintf(reply, REPLY_MAX, "book level %d, %s", level, cb_book_msg.c_str());
       return 1;
     }
 
@@ -316,85 +468,65 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
     if (strcmp(param1, "searchthreads") == 0 ||
         strcmp(param1, "threads") == 0) {
       const int n = std::max(1, (int)strtol(param2, &stopstring, 10));
-      num_threads = n;
-      set_num_threads(num_threads); // never called during a search
-      Registry::set_threads(num_threads);
-      snprintf(reply, REPLY_MAX, "threads set to %d", num_threads);
+      Registry::set_threads(n);
+      changed();
+      snprintf(reply, REPLY_MAX, "threads set to %d", n);
       return 1;
     }
 
     // time management: 1 = save time on easy moves (CheckerBoard engine
     // matches return saved time on later moves), 0 = always use maxtime
     if (strcmp(param1, "tm") == 0) {
-      TM_ENABLED = (strtol(param2, &stopstring, 10) != 0) ? 1 : 0;
-      Registry::set_tm(TM_ENABLED);
-      snprintf(reply, REPLY_MAX, "time management %s",
-               TM_ENABLED ? "on" : "off");
+      const int tm = (strtol(param2, &stopstring, 10) != 0) ? 1 : 0;
+      Registry::set_tm(tm);
+      changed();
+      snprintf(reply, REPLY_MAX, "time management %s", tm ? "on" : "off");
       return 1;
     }
 
     if (strcmp(param1, "dbpath") == 0) {
-      char *p = strstr(str, "dbpath");
-      while (!isspace(*p))
+      // the rest of the command (the path may contain spaces); "set dbpath" without a path
+      // must not read past the end of the string
+      const char *p = strstr(str, "dbpath") + strlen("dbpath");
+      while (*p && isspace((unsigned char)*p))
         ++p;
-      while (isspace(*p))
-        ++p;
-      if (strcmp(p, db_path.c_str())) {
-        engine_initialized = false;
-        db_path = p;
-        // saving the db_path
-      }
-
-      Registry::set_db_path(db_path);
-      sprintf(reply, "dbpath set to %s", db_path.c_str());
+      std::string path = p;
+      while (!path.empty() && isspace((unsigned char)path.back()))
+        path.pop_back();
+      Registry::set_db_path(path);
+      changed();
+      snprintf(reply, REPLY_MAX, "dbpath set to %s", path.c_str());
       return 1;
     }
     if (strcmp(param1, "enable_wld") == 0) {
-      auto val = strtol(param2, &stopstring, 10);
-      if ((val != 0) != enable_wld) {
-        engine_initialized = false;
-        enable_wld = (val != 0);
-      }
-
-      Registry::set_enable_wld(enable_wld);
-
-      snprintf(reply, REPLY_MAX, "enable_wld set to %d", val);
+      const long val = strtol(param2, &stopstring, 10);
+      Registry::set_enable_wld(val != 0);
+      changed();
+      snprintf(reply, REPLY_MAX, "enable_wld set to %ld", val);
       return 1;
     }
     if (strcmp(param1, "max_dbpieces") == 0) {
-      auto val = strtol(param2, &stopstring, 10);
-      if (val != max_db_pieces) {
-        engine_initialized = false;
-        max_db_pieces = val;
-      }
-      // saving the number of db-pieces in the registry
-
-      Registry::set_max_db_pieces(max_db_pieces);
-      sprintf(reply, "max_dbpieces set to %d", max_db_pieces);
-
+      const int val = (int)strtol(param2, &stopstring, 10);
+      Registry::set_max_db_pieces(val);
+      changed();
+      snprintf(reply, REPLY_MAX, "max_dbpieces set to %d", val);
       return 1;
     }
 
     if (strcmp(param1, "dbmbytes") == 0) {
-      auto val = strtol(param2, &stopstring, 10);
-      if (val != db_size_in_mb) {
-        engine_initialized = false;
-        db_size_in_mb = val;
-      }
-      // setting the db_size
-
-      Registry::set_db_size(db_size_in_mb);
-
-      sprintf(reply, "dbmbytes set to %d", db_size_in_mb);
+      const int val = (int)strtol(param2, &stopstring, 10);
+      Registry::set_db_size(val);
+      changed();
+      snprintf(reply, REPLY_MAX, "dbmbytes set to %d", val);
       return 1;
     }
   }
   // GETTING ENGINE INFORMATION
   if (strcmp(command, "get") == 0) {
+    const EngineConfig c = read_config();
 
     if (strcmp(param1, "hashsize") == 0) {
-      hash_size_in_mb = Registry::get_hash_size().value_or(hash_size_in_mb);
-      snprintf(reply, REPLY_MAX, "%d", hash_size_in_mb);
+      snprintf(reply, REPLY_MAX, "%d", c.hash_mb);
       return 1;
     }
 
@@ -402,14 +534,12 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
     // "get searchthreads" (and shows "get cpus" next to it)
     if (strcmp(param1, "searchthreads") == 0 ||
         strcmp(param1, "threads") == 0) {
-      num_threads = Registry::get_threads().value_or(num_threads);
-      snprintf(reply, REPLY_MAX, "%d", num_threads);
+      snprintf(reply, REPLY_MAX, "%d", c.threads);
       return 1;
     }
 
     if (strcmp(param1, "book") == 0) {
-      cb_book_level = Registry::get_book_level().value_or(cb_book_level);
-      snprintf(reply, REPLY_MAX, "%d", cb_book_level);
+      snprintf(reply, REPLY_MAX, "%d", c.book_level);
       return 1;
     }
 
@@ -420,8 +550,7 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
     }
 
     if (strcmp(param1, "tm") == 0) {
-      TM_ENABLED = Registry::get_tm().value_or(TM_ENABLED);
-      snprintf(reply, REPLY_MAX, "%d", TM_ENABLED);
+      snprintf(reply, REPLY_MAX, "%d", c.tm);
       return 1;
     }
 
@@ -436,26 +565,22 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
     }
 
     if (strcmp(param1, "dbpath") == 0) {
-      db_path = Registry::get_db_path().value_or(db_path);
-      snprintf(reply, REPLY_MAX, "%s", db_path.c_str());
+      snprintf(reply, REPLY_MAX, "%s", c.db_path.c_str());
       return 1;
     }
 
     if (strcmp(param1, "enable_wld") == 0) {
-      enable_wld = Registry::use_wld_db();
-      snprintf(reply, REPLY_MAX, "%d", enable_wld);
+      snprintf(reply, REPLY_MAX, "%d", c.wld ? 1 : 0);
       return 1;
     }
 
     if (strcmp(param1, "max_dbpieces") == 0) {
-      max_db_pieces = Registry::get_max_db_pieces().value_or(max_db_pieces);
-      sprintf(reply, "%d", max_db_pieces);
+      snprintf(reply, REPLY_MAX, "%d", c.max_db_pieces);
       return 1;
     }
 
     if (strcmp(param1, "dbmbytes") == 0) {
-      db_size_in_mb = Registry::get_db_size().value_or(db_size_in_mb);
-      sprintf(reply, "%d", db_size_in_mb);
+      snprintf(reply, REPLY_MAX, "%d", c.db_mb);
       return 1;
     }
   }
