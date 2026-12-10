@@ -112,6 +112,9 @@ add_executable(MainEngine-avx512 ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEng
 target_compile_options(MainEngine-avx512 PRIVATE ${AVX512_FLAGS})
 target_compile_definitions(MainEngine-avx512 PUBLIC "USEDB")
 set_target_properties(MainEngine-avx512 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DH_BIN_DIR}")
+# "Engines" builds the three engine variants (AVX2, AVX-VNNI, AVX-512), as "Dark" builds the three
+# CheckerBoard DLLs; "MainEngine" alone is the AVX2 build
+add_custom_target(Engines DEPENDS MainEngine MainEngine-vnni MainEngine-avx512)
 # Bucket-scheme experiments (compile time, see Position::bucket_index): AVX-512 builds
 # whose value net (-vbN) or policy net (-pbN) has N buckets: 1 (none), 12 (piece count),
 # 32 (piece bands x kings), 36 (piece count x material); scheme IDs 2561 (F: B x phase,
