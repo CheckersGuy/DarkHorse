@@ -120,6 +120,9 @@ void set_book_level(int val) { reg_set_int("DarkHorse_book_level", val); }
 void set_db_path(std::string path) {
   reg_set_string("DarkHorse_db_path", path.c_str());
 }
+void set_book_file(std::string path) {
+  reg_set_string("DarkHorse_book_file", path.c_str());
+}
 
 std::optional<int> get_db_size() {
   int value;
@@ -180,6 +183,14 @@ std::optional<std::string> get_db_path() {
   // room for any path CheckerBoard can send ("set dbpath ..." is at most 255 characters)
   char data[1024] = {0};
   if (reg_get_string("DarkHorse_db_path", data, sizeof data - 1) == 0) {
+    return std::make_optional(std::string(data));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> get_book_file() {
+  char data[1024] = {0};
+  if (reg_get_string("DarkHorse_book_file", data, sizeof data - 1) == 0) {
     return std::make_optional(std::string(data));
   }
   return std::nullopt;

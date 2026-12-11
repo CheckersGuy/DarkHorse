@@ -11,10 +11,12 @@
 #include <mutex>
 #include <sstream>
 
-// Opening book: DarkHorse.book next to the DLL (a separate download, made by
-// Training/BookGen), used at CheckerBoard's book level (Engine -> Book:
-// "set book N", 0 = off, 1 = all kinds of moves, 2 = good moves, 3 = best
-// moves)
+// Opening book: the file chosen in CheckerBoard's Engine -> Options -> More Options
+// ("set bookfile PATH", kept in the registry), else DarkHorse.odb next to the DLL (.odb: the
+// extension CheckerBoard's file selector shows; DarkHorse.book, the name of 1.1, is still
+// found) - a separate download, made by Training/BookGen; used at CheckerBoard's book level
+// (Engine -> Book: "set book N", 0 = off, 1 = all kinds of moves, 2 = good moves,
+// 3 = best moves). cb_book is read and (re)loaded only under cb_book_mutex.
 static book::Book cb_book;
 static std::mutex cb_book_mutex; // ensure_book: from getmove and from enginecommand
 static bool cb_book_tried = false;
@@ -33,18 +35,37 @@ static std::string dll_directory() {
   return slash == std::string::npos ? "" : path.substr(0, slash + 1);
 }
 
-static void ensure_book() {
-  std::lock_guard<std::mutex> lock(cb_book_mutex);
+// the book file in use: the one set with "set bookfile", else DarkHorse.odb next to the DLL
+// (DarkHorse.book if only that exists)
+static std::string book_path() {
+  const auto file = Registry::get_book_file();
+  if (file && !file->empty())
+    return *file;
+  const std::string dir = dll_directory();
+  const std::string odb = dir + "DarkHorse.odb", old_name = dir + "DarkHorse.book";
+  if (GetFileAttributesA(odb.c_str()) == INVALID_FILE_ATTRIBUTES &&
+      GetFileAttributesA(old_name.c_str()) != INVALID_FILE_ATTRIBUTES)
+    return old_name;
+  return odb;
+}
+
+// loads the book once (again after "set bookfile"); the caller holds cb_book_mutex
+static void ensure_book_locked() {
   if (cb_book_tried)
     return;
   cb_book_tried = true;
-  const std::string path = dll_directory() + "DarkHorse.book";
+  const std::string path = book_path();
   std::string err;
   if (cb_book.load(path, &err))
     cb_book_msg =
         "book: " + std::to_string(cb_book.size()) + " positions (" + path + ")";
   else
     cb_book_msg = "no book (" + err + ")";
+}
+
+static void ensure_book() {
+  std::lock_guard<std::mutex> lock(cb_book_mutex);
+  ensure_book_locked();
 }
 Board game_board;
 
@@ -326,7 +347,8 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
   // weaker (SPRT 2026-12-10: level 3, 20 ms, 11-man and 3-move ballots, -3.9 +- 3.5)
   std::vector<Move> book_moves;
   if (active.book_level > 0) {
-    ensure_book();
+    std::lock_guard<std::mutex> lock(cb_book_mutex); // "set bookfile" may reload it
+    ensure_book_locked();
     book_moves = cb_book.candidates(game_board.get_position(), active.book_level);
     if (book_moves.size() == 1)
       bm = book_moves.front();
@@ -505,6 +527,24 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
       snprintf(reply, REPLY_MAX, "dbpath set to %s", path.c_str());
       return 1;
     }
+    if (strcmp(param1, "bookfile") == 0) {
+      // the rest of the command (the path may contain spaces, CheckerBoard may quote it);
+      // an empty path means the default (DarkHorse.odb next to the DLL). Loaded at the next use.
+      const char *p = strstr(str, "bookfile") + strlen("bookfile");
+      while (*p && isspace((unsigned char)*p))
+        ++p;
+      std::string path = p;
+      while (!path.empty() && isspace((unsigned char)path.back()))
+        path.pop_back();
+      if (path.size() >= 2 && path.front() == '"' && path.back() == '"')
+        path = path.substr(1, path.size() - 2);
+      Registry::set_book_file(path);
+      std::lock_guard<std::mutex> lock(cb_book_mutex);
+      cb_book_tried = false;
+      cb_book_msg = "book not loaded yet";
+      snprintf(reply, REPLY_MAX, "bookfile set to %s", book_path().c_str());
+      return 1;
+    }
     if (strcmp(param1, "enable_wld") == 0) {
       const long val = strtol(param2, &stopstring, 10);
       Registry::set_enable_wld(val != 0);
@@ -547,6 +587,11 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
 
     if (strcmp(param1, "book") == 0) {
       snprintf(reply, REPLY_MAX, "%d", c.book_level);
+      return 1;
+    }
+
+    if (strcmp(param1, "bookfile") == 0) { // the file in use (shown in More Options)
+      snprintf(reply, REPLY_MAX, "%s", book_path().c_str());
       return 1;
     }
 

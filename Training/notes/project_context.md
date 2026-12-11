@@ -138,6 +138,11 @@ training data and nets. Detailed history, SPRT results and all decisions:
   losses were win+loss pairs (the same colour won both games, e.g. #1313/#1390/#1391 = Gilbert's hardest);
   only #1505 was a lost pair. Thinking time per searched move: DarkHorse 0.120 s, Kingsrow 0.110 s (Kingsrow
   spends unevenly: 1,176 moves > 0.2 s vs 292).
+- **Owner's CheckerBoard match vs Cake 1.89f** (same DLL and settings as the Kingsrow match: AVX-512, 100 ms, 11-man
+  ballots, both colours), complete set (match 1, 4,504 games, ballot 520's second game unknown): **+310 -9 =4,185,
+  +23.3 Elo** (95 % +20.7..+25.8, penta [0 4 1945 301 2]). Losses: #107, #188, #782, #866, #1143 (win+loss pairs),
+  #1398, #1463, #1859, #1923 (lost pairs, loss+draw). A second round (2,446 games) gave the same, +23.8.
+  #188 was also lost against Kingsrow.
 - **Loss analysis** (#114, #188, #914, DarkHorse White; reference = the current engine 60 s x 4 threads,
   multi-PV, 9-piece database, plus 30 s single-line searches to depth 49-55): each game was lost by ONE early
   move (White's 1st / 2nd / 4th, 20-21 pieces) in a position with a single holding move: #114 26x19 (ref -345)
@@ -626,6 +631,15 @@ glibc 2.39 (Ubuntu 24.04).
   level 3, vs the same engine without a book, TB search + adjudication): random book move, 20 ms, ballots_cb
   **H0 -3.9 +- 3.5** (1,623 games); filter, 20 ms, ballots_cb +0.8 +- 1.6 (4,953 games, stopped); filter, 50 ms,
   ballots11_cb +0.8 +- 0.8 (12,152 games, penta [0 95 5854 123 0], stopped): no clear gain at this size.
+  **Book file selector (2026-12-11, after the 1.1 release; not in 1.1):** the DLL answers CheckerBoard's
+  "set bookfile PATH" / "get bookfile" (Engine -> Options -> More Options, file selector as for Kingsrow; path in
+  the registry as DarkHorse_book_file, may contain spaces or quotes; empty = the default again). Default file
+  (owner): **DarkHorse.odb** next to the DLL (the extension CheckerBoard's selector shows), DarkHorse.book (the 1.1
+  name) if only that exists; book downloads from now on are named DarkHorse.odb;
+  the book is reloaded at its next use, and getmove reads it under cb_book_mutex. Why: users did not get the 1.1
+  book loaded (attached as DarkHorse_tiny.dhbook, the DLL only looked for DarkHorse.book). CheckerBoard's dialog
+  filters *.odb. Tested with a DH_TEST_REGISTRY DLL (harness): default path, path with spaces, quoted path,
+  missing file ("no book (... cannot open)"), reset to the default.
   Start files: `Positions/ballots_cb.book` (174 3-move ballots + the 2,253 drawn 11-man ballots = CheckerBoard's
   sets), `ballots11_cb.book` (the 2,253 only). Book size ~49 bytes per position; the run makes ~6,100 positions
   per hour (15 workers); each further ply after the ballot costs ~2.1x the positions of the last.
