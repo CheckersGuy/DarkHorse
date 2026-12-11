@@ -247,7 +247,7 @@ if(WIN32)
   # DarkHorse-<version>-avx2.dll, -vnni.dll (AVX-VNNI, see MainEngine-vnni) and
   # -avx512.dll (see MainEngine-avx512). The version is also the one CheckerBoard
   # shows ("name").
-  set(DARKHORSE_VERSION "1.1")
+  set(DARKHORSE_VERSION "1.1.1")
   foreach(variant avx2 vnni avx512)
     add_library(Dark-${variant} SHARED ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/CheckerBoard.cpp ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/CheckerBoard.h ${CHeaders} ${CSources})
     target_compile_definitions(Dark-${variant} PUBLIC "CHECKERBOARD" "DARKHORSE_VERSION=\"${DARKHORSE_VERSION}\"")

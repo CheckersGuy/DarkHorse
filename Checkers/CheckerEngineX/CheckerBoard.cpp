@@ -434,7 +434,7 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
     start_setup();
 // version from CMakeLists.txt (DARKHORSE_VERSION)
 #ifndef DARKHORSE_VERSION
-#define DARKHORSE_VERSION "1.1"
+#define DARKHORSE_VERSION "1.1.1"
 #endif
 #if defined(__AVX512BW__)
   if (strcmp(command, "name") == 0) {

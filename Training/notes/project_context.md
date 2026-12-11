@@ -125,8 +125,10 @@ training data and nets. Detailed history, SPRT results and all decisions:
 
 ## Kingsrow match, loss analysis, time odds on the ballots (2026-12-10)
 
-- **Next public release = 1.1** (the last public one was 1.0, owner): DARKHORSE_VERSION stays "1.1". The opening
-  book is a separate download (not finished; the DLL's default book level is 0).
+- **Releases:** 1.1 public on 2026-12-10 (tag ReleaseV1.1, three DLLs + the tiny book). **1.1.1** (2026-12-11,
+  DARKHORSE_VERSION "1.1.1"): bug-fix release, only the book file handling (CheckerBoard's file selector,
+  default DarkHorse.odb; the 1.1 DLLs only found DarkHorse.book and users missed it); play and bench unchanged
+  (dll_bench 1842465 on all three PGO DLLs). The DLL's default book level stays 0.
 - **Owner's CheckerBoard match vs Kingsrow 1.21** (DLL = review + PGO AVX-512 build, 100 ms per move with
   CheckerBoard's bank clock, 11-man ballots, both colours), complete set (match 1, 4,506 games = every ballot
   twice): **+173 -13 =4,320, +12.3 Elo** (95 % +10.5..+14.2, penta by ballot pair [0 2 2089 162 0]; DarkHorse
