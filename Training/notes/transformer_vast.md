@@ -661,6 +661,19 @@ tablebases) and speaks MainEngine's match protocol, so `Train --match` plays it 
     2-7 pieces against the Linux engine with the same database: 0 wrong (loss claimed in all 76 lost database
     positions, 165 win claims; 6-against-1 positions are not in the database: no claim).
 
+  - **Analysis mode fixed (2026-12-14, owner's report: status line frozen, no sign of a search):** CheckerBoard's
+    infinite level passes maxtime 8,600,000 s (its time_table, LEVELINFINITE; analysis = state OBSERVEGAME, one
+    getmove per position, stopped with *playnow, the status bar shows the str buffer on a 10 Hz timer). 8.5e9 ms
+    overflowed the int search time to a negative value: the search ended after one GPU call (8 evaluations) and
+    nothing called again. Now capped at INT_MAX ms (24.8 days). Also new: while the first getmove waits for the
+    set-up the status line says "setting up (GPU, net check, database) ..."; a search that ends because the search
+    memory is full says "search memory full (raise the hash size)" (512 MB default = ~1.2M nodes, ~2 min of
+    analysis at ~11k evaluations/s). Tested with a harness that runs getmove on a thread like CheckerBoard and
+    samples the buffer every 500 ms: infinite level searched until play now (stopped 30 ms after it, 20 status
+    changes in 15 s); 1 s and 5 s searches on time; two games against a random mover, 0 illegal moves.
+    The alpha-beta DLL has the same overflow (`uint32_t time_to_use = static_cast<int>(...)`) but works by
+    accident there (the wrapped value becomes 2^31 ms in the unsigned variable).
+
 ## Label depth, value labels, second pass (2026-12-13)
 
 Files: `Training/experiments/2026-12-13/` (label_depth_probe.py, best_child_check.py + .log, run_*.sh, oracle/),
@@ -1425,3 +1438,8 @@ SPOT_GPUS=1 PYTHON=/venv/main/bin/python scripts/spot_train.sh tf8x512_4b \
   differed. NOT tested: NCCL on real GPUs (one GPU here), the speed. Expected efficiency on two 5090s without
   NVLink: ~80-90 % (27M fp32 gradients = 109 MB per step, ~5-9 ms over PCIe against ~49 ms of compute per GPU,
   plus ~1-2 ms for the batch broadcast); measure on the first rental (10 min each, 1 GPU and 2 GPUs).
+- **Decision (owner, 2026-12-14): the 4B run uses a single 5090** (no multi-GPU machines). Why: the labelling
+  limits the pace until ~6 January (one 5090 trains a billion in ~13 h, a new billion comes every ~5.6 days);
+  without P2P on GeForce cards the gradient exchange goes through the host; 8 x 5090 at batch 2,048 would give
+  each GPU 256 rows (estimated 40-60 % efficiency, ~2x the cost per position). The multi-GPU code stays
+  (SPOT_GPUS), untested on real GPUs.

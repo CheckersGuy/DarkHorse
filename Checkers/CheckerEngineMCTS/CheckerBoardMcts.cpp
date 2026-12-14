@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -455,7 +456,10 @@ int getmove_locked(int board[8][8], int color, double maxtime, char str[1024], i
   // CheckerBoard's clock runs from the call: what the set-up took comes off this move's search time
   const double used_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - entry_time).count();
-  const int time_ms = static_cast<int>(std::max(1.0, std::round(maxtime * 1000.0 * 0.985 - used_ms)));
+  // (capped: CheckerBoard's "infinite" level is maxtime 8,600,000 s, 8.5e9 ms, which does not fit an int; the
+  // overflow gave a negative time and analysis stopped after the first GPU call. INT_MAX ms = 24.8 days)
+  const double want_ms = std::max(1.0, std::round(maxtime * 1000.0 * 0.985 - used_ms));
+  const int time_ms = want_ms >= static_cast<double>(INT_MAX) ? INT_MAX : static_cast<int>(want_ms);
   mcts.params.stop = playnow;
   MctsResult r;
   try {
@@ -486,6 +490,12 @@ int getmove_locked(int board[8][8], int color, double maxtime, char str[1024], i
     std::snprintf(str, 1024, "DarkHorse-MCTS: no legal move");
     return CB_LOSS;
   }
+  // a search that ended because the search memory (hashsize) was full, e.g. a long analysis: said in the
+  // status line that stays after the search (otherwise it looks like the engine just stopped)
+  const uint64_t max_nodes = mcts.params.max_nodes;
+  const bool stopped = playnow && *static_cast<const volatile int *>(playnow);
+  if (max_nodes && r.nodes + 1 >= max_nodes && !stopped && r.seconds * 1000.0 < 0.9 * time_ms)
+    note += "search memory full (raise the hash size) | ";
   mcts.play(r.best);
   board_from_position(mcts.position(), board);
   status_line(str, r, note);
@@ -512,6 +522,10 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime, cha
   (void)moreinfo;
   (void)move;
   const auto entry_time = std::chrono::steady_clock::now();
+  // the set-up (first call: GPU, the net's self-check, database) holds engine_mutex for a few seconds: say so,
+  // CheckerBoard shows this buffer while getmove runs
+  if (!setup_done)
+    std::snprintf(str, 1024, "DarkHorse-MCTS: setting up (GPU, net check, database) ...");
   std::lock_guard<std::mutex> lock(engine_mutex);
   try {
     return getmove_locked(board, color, maxtime, str, playnow, info, entry_time);
