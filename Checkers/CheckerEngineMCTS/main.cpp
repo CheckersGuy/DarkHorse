@@ -33,7 +33,8 @@ static void print_help() {
                             head (the export then writes NAME.value); default:
                             Training/Networks/mcts/default.pt (a link to the net of choice)
   --q8 0|1                  1: the own back end computes the four big matrix products of every block with int8
-                            operands from NAME.q8 (Training/scripts/export_q8.py); default 0 (fp16)
+                            operands from NAME.q8 (Training/scripts/export_q8.py); default 1 when NAME.q8 is
+                            next to the net (and --backend is auto or own), else 0 (fp16)
   --backend auto|torch|trt|own
                             auto (default): TensorRT on a GPU when NAME.onnx is there and the engine was built
                             with TensorRT, else the engine's own CUDA kernels when NAME.dht is there, else
@@ -317,7 +318,13 @@ int main(int argl, const char **argc) {
     net_options.precision = parser.as<std::string>("precision");
   if (parser.has_option("backend"))
     net_options.backend = parser.as<std::string>("backend");
-  net_options.q8 = parser.has_option("q8") && parser.as<int>("q8") != 0;
+  // int8 by default (owner, 2026-12-14): ~1.19x the evaluations at batch 16, play equal to fp16 at equal
+  // evaluations; in the Windows DLL the fp16 path also froze the desktop in long analyses, int8 did not
+  if (parser.has_option("q8"))
+    net_options.q8 = parser.as<int>("q8") != 0;
+  else
+    net_options.q8 = (net_options.backend == "auto" || net_options.backend == "own") &&
+                     std::filesystem::exists(std::filesystem::path(net_options.file).replace_extension(".q8"));
   if (net_options.q8 && net_options.backend == "auto")
     net_options.backend = "own";
   net_options.max_batch = params.batch + (parser.has_option("headroom") ? std::max(0, parser.as<int>("headroom"))

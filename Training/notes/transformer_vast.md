@@ -683,6 +683,19 @@ tablebases) and speaks MainEngine's match protocol, so `Train --match` plays it 
     Batch 32 test (owner: later): equal-time proxy = agreement with a long search's move for batch 16 at E, 16 at
     1.19 E and 32 at 1.19 E evaluations, plus the evaluations/s of both sizes in the real search.
 
+  - **Desktop freeze with the fp16 path (2026-12-14):** CheckerBoard analysis (and the harness, without CheckerBoard)
+    froze the whole Windows desktop incl. the mouse for 35-75 s after a few seconds of continuous fp16 search (GPU at
+    198 W of 200, 91-95 % load); once the driver logged "nvlddmkm 13: Graphics FECS Exception". Not memory (6-7 GB
+    free), not CheckerBoard. NOTE: CheckerBoard loads engines from `C:\Program Files (x86)\CheckerBoard\engines`,
+    not from the owner's DarkHorse folder; all freezes were with fp16 DLLs. Tests (30 s fp16 analyses, harness, a
+    GPU logger whose stalls matched the owner's screen exactly): cooperative launch (cuLaunchCooperativeKernel)
+    froze; host breaks before launches: 0.3 ms before every 4th froze, 1 ms before every 8th / 0.1 ms / 0.2 ms
+    before every launch stuttered (stalls 2-18 s), 0.3 ms before every launch smooth (-22 % evaluations). The
+    int8 DLL without breaks: smooth in 30 s and 60 s runs, 150-170 W, 10.1k evaluations/s (fp16 9.8k). Decision
+    (owner): int8 is the default (DLL: DH_MCTS_INT8 ON; Linux engine: --q8 defaults to 1 when NAME.q8 is next to
+    the net, --q8 0 = fp16; 2 s search 12.9k vs 11.3k evaluations/s). The test switches were removed again.
+    Matches at 100 ms never froze (the GPU idles between moves).
+
 ## Label depth, value labels, second pass (2026-12-13)
 
 Files: `Training/experiments/2026-12-13/` (label_depth_probe.py, best_child_check.py + .log, run_*.sh, oracle/),
