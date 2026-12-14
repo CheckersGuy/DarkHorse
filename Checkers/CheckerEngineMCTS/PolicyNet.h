@@ -42,6 +42,9 @@ struct PolicyNetOptions {
   // in the binary (the CheckerBoard DLL); `file` is then only a name for messages
   const unsigned char *weights = nullptr;
   size_t weights_size = 0;
+  // ... and with q8, the int8 operands (the content of NAME.q8) from memory as well
+  const unsigned char *q8_data = nullptr;
+  size_t q8_size = 0;
   // TensorRT: CUDA graphs per batch size (see PolicyNetTrt.h); checked at load time against normal calls
   // (identical logits for every batch size up to max_batch), else switched off with a warning
   bool cuda_graphs = true;

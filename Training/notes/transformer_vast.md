@@ -674,6 +674,15 @@ tablebases) and speaks MainEngine's match protocol, so `Train --match` plays it 
     The alpha-beta DLL has the same overflow (`uint32_t time_to_use = static_cast<int>(...)`) but works by
     accident there (the wrapped value becomes 2^31 ms in the unsigned variable).
 
+  - **int8 in the DLL (2026-12-14, owner):** NAME.q8 next to DH_MCTS_NET is embedded (CMake option DH_MCTS_INT8,
+    default ON; OFF = fp16 only) and used for the big products (`TfWeights::load_q8` from memory). DLL 57 -> 83 MB.
+    About text: "int8 products", self-check 0.1173 / 0.01026 as on Linux. Windows, 10 s analyses with the
+    relabelling on all cores: 10.9k -> 11.3k evaluations/s (start position), 11.8k -> 12.5k (middlegame), i.e.
+    +4..6 % (kernel alone +19 % at batch 16; on an idle machine not measured). 2 games vs a random mover, 0
+    illegal moves. Installed in the owner's folder (fp16 DLL kept as DarkHorse-MCTS-0.1.dll.bak_fp16).
+    Batch 32 test (owner: later): equal-time proxy = agreement with a long search's move for batch 16 at E, 16 at
+    1.19 E and 32 at 1.19 E evaluations, plus the evaluations/s of both sizes in the real search.
+
 ## Label depth, value labels, second pass (2026-12-13)
 
 Files: `Training/experiments/2026-12-13/` (label_depth_probe.py, best_child_check.py + .log, run_*.sh, oracle/),

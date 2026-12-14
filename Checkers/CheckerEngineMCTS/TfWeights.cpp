@@ -93,12 +93,24 @@ bool TfWeights::load_q8(const std::string &path, std::string *error) {
   std::vector<unsigned char> data(static_cast<size_t>(std::max<std::streamoff>(size, 0)));
   in.seekg(0);
   in.read(reinterpret_cast<char *>(data.data()), size);
-  uint32_t head[8];
-  if (!in || data.size() < sizeof(head) + 8) {
+  if (!in) {
     *error = "cannot read " + path;
     return false;
   }
-  std::memcpy(head, data.data(), sizeof(head));
+  return load_q8(data.data(), data.size(), path, error);
+}
+
+bool TfWeights::load_q8(const unsigned char *data, size_t size, const std::string &path, std::string *error) {
+  std::string dummy;
+  if (!error)
+    error = &dummy;
+  q8.clear();
+  uint32_t head[8];
+  if (!data || size < sizeof(head) + 8) {
+    *error = "cannot read " + path + " (too short)";
+    return false;
+  }
+  std::memcpy(head, data, sizeof(head));
   if (head[0] != 0x38514844u || head[1] != 1 || head[5] != 4) {
     *error = path + " is not an int8 operand file of this engine (magic / version)";
     return false;
@@ -107,7 +119,7 @@ bool TfWeights::load_q8(const std::string &path, std::string *error) {
     *error = path + " belongs to a net of another size";
     return false;
   }
-  const size_t end = data.size() - 8, d = static_cast<size_t>(cfg.dim), f = static_cast<size_t>(cfg.ffw());
+  const size_t end = size - 8, d = static_cast<size_t>(cfg.dim), f = static_cast<size_t>(cfg.ffw());
   const size_t ks[4] = {d, d, d, f}, ns[4] = {3 * d, d, f, d};
   size_t pos = sizeof(head);
   std::vector<TfQSite> sites(static_cast<size_t>(cfg.layers) * 4);
@@ -147,7 +159,7 @@ bool TfWeights::load_q8(const std::string &path, std::string *error) {
   }
   uint64_t stored;
   std::memcpy(&stored, &data[end], 8);
-  if (pos != end || stored != checksum(data.data(), end)) {
+  if (pos != end || stored != checksum(data, end)) {
     *error = path + ": size or checksum mismatch (damaged file)";
     return false;
   }

@@ -50,11 +50,12 @@ struct OwnNet {
       return false;
     value_head = weights.cfg.value_head != 0;
     if (o.q8) {
-      if (o.weights) {
-        *problem = "int8 operands (--q8) are read from a file; weights from memory have none";
+      if (o.weights && !o.q8_data) {
+        *problem = "int8 operands (--q8): weights from memory need theirs from memory too";
         return false;
       }
-      if (!weights.load_q8(std::filesystem::path(dht).replace_extension(".q8").string(), problem))
+      if (!(o.q8_data ? weights.load_q8(o.q8_data, o.q8_size, std::filesystem::path(dht).replace_extension(".q8").string(), problem)
+                      : weights.load_q8(std::filesystem::path(dht).replace_extension(".q8").string(), problem)))
         return false;
     }
     q8 = !weights.q8.empty();

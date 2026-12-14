@@ -50,6 +50,10 @@
 
 // the net's weights, embedded (the file is chosen in CMakeLists.txt: DH_MCTS_NET)
 INCBIN(dh_mcts_weights, DH_MCTS_EMBED_NET);
+#ifdef DH_MCTS_EMBED_Q8
+// the int8 operands of the four big products per block (NAME.q8 of export_q8.py; CMake: DH_MCTS_Q8)
+INCBIN(dh_mcts_q8, DH_MCTS_EMBED_Q8);
+#endif
 
 #define CB_WHITE 1
 #define CB_BLACK 2
@@ -245,6 +249,11 @@ void load_engine() {
   o.backend = "own";
   o.weights = gdh_mcts_weightsData;
   o.weights_size = gdh_mcts_weightsSize;
+#ifdef DH_MCTS_EMBED_Q8
+  o.q8 = true; // ~1.19x the evaluations at batch 16 (3060 Ti); play equal to fp16 at equal evaluations
+  o.q8_data = gdh_mcts_q8Data;
+  o.q8_size = gdh_mcts_q8Size;
+#endif
   o.max_batch = MctsParams().batch + BATCH_HEADROOM;
   o.check_tokens = mcts_check_positions(256);
   std::string error;

@@ -59,6 +59,8 @@ struct TfWeights {
   std::vector<TfQSite> q8c;
   std::string q8_file;
   bool load_q8(const std::string &path, std::string *error); // after load(); sizes must match the net
+  // the same from memory (the content of a NAME.q8 file, e.g. embedded in the CheckerBoard DLL); name: for messages
+  bool load_q8(const unsigned char *data, size_t size, const std::string &name, std::string *error);
 
   bool load(const std::string &path, std::string *error);
   // the same from memory (a weights file embedded in the binary); name: for messages and `file`

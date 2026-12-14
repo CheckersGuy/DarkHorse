@@ -99,6 +99,14 @@ if (WIN32)
     message(FATAL_ERROR "DH_MCTS: no weights file ${DH_MCTS_NET} for the CheckerBoard DLL (-DDH_MCTS_NET=NAME.dht)")
   endif()
   get_filename_component(DH_MCTS_NET_NAME "${DH_MCTS_NET}" NAME_WE)
+  # int8 operands (NAME.q8 next to NAME.dht, export_q8.py): embedded and used for the four big products of
+  # every block; -DDH_MCTS_INT8=OFF = fp16 only (a smaller DLL)
+  option(DH_MCTS_INT8 "MCTS DLL: embed NAME.q8 and compute the big products with int8 operands" ON)
+  get_filename_component(DH_MCTS_NET_DIR "${DH_MCTS_NET}" DIRECTORY)
+  set(DH_MCTS_Q8 "${DH_MCTS_NET_DIR}/${DH_MCTS_NET_NAME}.q8")
+  if (DH_MCTS_INT8 AND NOT EXISTS "${DH_MCTS_Q8}")
+    message(FATAL_ERROR "DH_MCTS: no int8 file ${DH_MCTS_Q8} next to the weights (export_q8.py), or -DDH_MCTS_INT8=OFF")
+  endif()
   option(DH_TEST_REGISTRY "MCTS DLL: test build, settings in memory only" OFF)
   add_library(DarkMCTS SHARED ${MCTS_DIR}/CheckerBoardMcts.cpp ${MCTS_CORE})
   target_include_directories(DarkMCTS PRIVATE ${MCTS_DIR})
@@ -109,9 +117,15 @@ if (WIN32)
     target_compile_definitions(DarkMCTS PRIVATE DH_TEST_REGISTRY)
     set(DH_MCTS_DLL_NAME "${DH_MCTS_DLL_NAME}-test")
   endif()
-  set_source_files_properties(${MCTS_DIR}/CheckerBoardMcts.cpp PROPERTIES
-    COMPILE_DEFINITIONS "DH_MCTS_EMBED_NET=\"${DH_MCTS_NET}\""
-    OBJECT_DEPENDS "${DH_MCTS_NET}")
+  if (DH_MCTS_INT8)
+    set_source_files_properties(${MCTS_DIR}/CheckerBoardMcts.cpp PROPERTIES
+      COMPILE_DEFINITIONS "DH_MCTS_EMBED_NET=\"${DH_MCTS_NET}\";DH_MCTS_EMBED_Q8=\"${DH_MCTS_Q8}\""
+      OBJECT_DEPENDS "${DH_MCTS_NET};${DH_MCTS_Q8}")
+  else()
+    set_source_files_properties(${MCTS_DIR}/CheckerBoardMcts.cpp PROPERTIES
+      COMPILE_DEFINITIONS "DH_MCTS_EMBED_NET=\"${DH_MCTS_NET}\""
+      OBJECT_DEPENDS "${DH_MCTS_NET}")
+  endif()
   set_target_properties(DarkMCTS PROPERTIES PREFIX "" OUTPUT_NAME "${DH_MCTS_DLL_NAME}"
     RUNTIME_OUTPUT_DIRECTORY "${DH_BIN_DIR}")
   target_link_libraries(DarkMCTS PRIVATE dh_tf ${MCTS_ENGINE_X}/egdb64.lib ${WIN32_STATIC_PTHREAD} advapi32)
