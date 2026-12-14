@@ -200,6 +200,8 @@ static void log_eval(Position pos, Value eval) {
   std::fwrite(buf, 1, sizeof(buf), eval_log_file);
 }
 
+int MATERIAL_EVAL_KING = 0;
+
 template <typename NetFn, typename MlhFn>
 static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn) {
   const auto piece_count = pos.piece_count();
@@ -234,6 +236,13 @@ static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn) {
     return tb_value;
   }
 
+  if (MATERIAL_EVAL_KING) {
+    const uint32_t own = pos.color == BLACK ? pos.BP : pos.WP, opp = pos.color == BLACK ? pos.WP : pos.BP;
+    const auto side = [&](uint32_t b) {
+      return 100 * Bits::pop_count(b & ~pos.K) + MATERIAL_EVAL_KING * Bits::pop_count(b & pos.K);
+    };
+    return static_cast<Value>(std::clamp<int>(side(own) - side(opp), -MAX_EVAL, MAX_EVAL));
+  }
   eval = net_fn(pos, ply);
   if (eval_log_rate)
     log_eval(pos, eval);
@@ -861,6 +870,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
                    Bits::pop_count(pawns_captured) * 10);
     }
 
+    if (MATERIAL_EVAL_KING)
+      return 0; // material-only test opponent: no policy net
     if (!computed) {
       // logits of the listed (legal) moves only
       if constexpr (DH_POLICY_RES == 0)

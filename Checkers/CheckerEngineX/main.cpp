@@ -228,6 +228,19 @@ MODES
                             with an empty TT; prints total nodes (version
                             signature), time and nps. With --position FEN:
                             search that position (default depth 27)
+  --material_eval K         test opponent: evaluation = material only (man 100,
+                            king K; 1 = 130) and no policy net (quiet moves
+                            unordered, no LMP); default off
+  --expand                  band expansion: reads FENs, follows every move within
+                            --expand_window W (100) of the best (--expand_nodes N
+                            = 1000 per move) while >= --expand_min_pieces P (17)
+                            pieces; prints "q FEN" (quiet positions reached) and
+                            "r FEN" (quiet children outside the window), then
+                            "done N"; --expand_max_abs 400 (decided: not
+                            expanded), --expand_max_positions 20000000,
+                            --expand_max_ply 80 (from the input position),
+                            --expand_kings 0 (positions with a king are printed,
+                            not expanded)
   --eval-loop               rescoring: reads one FEN per line from stdin,
                             prints the root value (see RESCORING)
   --perft D                 move-generator check: leaf count at depth D (start
@@ -969,6 +982,8 @@ int main(int argl, const char **argc) {
     hash_size = 128;
   }
 
+  if (parser.has_option("material_eval")) // test opponent: material only, no policy net
+    MATERIAL_EVAL_KING = parser.as<int>("material_eval") ? (parser.as<int>("material_eval") == 1 ? 130 : parser.as<int>("material_eval")) : 0;
   if (parser.has_option("policy_only"))
     g_policy_only = parser.as<int>("policy_only") != 0;
 
@@ -1098,6 +1113,91 @@ int main(int argl, const char **argc) {
             << m.captures << " " << q;
       }
       std::cout << out.str() << std::endl;
+    }
+    return 0;
+  }
+
+  // Band expansion (--expand, training data for full boards): reads one FEN per line from stdin and
+  // follows every move within --expand_window W of the best move (each move scored by a search of
+  // --expand_nodes N nodes; a single legal move is followed without a search) while the position has
+  // at least --expand_min_pieces P pieces. Prints "q FEN" for every quiet position reached (side to
+  // move has no capture) and "r FEN" for every quiet child of a quiet position that lies outside the
+  // window (one bad move away; not expanded). A position whose best move scores beyond
+  // +-expand_max_abs is printed but not expanded (a decided game). Positions are expanded once per
+  // process (--expand_max_positions caps that set; "capped" is printed when it is full). "done" ends
+  // the answer to a line; "terminate" ends the process.
+  if (parser.has_option("expand")) {
+    const auto opt = [&](const char *k, long long d) {
+      return parser.has_option(k) ? std::stoll(parser.as<std::string>(k)) : d;
+    };
+    const Value window = static_cast<Value>(opt("expand_window", 100));
+    const size_t nodes = static_cast<size_t>(opt("expand_nodes", 1000));
+    const int min_pieces = static_cast<int>(opt("expand_min_pieces", 17));
+    const Value max_abs = static_cast<Value>(opt("expand_max_abs", 400));
+    const size_t max_positions = static_cast<size_t>(opt("expand_max_positions", 20000000));
+    TT.resize_in_mb(static_cast<int>(opt("expand_hash", 16)));
+    const int max_ply = static_cast<int>(opt("expand_max_ply", 80));
+    // positions with a king are printed but not expanded (default): king moves are reversible, so
+    // king shuffles would make the set endless; with men only every line ends
+    const bool expand_kings = opt("expand_kings", 0) != 0;
+    std::unordered_set<Position> seen, refut;
+    bool capped = false;
+    // a work list instead of recursion: lines can run hundreds of plies (quiet king moves), and every
+    // level runs a search on top
+    std::vector<std::pair<Position, int>> work;
+    const auto expand = [&](const Position &root) {
+      work.assign(1, {root, 0});
+      while (!work.empty() && !capped) {
+        const auto [pos, ply] = work.back();
+        work.pop_back();
+        if (pos.piece_count() < min_pieces || !seen.insert(pos).second)
+          continue;
+        if (seen.size() >= max_positions)
+          capped = true;
+        const bool quiet = !pos.has_jumps(pos.get_color());
+        if (quiet)
+          std::cout << "q " << pos.get_fen_string() << "\n";
+        if (ply >= max_ply || (pos.K && !expand_kings))
+          continue;
+        MoveListe liste;
+        Position tmp = pos;
+        get_moves(tmp, liste);
+        if (liste.length() == 0)
+          continue;
+        std::vector<Position> kids;
+        std::vector<Value> score;
+        for (int i = 0; i < liste.length(); ++i) {
+          Position c = pos;
+          c.make_move(liste[i]);
+          kids.push_back(c);
+          score.push_back(liste.length() == 1 || c.piece_count() < min_pieces
+                              ? static_cast<Value>(0)
+                              : static_cast<Value>(-search_value(c, 10000, nodes)));
+        }
+        const Value best = *std::max_element(score.begin(), score.end());
+        if (std::abs(best) > max_abs)
+          continue;
+        for (size_t i = 0; i < kids.size(); ++i) {
+          if (score[i] >= best - window)
+            work.push_back({kids[i], ply + 1});
+          else if (quiet && kids[i].piece_count() >= min_pieces && !kids[i].has_jumps(kids[i].get_color()) &&
+                   !seen.count(kids[i]) && refut.insert(kids[i]).second)
+            std::cout << "r " << kids[i].get_fen_string() << "\n";
+        }
+      }
+    };
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (!line.empty() && line.back() == '\r')
+        line.pop_back();
+      if (line == "terminate")
+        return 0;
+      if (line.empty())
+        continue;
+      expand(Position::pos_from_fen(line));
+      if (capped)
+        std::cout << "capped\n";
+      std::cout << "done " << seen.size() << std::endl;
     }
     return 0;
   }

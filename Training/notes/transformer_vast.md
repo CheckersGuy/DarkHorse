@@ -376,6 +376,70 @@ tablebases) and speaks MainEngine's match protocol, so `Train --match` plays it 
   Final net vs deeper searches (owner, 4,001 games each): depth 2 **-11.4 +- 7.1** (W-L-D 1034-1166-1801, penta
   [122 514 805 491 68]); depth 3 **-80.2 +- 7.1** (W-L-D 640-1548-1813, penta [217 763 754 242 24]). The policy alone
   plays just below a depth-2 search, as its regret says (7.3; depth 2: 7.6, depth 3: 6.6).
+  Depth 4 (2026-12-14, owner; same set-up, net in fp16 `q8=0`, relabelling paused for the 2 minutes): **-124.1 +- 6.9**
+  (4,001 games, W-L-D 443-1814-1744, penta [297 903 681 112 7], log `exp_logs/mcts_policy1eval_final_vs_ab_depth4_4000.log`).
+  Ladder steps: depth 1 -> 2 -63, 2 -> 3 -69, 3 -> 4 -44 (odd depths gain more). Yardstick for the net of the 4B
+  relabelled data (owner's expectation: about depth 4 or slightly below): the same match.
+- **Tactics test set (2026-12-14, owner)**: `scripts/tactics_eval.py` (build / engine / nets / report), files
+  `TrainingData/tactics/t100.*`. 20,000 of new.val's 351,548 "only move" positions (best label >= 100 above every other
+  move, scores clamped +-500, 9+ pieces, quiet; 1,792,449 eligible). Players: alpha-beta with every move searched to
+  depth k ("children at depth k" ~ root depth k + 1, today's engine, 8-piece database), the final 8 x 512 policy alone
+  (step 487,535, PyTorch) and the embedded NNUE policy alone. top1 = within 10 of the best label:
+  root depth 2 0.892, 3 0.909, 4 0.921, 5 0.924, 6 0.929, 7 0.932; transformer 0.902; NNUE policy 0.761.
+  By gap (neutral split): 100-200 tf 0.808 = depth 3 (0.808), 200-400 tf 0.894 (depth 2 0.885, 3 0.907), 400+ tf 0.978
+  (depth 2 0.979, 7 0.989: ~2 % crude misses a depth-2 search avoids). By pieces: 9-12 tf 0.932 = depth 7, 13-16 0.885
+  (depth 2 0.882), 17-24 0.852 (below depth 2, 0.868): the net is weakest on full boards. On the 2,157 positions depth 2
+  misses: tf 0.491 = depth 4; on the 1,587 depth 4 misses: tf 0.501, depth 7 0.441 (these subsets are biased against
+  alpha-beta: its errors are correlated across depths). Half of the net's 1,954 misses are also missed by depth 2,
+  depth 7 finds 68 % of them. Caveat: the labels are the same kind as the net's training labels (November engine,
+  2.5k nodes), alpha-beta searches with today's eval. Note: the validation loader does not keep the file order; the
+  script matches rows to records by pieces + (move, clamped label).
+  Per piece band (owner: the full boards are short of data), share of the 1B data / net / depth 2 / depth 7:
+  9-10 25.5 % 0.945 / 0.911 / 0.930; 11-12 20.1 % 0.922; 13-14 12.2 % 0.895; 15-16 7.9 % 0.872; 17-18 4.5 % 0.859 /
+  0.863 / 0.924; 19-20 1.6 % 0.841 / 0.880 / 0.939; 21-22 0.2 % 0.790 / 0.850 / 0.930 (100 positions). The net follows
+  the data share, depth 7 is flat. The 4B data has the same shares (<= 8 24.8 %, 9-12 49.0 %, 13-16 20.1 %, 17-18
+  4.3 %, 19-20 1.6 %, 21-24 0.3 %), i.e. 4x the full-board positions in absolute numbers, no more as a share.
+  Learning curves per band (checkpoints of the 1B pass, batch 2048, cosine lr; `--tag sSTEP` files): top1 at step
+  30k / 102k / 410k / 487.5k: 9-10 0.897 / 0.918 / 0.944 / 0.945; 13-14 0.832 / 0.861 / 0.892 / 0.895; 15-16 0.792 /
+  0.823 / 0.871 / 0.872; 17-18 0.776 / 0.809 / 0.846 / 0.859; 19-20 0.762 / 0.795 / 0.834 / 0.841; 21-24 (100 positions)
+  0.71 / 0.76 / 0.81 / 0.79. From 102k to the end (4.8x the data, lr tail included) the misses fell by 22-33 % in every
+  band (9-10 -33 %, 13-14 -24 %, 17-18 -26 %, 19-20 -22 %), ~-13 % per doubling: no band levels off, the full
+  boards are behind by a roughly constant factor (partly harder positions: depth 2 also drops 0.911 -> 0.850).
+  Extrapolated to 4x the data: 19-20 misses 0.159 -> ~0.12 (= depth 2 there), 17-18 0.141 -> ~0.11.
+- **Full boards: label calibration and policy label depth (2026-12-14, owner).** Calibration (labelcheck, same engine,
+  1M positions, |label| < 500): mean |label| 50k / 2.5k = 1.08 (9-16 pieces), 1.11 (17-18), 1.14 (19-20), 1.16
+  (21-24); 50k labels also ~+10 higher for the side to move at 17+ pieces. Deep VALUE labels for the band only would put
+  a ~14 % scale step + ~10 at the band edge (exchanges cross it) -> owner's option: deep labels for the move scores
+  (policy) only, value from a normal 2.5k search. Policy label depth (`scripts/label_depth_check.py`, 3,000 quiet
+  19+-piece positions of new.val, every move searched with the relabelling's settings; files TrainingData/labeldepth/):
+  against 1M nodes per move (300 positions): the 1B set's November labels regret 15.8 (top1 0.907, blunder 6.0 %),
+  today's engine 2.5k 8.4 (0.947, 3.0 %), 10k 7.3, 50k 4.8 (0.967, 2.0 %), 200k 2.3; against 200k (1,000
+  positions): Nov. 14.1, 2.5k 8.6, 10k 5.3, 50k 3.0. The relabelling alone halves the full-board label regret; 10k adds
+  little, 50k is the real step. 50k per move: ~0.36 s per position per process (~3.8M positions a day with 16).
+  Band expansion (`MainEngine --expand`, moves within W of the best by a 1,000-node search, kings not expanded, >= 19
+  pieces): from the start position alone > 0.5M (W 50) / > 0.7M (W 100) quiet positions after 25 min and not finished.
+  Labels and nets per band against 200k nodes per move (1,000 quiet positions of new.val per band, relabelling budgets
+  scaled, 9-piece database; regret / top1): 9-12 pieces: November labels 2.82 / 0.981, today's 2.5k 0.68 / 0.987,
+  transformer (final 8 x 512, policy alone) 4.3 / 0.977 (vs its November labels 4.7 / 0.948), NNUE policy 19.6;
+  13-16: Nov. 6.69, today 5.72, transformer 10.8 / 0.945 (vs Nov. 11.2), NNUE 35.5; 19+: Nov. 14.1, today 8.6,
+  transformer 39.9 / 0.817 (vs Nov. 33.8 / 0.768), NNUE 81.2. Net error / label error: 1.5x (9-12), 1.6x (13-16),
+  2.8x (19+). The net agrees more often with the deep search than with its own labels in every band (it averages out
+  label noise). So: with few pieces the net is near its teacher and the relabelling's labels (database: -76 % label
+  regret at 9-12) raise its ceiling; on full boards its own error dominates (data / size). Owner: add full-board
+  positions with normal labels, no deep labels for now.
+  Alpha-beta on the same 1,000 positions per band against the 200k reference (regret; every move searched to depth
+  k - 1 = root depth k; no database): 9-12 d2 5.5, d3 2.5, d4 3.4, d5 3.1, d6 3.4, d7 2.3 (transformer 4.3); 13-16 d2
+  12.7, d3 14.0, d4 8.4, d5 10.8, d6 8.5, d7 7.7 (transformer 10.8 = depth 5); 19+ d2 31.7, d3 30.8, d4 24.3, d5 22.6,
+  d6 19.5, d7 13.7 (transformer 39.9 = below depth 2). Estimate for 19+ (-10..15 % per doubling of that band's data,
+  from the tactics curves): 4B ~29-32, with 16 x 768 ~24-29 (depth 3-4); depth 5 (22.6) needs ~1-1.5 more doublings
+  of full-board data, i.e. ~75-150M extra 19+ positions on top of the 4B run's ~76M.
+- **Pure policy player vs a material-only engine (2026-12-14, owner):** MainEngine `--material_eval K` (test opponent,
+  default off, bench 1842465 unchanged): evaluation = men 100 + kings K (1 = 130), clamped +-500, no policy net (quiet
+  moves unordered, no LMP), 10.4M nodes/s (bench); no database search. Final 8 x 512 (step 487,535, fp16, one
+  evaluation) vs it, 2,001 games each, mixed_40_100, TB adjudication (logs `exp_logs/mcts_policy1eval_final_vs_material_*`):
+  depth 2 +673.9 +- 43.9 (W-L-D 1930-10-61), depth 4 +564.9 +- 30.9 (1867-15-119), depth 6 +513.3 +- 27.3 (1827-24-150),
+  depth 8 +433.9 +- 21.1 (1727-30-244), depth 10 +387.6 +- 19.0 (1657-44-300), 1 ms +328.3 +- 16.6 (1551-75-375; the
+  material engine reaches depth ~9-10 and ~2,500-3,800 nodes in 1 ms). About -45 Elo per 2 plies of the opponent.
   **Against a 1 ms search (owner, 2026-12-13):** alpha-beta with a node budget of 2,300 per move (= what 1 ms does on
   the idle machine: 2.3M nodes/s in short searches, 2,075 nodes in completed iterations, depth 7.8; used 0.99 ms per
   move in the match; node budget because the owner's CheckerBoard match was running), policy evaluated on the CPU

@@ -180,6 +180,9 @@ int get_mlh_estimate(ThreadData &td, Position pos);
 int get_mlh_estimate(Position pos);
 Value evaluate(ThreadData &td, Position pos, Ply ply);
 Value evaluate(Position pos, Ply ply);
+// test opponent (--material_eval K): evaluation = material only (man 100, king K) and no policy net
+// (quiet moves unordered, no LMP); 0 = off (default)
+extern int MATERIAL_EVAL_KING;
 
 std::array<float, MAX_MOVES> get_probability_distribution(MoveListe &liste,
                                                    Position pos);

@@ -603,7 +603,11 @@ with the residual build) and compare.
   the options. Cancelled: the training comparison of label sets (labelling stopped at 10M of 12.45M) and the MCTS
   label measurement. **Started 2026-12-14 01:25 on the owner's go** (budget unchanged,
   ~23.5 days; autostart installed; my local GPU training runs wait while it runs). **Net for it (owner,
-  2026-12-14): 8 x 512, possibly 3 epochs, on interruptible (spot) machines at about half the price**
+  2026-12-14, evening, replaces the morning's "8 x 512, possibly 3 epochs"): 16 x 768, ONE pass over the 4B
+  (several passes too expensive), on interruptible (spot) machines at about half the price** (estimate ~10-11
+  days of a 5090 per pass; memory and speed on a 5090 still to be checked). Training reads the chunks in order
+  (`--train-chunks`); a 16 x 768 pass (~380M positions/day) is faster than the labelling (~180M/day), so it should
+  start when ~2.1B are labelled, else the GPU waits for chunks. Tools:
   (`scripts/spot_train.sh`, `spot_pull.sh`, `train_transformer.py --ckpt-minutes`; tested with kills).
   **int8 in the MCTS engine's own kernels** (`--q8 1`, NAME.q8 from `scripts/export_q8.py`; the four big products
   per block + smolgen's compress projection): 1,219 -> 1,023 us per batch of 16 (1.19x; 1.34x at batch 64); at
