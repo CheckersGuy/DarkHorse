@@ -42,6 +42,9 @@ INCBIN(network_perm,
 INCBIN(policy, "policy_ft8_1B40_998.5M-ema_39.dhn");
 INCBIN(policy_perm, "policy_ft8_1B40_998.5M-ema_39.perm"); // neuron permutation (sparsity)
 
+// depth limit of the tool searches (--eval-loop with --depth D; default: none)
+static int g_tool_depth = MAX_PLY;
+
 static Value search_value(const Position &pos, int time_ms, size_t max_nodes,
                           int forced_left = 8) {
   Position tmp = pos;
@@ -62,7 +65,7 @@ static Value search_value(const Position &pos, int time_ms, size_t max_nodes,
 
   Board b(pos);
   auto r =
-      searchValueMultiPV(b, 1, MAX_PLY, time_ms, max_nodes, false, std::cout);
+      searchValueMultiPV(b, 1, g_tool_depth, time_ms, max_nodes, false, std::cout);
   return r.front().score;
 }
 
@@ -79,6 +82,56 @@ static bool book_filter = true;
 
 // the book move to play, or none (then search; with the filter the root filter for that search
 // is set here and cleared by the next call)
+// --policy_only 1 (match protocol): play the policy net's top move without any search. Captures (the 128-output
+// policy cannot score them): every capture sequence is followed to the first quiet position (side to move without
+// a capture), which the value net evaluates; minimax over this capture-only tree (captures are compulsory, so
+// it is exactly the choice the value net makes once the exchanges are resolved).
+static bool g_policy_only = false;
+static Value capture_resolve(const Position &pos, int left) {
+  MoveListe liste;
+  Position tmp = pos;
+  get_moves(tmp, liste);
+  if (liste.length() == 0)
+    return loss(0);
+  if (!liste[0].is_capture() || left == 0)
+    return evaluate(pos, 0);
+  Value best = -SCORE_INFINITE;
+  for (int k = 0; k < liste.length(); ++k) {
+    Position child = pos;
+    child.make_move(liste[k]);
+    best = std::max(best, (Value)-capture_resolve(child, left - 1));
+  }
+  return best;
+}
+static Move policy_only_move(const Position &pos) {
+  MoveListe liste;
+  Position tmp = pos;
+  get_moves(tmp, liste);
+  if (liste.length() == 1)
+    return liste[0];
+  const bool capture = liste[0].is_capture();
+  int best = 0;
+  if (capture && !POLICY_HAS_CAPTURES) {
+    Value bv = -SCORE_INFINITE;
+    for (int k = 0; k < liste.length(); ++k) {
+      Position child = pos;
+      child.make_move(liste[k]);
+      const Value v = -capture_resolve(child, 32);
+      if (v > bv) {
+        bv = v;
+        best = k;
+      }
+    }
+    return liste[best];
+  }
+  const Position white = pos.color == BLACK ? pos.get_color_flip() : pos;
+  const int32_t *out = policy.get_raw_eval(white);
+  for (int k = 1; k < liste.length(); ++k)
+    if (out[policy_slot(liste[k], pos.color == BLACK)] > out[policy_slot(liste[best], pos.color == BLACK)])
+      best = k;
+  return liste[best];
+}
+
 static std::optional<Move> book_move(const Position &pos) {
   set_root_filter({});
   if (book_level <= 0 || !opening_book.loaded())
@@ -198,6 +251,9 @@ MODES
   --book_file FILE          opening book (.dhbook, made by BookGen) for the
                             match protocol and --search; --book_level 1..3 =
                             all kinds / good / best moves (default 2)
+  --policy_only 1           match protocol: play the policy net's top move
+                            without search (captures: value net after the
+                            capture sequence is resolved)
   --book_filter 0|1         1: the book only narrows the root moves to those
                             within the level's margin of the best book move;
                             the engine searches them and picks (default 1);
@@ -256,6 +312,10 @@ NETWORKS (the embedded nets are the default)
 RESCORING (--eval-loop)
   --children                also search every quiet child move; prints
                             "root n enc capture score ..." (policy labels)
+  --children_no_root        with --children: no search of the position itself, its value
+                            is the best move's score
+  --label_finish PCT        a search at its node limit finishes the depth in progress
+                            (cut off only PCT % past the limit): no bound labels
   --children_ft             with --children: every legal move incl. captures,
                             "root n from to captures score ..." (white's view)
   --nodes N                 node budget per search (time is only a safety net)
@@ -263,6 +323,9 @@ RESCORING (--eval-loop)
   --time MS / --child-time MS   time budget per root / child search
                             (used without a node budget)
   --no_mlh                  root value without MLH; prints "no_mlh" first
+  --fresh_tt                clear the hash table before every position (each value is
+                            that of a search from scratch, also for related
+                            positions; use a small --hash_size)
   --label_diag MS           diagnostics: one "diag" line per position with
                             the root bookkeeping and an MS-ms reference search
 
@@ -621,7 +684,7 @@ int main(int argl, const char **argc) {
     return 0;
   }
   // replaces the embedded policy net, e.g. for SPRTs of a newly trained net
-  // (same architecture: Network<1024, 32, 32, 128, 128>)
+  // (same architecture: Network<1024, 32, 32, POLICY_OUT, 128>)
   if (parser.has_option("policy_file")) {
     // optional neuron permutation (raw size_t[2*L1], see load_permutation);
     // must be set before the weights are loaded
@@ -666,8 +729,8 @@ int main(int argl, const char **argc) {
       std::memcpy(&pos.K, rec + 8, 4);
       pos.color = static_cast<int8_t>(rec[12]) == -1 ? BLACK : WHITE;
       const int32_t *out = policy.get_raw_eval(pos);
-      for (int j = 0; j < 128; ++j)
-        std::cout << out[j] << (j < 127 ? ' ' : '\n');
+      for (int j = 0; j < POLICY_OUT; ++j)
+        std::cout << out[j] << (j < POLICY_OUT - 1 ? ' ' : '\n');
     }
     return 0;
   }
@@ -715,12 +778,16 @@ int main(int argl, const char **argc) {
       std::memcpy(&pos.K, rec + 8, 4);
       pos.color = static_cast<int8_t>(rec[12]) == -1 ? BLACK : WHITE;
       const int32_t *out = policy.get_raw_eval(pos);
+      // the data's quiet-move code -> the net's output (from-to index for a 1024-output net)
+      int slot[64];
+      for (int c = 0; c < n; ++c)
+        slot[c] = POLICY_OUT == 1024 ? Move::from_encoding(ch[c].enc).policy_index_ft(false) : ch[c].enc;
       int best = 0, pred = 0;
       double maxl = -1e30;
       for (int c = 0; c < n; ++c) {
         if (ch[c].score > ch[best].score)
           best = c;
-        const double l = out[ch[c].enc] / 127.0 * POLICY_SCALE;
+        const double l = out[slot[c]] / 127.0 * POLICY_SCALE;
         if (l > maxl) {
           maxl = l;
           pred = c;
@@ -728,12 +795,12 @@ int main(int argl, const char **argc) {
       }
       double z = 0.0;
       for (int c = 0; c < n; ++c)
-        z += std::exp(out[ch[c].enc] / 127.0 * POLICY_SCALE - maxl);
-      ce += -(out[ch[best].enc] / 127.0 * POLICY_SCALE - maxl - std::log(z));
+        z += std::exp(out[slot[c]] / 127.0 * POLICY_SCALE - maxl);
+      ce += -(out[slot[best]] / 127.0 * POLICY_SCALE - maxl - std::log(z));
       pmax_sum += 1.0 / z; // probability of the top-ranked move
       for (int c = 0; c < n; ++c) {
         const double pc =
-            std::exp(out[ch[c].enc] / 127.0 * POLICY_SCALE - maxl) / z;
+            std::exp(out[slot[c]] / 127.0 * POLICY_SCALE - maxl) / z;
         ent_sum -= pc * std::log(pc + 1e-12);
       }
       auto clampv = [](int v) { return std::clamp(v, -500, 500); };
@@ -744,9 +811,9 @@ int main(int argl, const char **argc) {
       blunder += reg > 50; // as Experimental.py blunder_cp
       top1 += (pred == best) || (ch[pred].score == ch[best].score);
       int better = 0;
-      const double lb = out[ch[best].enc];
+      const double lb = out[slot[best]];
       for (int c = 0; c < n; ++c)
-        better += out[ch[c].enc] > lb;
+        better += out[slot[c]] > lb;
       top3 += better < 3;
       ++rows;
     }
@@ -798,12 +865,11 @@ int main(int argl, const char **argc) {
       get_moves(tmp, liste);
       const bool capture = liste.length() > 0 && liste[0].is_capture();
       std::vector<double> logit(liste.length(), 0.0), prob(liste.length(), 0.0);
-      if (!capture && liste.length() > 0) {
+      if ((!capture || POLICY_HAS_CAPTURES) && liste.length() > 0) {
         const int32_t *out = policy.get_raw_eval(white);
         double mx = -1e30, z = 0.0;
         for (int k = 0; k < liste.length(); ++k) {
-          const Move m = pos.color == BLACK ? liste[k].flipped() : liste[k];
-          logit[k] = out[m.get_move_encoding()] / 127.0 * POLICY_SCALE;
+          logit[k] = out[policy_slot(liste[k], pos.color == BLACK)] / 127.0 * POLICY_SCALE;
           mx = std::max(mx, logit[k]);
         }
         for (int k = 0; k < liste.length(); ++k)
@@ -903,8 +969,13 @@ int main(int argl, const char **argc) {
     hash_size = 128;
   }
 
+  if (parser.has_option("policy_only"))
+    g_policy_only = parser.as<int>("policy_only") != 0;
+
   if (parser.has_option("depth")) {
     depth = parser.as<int>("depth");
+    if (parser.has_option("eval-loop")) // only the rescoring loop (other modes keep their searches)
+      g_tool_depth = depth;
   } else {
     depth = parser.has_option("bench")
                 ? (parser.has_option("position") ? 27 : 16)
@@ -1136,10 +1207,19 @@ int main(int argl, const char **argc) {
     // "from to captures score" (squares 0..31 and the captured-pieces bitmask, white's
     // perspective as the policy encoding): labels for a from-to policy (research nets)
     const bool children_ft = children && parser.has_option("children_ft");
+    // --children_no_root (with --children, owner 2026-12-13): no search of the position itself; its value is the
+    // best move's score (measured: 20 % less error against deep labels than the root search, 12 % fewer nodes).
+    // Positions without a listed move (a capture without --children_ft) are searched as before.
+    const bool children_no_root = children && parser.has_option("children_no_root");
+    // --label_finish PCT: see GameLogic.h
+    label_finish_pct = parser.has_option("label_finish") ? parser.as<int>("label_finish") : 0;
     // --label_diag MS: per position one "diag" line (search bookkeeping of the
     // normal root search, then a reference search of MS ms with a cleared TT)
     const int label_diag_ms =
         parser.has_option("label_diag") ? parser.as<int>("label_diag") : 0;
+    // --fresh_tt: no hash entries of earlier positions (related positions, e.g. the leaves of
+    // one search tree, would otherwise get deeper values than a label search of the same budget)
+    const bool fresh_tt = parser.has_option("fresh_tt");
     const int child_time =
         parser.has_option("child-time") ? parser.as<int>("child-time") : time;
     // Node budget instead of a time limit (reproducible labels, independent of
@@ -1195,11 +1275,34 @@ int main(int argl, const char **argc) {
         }
       }
 
+      // A position that is in the database needs no search (owner, 2026-12-13; the searches do not probe their
+      // root and spent the whole budget there: 5-8 ms per database position with --children). The root gets its
+      // exact value; a child that is in the database gets the score the search gives a database node: 0, or
+      // the result with the moves-left term (300 - estimate: quicker wins and slower losses rank higher, so
+      // the policy labels keep the order among equally won or lost moves). Children with a capture pending are
+      // not in the database and are searched as before.
+      const auto tb_result = [&](const Position &p) {
+        return tablebase.loaded() && label_diag_ms == 0 ? tablebase.probe(p) : TB_RESULT::UNKNOWN;
+      };
+      const TB_RESULT root_tb = tb_result(pos);
+
       set_mlh(!no_mlh);
       root_diag = RootDiag{};
-      if (label_diag_ms > 0)
-        TT.clear(); // no entries of the previous (deep) reference search
-      const Value root_value = search_value(pos, root_time, budget(pos));
+      if (label_diag_ms > 0 || fresh_tt)
+        TT.clear(); // no entries of the previous (deep) reference search / of earlier positions
+      bool skip_root = false;
+      if (children_no_root && label_diag_ms == 0 && root_tb == TB_RESULT::UNKNOWN &&
+          (children_ft || !pos.has_jumps(pos.get_color()))) {
+        MoveListe rl;
+        Position rp = pos;
+        get_moves(rp, rl);
+        skip_root = rl.length() >= 1;
+      }
+      Value root_value = skip_root                       ? static_cast<Value>(0)
+                         : root_tb == TB_RESULT::UNKNOWN ? search_value(pos, root_time, budget(pos))
+                         : root_tb == TB_RESULT::WIN     ? static_cast<Value>(-TB_LOSS)
+                         : root_tb == TB_RESULT::LOSS    ? static_cast<Value>(TB_LOSS)
+                                                         : static_cast<Value>(0);
       if (label_diag_ms > 0) {
         // label diagnostics: root bookkeeping of this search + a deeper
         // reference
@@ -1231,24 +1334,36 @@ int main(int argl, const char **argc) {
       if (!must_capture || children_ft)
         get_moves(tmp, liste);
 
-      std::ostringstream out;
-      out << root_value << " " << liste.length();
+      std::ostringstream moves_out;
+      Value best_q = -EVAL_INFINITE;
       for (int i = 0; i < liste.length(); ++i) {
         Move m = liste[i];
         Position child = pos;
         child.make_move(m);
-        const Value q = -search_value(child, child_time_eff, budget(child));
+        Value q;
+        const TB_RESULT child_tb = tb_result(child);
+        if (child_tb == TB_RESULT::UNKNOWN) {
+          q = -search_value(child, child_time_eff, budget(child));
+        } else if (child_tb == TB_RESULT::DRAW) {
+          q = 0;
+        } else {
+          const Value term = static_cast<Value>(300 - get_mlh_estimate(child));
+          q = child_tb == TB_RESULT::WIN ? static_cast<Value>(tbloss(1) - term) : static_cast<Value>(-tbloss(1) + term);
+        }
+        best_q = std::max(best_q, q);
 
         // same encoding the policy net uses: white's perspective
         const Move scored = (pos.color == BLACK) ? m.flipped() : m;
         if (children_ft)
-          out << " " << scored.get_from_index() << " " << scored.get_to_index() << " "
-              << scored.captures << " " << q;
+          moves_out << " " << scored.get_from_index() << " " << scored.get_to_index() << " "
+                    << scored.captures << " " << q;
         else
-          out << " " << scored.get_move_encoding() << " " << m.is_capture() << " "
-              << q;
+          moves_out << " " << scored.get_move_encoding() << " " << m.is_capture() << " "
+                    << q;
       }
-      std::cout << out.str() << std::endl;
+      if (skip_root)
+        root_value = best_q;
+      std::cout << root_value << " " << liste.length() << moves_out.str() << std::endl;
     }
     return 0;
   }
@@ -1554,10 +1669,12 @@ int main(int argl, const char **argc) {
       Value score = 0;
       if (auto bm = book_move(board.get_position())) {
         bestMove = *bm; // opening book (--book_file)
+      } else if (g_policy_only) {
+        bestMove = policy_only_move(board.get_position());
       } else {
         auto root_moves =
-            searchValueMultiPV(board, 1, MAX_PLY, std::stoi(time_string),
-                               max_nodes, false, std::cout);
+            searchValueMultiPV(board, 1, depth, std::stoi(time_string),
+                               max_nodes, false, std::cout); // --depth limits match searches too (default MAX_PLY)
         bestMove = root_moves[0].move;
         score = root_moves[0].score;
         have_score = true;

@@ -23,6 +23,8 @@
 
 uint64_t endTime = 1000000000;
 size_t max_nodes_search = 18446744073709551615ull;
+int label_finish_pct = 0;
+static size_t finish_nodes_limit = 0; // node limit + the allowance of --label_finish
 RootDiag root_diag;
 Value last_eval = -SCORE_INFINITE;
 uint64_t total_counter = 0;
@@ -39,7 +41,7 @@ Network<VALUE_L1, 32, 32, 1, VALUE_BUCKETS, VALUE_DUAL, VALUE_RES, DH_VALUE_RES_
 
 Network<128, 32, 32, 1, 128> mlh_net;
 
-Network<1024, 32, 32, 128, POLICY_BUCKETS, false, DH_POLICY_RES> policy;
+Network<1024, 32, 32, POLICY_OUT, POLICY_BUCKETS, false, DH_POLICY_RES> policy;
 
 Reservoir reservoir;
 Reservoir capture_reservoir;
@@ -292,7 +294,7 @@ static inline void check_stop(ThreadData &td, uint64_t node_count) {
       stop_and_throw("Checkerboard requested stop_search");
     }
 #endif
-    if (node_count >= max_nodes_search) {
+    if (node_count >= max_nodes_search && !(label_finish_pct > 0 && node_count < finish_nodes_limit)) {
       stop_and_throw("Time_out");
     }
   } else if (stop_search.load(std::memory_order_relaxed)) {
@@ -418,6 +420,8 @@ static void iterative_deepening(ThreadData &td, int actualPV, int depth,
       continue;
     root_diag.completed_depth = d;
     root_diag.completed_score = results[0].score;
+    if (label_finish_pct > 0 && total_nodes() >= max_nodes_search)
+      break; // the node limit was reached inside this depth: it is finished now
 
     glob_current_score = results[0].score;
     glob.score_update();
@@ -471,6 +475,9 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
   tablebase.reply = glob.reply;
 #endif
   max_nodes_search = max_nodes;
+  finish_nodes_limit = max_nodes;
+  if (label_finish_pct > 0 && max_nodes < (size_t(1) << 40))
+    finish_nodes_limit = max_nodes + max_nodes * static_cast<size_t>(label_finish_pct) / 100;
   td.sel_depth = 0u;
   TT.age_counter = (TT.age_counter + 1) & 63ull;
   stop_search.store(false, std::memory_order_relaxed);
@@ -846,7 +853,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
   const Color current_color = board.get_mover();
   auto oracle = [&](Move move) {
-    if (move.is_capture()) {
+    // captures: by the captured material, or (from-to policy net, POLICY_CAPTURES) by the policy
+    if (move.is_capture() && !(POLICY_HAS_CAPTURES && POLICY_CAPTURES)) {
       const uint32_t kings_captured = move.captures & board.get_position().K;
       const uint32_t pawns_captured = move.captures & (~board.get_position().K);
       return (int)(Bits::pop_count(kings_captured) * 14 +
@@ -855,14 +863,14 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
     if (!computed) {
       // logits of the listed (legal) moves only
-      if constexpr (POLICY_EMBEDDED)
+      if constexpr (DH_POLICY_RES == 0)
         out = policy.eval_moves(td.policy_state, board.get_position(), liste);
       else
         out = policy.get_raw_eval(td.policy_state, board.get_position());
       computed = true;
     }
 
-    return out[move.policy_index(board.get_position().color == BLACK)];
+    return out[policy_slot(move, board.get_position().color == BLACK)];
   };
 
   std::array<float, MAX_MOVES> move_prob; // valid (and read) only when have_prob
@@ -886,7 +894,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
         const bool flip = board.get_position().color == BLACK;
         float max_l = -1e9f;
         for (int k = 0; k < liste.length(); ++k) {
-          move_prob[k] = out[liste[k].policy_index(flip)] / 127.0f * POLICY_SCALE;
+          move_prob[k] = out[policy_slot(liste[k], flip)] / 127.0f * POLICY_SCALE;
           max_l = std::max(max_l, move_prob[k]);
         }
         float sum = 0.0f;

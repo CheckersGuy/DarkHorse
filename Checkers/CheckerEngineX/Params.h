@@ -35,6 +35,7 @@ inline std::vector<TuneParam> &tune_params() {
       {"QS_BLEND_W", &QS_BLEND_W, 0, 1024, 40},
       {"TTPV_PROPAGATE", &TTPV_PROPAGATE, 0, 1, 0},
       {"IMPROVING_BETA", &IMPROVING_BETA, 0, 1, 0},
+      {"POLICY_CAPTURES", &POLICY_CAPTURES, 0, 1, 0},
       {"SE_NEG_EXT_FP", &SE_NEG_EXT_FP, 0, 4096, 128},
       {"SE_NEG_CUTNODE", &SE_NEG_CUTNODE, 0, 1, 0},
       {"SE_NEG_CUT_EXT_FP", &SE_NEG_CUT_EXT_FP, 0, 4096, 128},

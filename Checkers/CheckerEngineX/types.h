@@ -105,6 +105,8 @@ inline int VALUE_SCALE_X100 = 100; // value-net output x VALUE_SCALE_X100/100 (1
                                     // matches a new net's eval scale to the tuned search margins
 inline int TTPV_PROPAGATE = 1; // fail-low node inherits parent tt_pv
 inline int IMPROVING_BETA = 1; // improving |= static_eval >= beta
+inline int POLICY_CAPTURES = 0; // from-to policy net (build -pft): captures ordered by the policy
+                                // instead of by the captured material (no effect with 128 outputs)
 // bundle E; SPRT H1 +5.2 on 2026-11-22 (old behaviour: 1, 0, 0, alpha-raise 1)
 inline int SE_NEG_EXT_FP = 2295;    // negative singular extension
 inline int SE_NEG_CUTNODE = 1;  // negative extension also at cut nodes

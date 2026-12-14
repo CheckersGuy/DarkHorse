@@ -63,6 +63,14 @@ if __name__ == "__main__":
                     help="bucket scheme (Position::bucket_index): 128 central squares (the engine's), "
                          "1 none, 12 piece count, 32 piece bands x kings, 36 piece count x material")
     ap.add_argument("--l1", type=int, default=1024, help="accumulator half size")
+    ap.add_argument("--ft-head", action="store_true",
+                    help="1024 outputs = from-to pairs (ftmoves.py) instead of the 128 quiet-move codes; "
+                         "needed for --captures")
+    ap.add_argument("--captures", default=None,
+                    help="CAP1 file of capture positions (scripts/capture_data.py), mixed into every batch")
+    ap.add_argument("--captures-val", default=None, help="CAP1 validation file (logged as val_cap/*)")
+    ap.add_argument("--capture-frac", type=float, default=0.059,
+                    help="capture rows per quiet row in a batch (default 0.059 = their share of all positions)")
     ap.add_argument("--max-epochs", type=int, default=30)
     ap.add_argument("--run", default=None,
                     help="run name prefix (default policy<l1>_<label-mode>)")
@@ -99,6 +107,10 @@ if __name__ == "__main__":
     ap.add_argument("--limit-batches", type=int, default=None,
                     help="benchmark: train only this many batches per epoch, no validation")
     args = ap.parse_args()
+    if (args.captures or args.captures_val) and not args.ft_head:
+        raise SystemExit("--captures / --captures-val need --ft-head")
+    if args.lightning and (args.ft_head or args.captures):
+        raise SystemExit("--ft-head / --captures: lean loop only (not --lightning)")
     torch.set_float32_matmul_precision("highest" if args.precision == "fp32" else "high")
 
     positions = sample_count(args.train)
@@ -118,7 +130,8 @@ if __name__ == "__main__":
     model = Experimental.PolicyNetwork(run_name=os.path.join("Networks", run),
                                        l1=args.l1, label_mode=args.label_mode,
                                        temperature=args.temperature, num_buckets=args.buckets,
-                                       residual=args.residual, res_buckets=args.res_buckets, res_depth=args.res_depth)
+                                       residual=args.residual, res_buckets=args.res_buckets, res_depth=args.res_depth,
+                                       ft_head=args.ft_head)
     model.opt_name = args.optimizer
     model.ft8 = args.ft8
     model.base_lr = args.lr
@@ -150,10 +163,22 @@ if __name__ == "__main__":
             limits = dict(limit_train_batches=args.limit_batches, limit_val_batches=0)
         if args.limit_val_batches is not None:
             limits["limit_val_batches"] = args.limit_val_batches
-        lean_loop.fit(model, data.train_dataloader(), data.val_dataloader(), run,
+        train_loader, val_loader, extra_val = data.train_dataloader(), data.val_dataloader(), []
+        if args.ft_head:
+            import ftmoves
+            n_cap = round(args.capture_frac * args.batch_size) if args.captures else 0
+            train_loader = ftmoves.FtPolicyLoader(train_loader, args.captures, n_cap, args.buckets)
+            val_loader = ftmoves.FtPolicyLoader(val_loader, num_buckets=args.buckets)
+            if args.captures_val:
+                extra_val = [("_cap", ftmoves.CaptureValLoader(args.captures_val, args.batch_size, args.buckets))]
+            print(f"from-to head (1024 outputs)" + (f"; {n_cap} capture rows per batch of {args.batch_size} "
+                  f"from {args.captures} ({train_loader.caps.n_pos:,} positions)" if n_cap else "")
+                  + (f"; capture validation {args.captures_val}" if args.captures_val else ""), flush=True)
+        lean_loop.fit(model, train_loader, val_loader, run,
                       max_epochs=1 if args.fast_dev else args.max_epochs,
                       ckpt_dir=ckpt_dir, resume=args.resume, precision=args.precision,
-                      avg=args.avg, avg_opts=dict(ema_half=args.ema_half, swa_start=args.swa_start), **limits)
+                      avg=args.avg, avg_opts=dict(ema_half=args.ema_half, swa_start=args.swa_start),
+                      extra_val=extra_val, **limits)
         raise SystemExit(0)
 
     logger = TensorBoardLogger(save_dir="lightning_logs", name=run)

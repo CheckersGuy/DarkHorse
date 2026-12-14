@@ -176,22 +176,34 @@ def to_bytes(rec):
     return buf.tobytes()
 
 
-def read_cap1(path):
-    """-> structured array (fields wp bp k root n pieces, children as [N, 8] fields frm to taken score)"""
+# the record exactly as on disk (64 bytes): the file can be memory-mapped and read without copies
+DISK = np.dtype([("wp", "<u4"), ("bp", "<u4"), ("k", "<u4"), ("root", "<i2"), ("n", "u1"), ("pieces", "u1"),
+                 ("c", [("frm", "u1"), ("to", "u1"), ("taken", "u1"), ("pad", "u1"), ("score", "<i2")], (MAXC,))])
+assert DISK.itemsize == 64
+
+
+def open_cap1(path):
+    """-> read-only memory map of the records (dtype DISK; children in r["c"]["frm"] etc., [N, 8]); uses no RAM
+    beyond the page cache, for files of any size"""
     head = np.fromfile(path, dtype="<u4", count=4)
     if head[0] != MAGIC or head[1] != VERSION:
         raise SystemExit(f"{path}: not a CAP1 file")
-    raw = np.fromfile(path, dtype=np.uint8, offset=HEADER).reshape(-1, 64)
-    h = raw[:, :16].copy().view([("wp", "<u4"), ("bp", "<u4"), ("k", "<u4"), ("root", "<i2"), ("n", "u1"),
-                                 ("pieces", "u1")]).reshape(-1)
-    c = raw[:, 16:].copy().view([("frm", "u1"), ("to", "u1"), ("taken", "u1"), ("pad", "u1"),
-                                 ("score", "<i2")]).reshape(-1, MAXC)
-    rec = np.zeros(len(h), dtype=REC)
-    for f in h.dtype.names:
-        rec[f] = h[f]
+    return np.memmap(path, dtype=DISK, mode="r", offset=HEADER)
+
+
+def to_rec(d):
+    """DISK records (any slice of open_cap1) -> REC array in RAM"""
+    rec = np.zeros(len(d), dtype=REC)
+    for f in ("wp", "bp", "k", "root", "n", "pieces"):
+        rec[f] = d[f]
     for f in ("frm", "to", "taken", "score"):
-        rec[f] = c[f]
+        rec[f] = d["c"][f]
     return rec
+
+
+def read_cap1(path):
+    """-> REC array of the whole file in RAM (small files: chunks, validation; large files: open_cap1)"""
+    return to_rec(open_cap1(path))
 
 
 def label(a):
@@ -223,20 +235,28 @@ def label(a):
 
 # ---------------------------------------------------------------- stats
 def stats(a):
-    r = read_cap1(a.file)
-    n = r["n"].astype(int)
-    print(f"{len(r):,} positions; captures per position: " +
-          ", ".join(f"{k}: {int((n == k).sum()):,}" for k in range(2, MAXC + 1) if (n == k).any()))
-    valid = np.arange(MAXC)[None, :] < n[:, None]
-    sc = np.where(valid, r["score"].astype(float), -np.inf)
-    best = sc.max(1)
-    mat = np.where(valid, (r["taken"] & 15) * 1.0 + (r["taken"] >> 4) * 1.5, -1.0)
-    greedy = mat == mat.max(1, keepdims=True)
-    g = np.where(greedy & valid, sc, 0).sum(1) / (greedy & valid).sum(1)
-    regret = np.minimum(500, best - g)
-    eq = np.where(valid, mat, -np.inf).max(1) == np.where(valid, mat, np.inf).min(1)
-    print(f"all captures take the same material: {eq.mean():.1%}; 'most material' (random among those) worse than "
-          f"the best by > 20: {(best - g > 20).mean():.1%}, mean regret {regret.mean():.1f}")
+    d = open_cap1(a.file)
+    cnt = np.zeros(MAXC + 1, dtype=np.int64)
+    eq_n = worse_n = 0
+    regret_sum = 0.0
+    for s in range(0, len(d), 2_000_000):          # blocks: bounded memory for any file size
+        r = to_rec(d[s:s + 2_000_000])
+        n = r["n"].astype(int)
+        cnt += np.bincount(n, minlength=MAXC + 1)
+        valid = np.arange(MAXC)[None, :] < n[:, None]
+        sc = np.where(valid, r["score"].astype(float), -np.inf)
+        best = sc.max(1)
+        mat = np.where(valid, (r["taken"] & 15) * 1.0 + (r["taken"] >> 4) * 1.5, -1.0)
+        greedy = mat == mat.max(1, keepdims=True)
+        g = np.where(greedy & valid, sc, 0).sum(1) / (greedy & valid).sum(1)
+        regret_sum += np.minimum(500, best - g).sum()
+        worse_n += int((best - g > 20).sum())
+        eq_n += int((np.where(valid, mat, -np.inf).max(1) == np.where(valid, mat, np.inf).min(1)).sum())
+    N = len(d)
+    print(f"{N:,} positions; captures per position: " +
+          ", ".join(f"{k}: {int(cnt[k]):,}" for k in range(2, MAXC + 1) if cnt[k]))
+    print(f"all captures take the same material: {eq_n / N:.1%}; 'most material' (random among those) worse than "
+          f"the best by > 20: {worse_n / N:.1%}, mean regret {regret_sum / N:.1f}")
 
 
 def main():

@@ -449,6 +449,8 @@ def snapshot(d):
 
 def collect(d, hist):
     """everything the status shows, as one dict (STATUS.txt and status.js are rendered from it)"""
+    if run_kind(d) == "relabel":
+        return collect_relabel(d, hist)
     now = time.time()
     try:
         active = open(os.path.join(d, ".active")).read().strip() or d
@@ -522,6 +524,8 @@ def collect(d, hist):
 
 def render_text(st):
     """STATUS.txt (format unchanged; other scripts grep the 'generated:' line)"""
+    if st.get("kind") == "relabel":
+        return render_relabel(st)
     thr, total = st["throttle"], st["total"] or 1
     adapt = ""
     if "active" in thr and st["running"] and not st["paused"]:
@@ -557,6 +561,158 @@ def render_text(st):
                 lines.append(f"generation: {when(st['gen_done_at'])}")
                 lines.append(f"finished:   {when(st['finish_at'])}   (if it keeps running at this speed)")
         lines.append(f"rescored:   0 (starts after the generation)")
+    lines.append(f"log:        {st['log']}")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- relabelling runs (run kind "relabel")
+# RUN_DIR/.kind = "relabel": relabel_chunks.sh relabels existing chunks (root + every child move). Same status
+# keys as a generation run where they mean the same, so the page's shared parts need no second code path.
+def run_kind(d):
+    try:
+        return open(os.path.join(d, ".kind")).read().strip()
+    except OSError:
+        return ""
+
+
+def relabel_index(d):
+    """chunks.tsv: one row per finished file (name, positions, seconds, raw bytes, stored bytes, time)"""
+    rows = []
+    try:
+        for ln in open(os.path.join(d, "chunks.tsv")):
+            f = ln.rstrip("\n").split("\t")
+            if len(f) >= 6:
+                rows.append(dict(name=f[0], positions=int(f[1]), seconds=int(f[2]), bytes=int(f[3]),
+                                 stored=int(f[4]), at=int(f[5])))
+    except (OSError, ValueError):
+        pass
+    return rows
+
+
+def relabel_done(d, cache=None, rows=None):
+    """positions relabelled so far: finished files (index) + finished parts of the file in progress + an
+    estimate for the part being written (movegen's partition files: records of 19 + 4 x moves bytes)"""
+    rows = relabel_index(d) if rows is None else rows
+    cache = {} if cache is None else cache
+    names = {r["name"] for r in rows}
+    pos = sum(r["positions"] for r in rows)
+    per = sum(r["bytes"] - 12 for r in rows) / pos if pos else 49.3
+    done, partial, final_tmp = pos, {}, {}
+    try:
+        with os.scandir(os.path.join(d, "out", "parts")) as it:
+            for e in it:
+                n = e.name
+                m = re.match(r"(.+\.pol1\.tmp)\d+$", n)
+                if m:
+                    partial[m.group(1)] = partial.get(m.group(1), 0) + e.stat().st_size
+                elif n.endswith(".pol1.tmp"):
+                    final_tmp[n] = e.path
+                else:
+                    m = re.match(r"(.+)\.p\d+\.pol1$", n)
+                    if m and m.group(1) not in names:
+                        if e.path not in cache:
+                            cache[e.path] = pol1_count(e.path)
+                        done += cache[e.path]
+    except OSError:
+        pass
+    done += sum(int(b / per) for b in partial.values())
+    # a part whose partition files are gone but which is not renamed yet (a moment at its end)
+    done += sum(pol1_count(p) for n, p in final_tmp.items() if n not in partial)
+    return done
+
+
+def collect_relabel(d, hist):
+    now = time.time()
+
+    def num(name):
+        try:
+            return int(open(os.path.join(d, name)).read().split()[0])
+        except (OSError, ValueError, IndexError):
+            return 0
+
+    def text(name):
+        try:
+            return open(os.path.join(d, name)).read().strip()
+        except OSError:
+            return ""
+
+    try:
+        target, workers = (int(x) for x in open(os.path.join(d, ".args")).read().split())
+    except (OSError, ValueError):
+        target, workers = 0, 0
+    total = num("total.positions") or target
+    rows = relabel_index(d)
+    done = relabel_done(d, rows=rows)
+    hist.append((now, 0, done))
+    hist[:] = [h for h in hist if now - h[0] <= 3600]
+    run = alive(d)
+    paused = os.path.exists(os.path.join(d, ".paused"))
+    ready = text("relabel.ready").split(" ")[0] == str(target) and target > 0
+    started = os.path.exists(os.path.join(d, "settings.used"))
+    state = ("PAUSED" if paused else "running") if run else "FINISHED" if ready else \
+        "not running" if started else "not started"
+
+    def rate(span, least):
+        h = [x for x in hist if now - x[0] <= span]
+        if len(h) >= 2 and h[-1][0] - h[0][0] >= least:
+            return (h[-1][2] - h[0][2]) / ((h[-1][0] - h[0][0]) / 60)
+        return None
+
+    rate_h, rate_3 = rate(3600, 1) or 0.0, rate(200, 100)
+    chunk_rows = [r for r in rows if r["name"].startswith("data.c")]
+    log = os.path.join(d, "pipeline.log")
+    st = dict(updated=now, run_dir=d, active=d, kind="relabel", state=state, running=run, paused=run and paused,
+              title="Relabelling of the 4B set", settings=text("settings.used"),
+              current=text("current") if run else "", target=target,
+              total=total, workers=workers, generated=0, unique=0, pieces_done=0, pieces_target=0, piece_size=0,
+              rescoring=True, chunks=num("chunks.target"), chunks_done=len(chunk_rows),
+              val_done=any(r["name"] == "val" for r in rows), rescored=done, base_n=done if state == "FINISHED" else 0,
+              stored_bytes=sum(r["stored"] for r in rows), raw_bytes=sum(r["bytes"] for r in rows),
+              rate_gen=0.0, rate_rescore=rate_h, rate_gen_3m=None, rate_rescore_3m=rate_3,
+              hist_minutes=(hist[-1][0] - hist[0][0]) / 60 if len(hist) >= 2 else 0,
+              throttle=throttle_info(d), log=log, log_tail=log_tail(log), pieces=[], segments=[],
+              chunk_table=[dict(chunk=int(r["name"][6:]), positions=r["positions"], minutes=r["seconds"] / 60,
+                                mb=r["stored"] / 1e6, at=r["at"]) for r in chunk_rows],
+              phase="finished" if state == "FINISHED" else "relabel")
+    st["problem"] = ""                     # why a run that should be running is not: the log's last ERROR line
+    if not run and state != "FINISHED":
+        try:
+            with open(os.path.join(d, "pipeline.log"), "rb") as f:
+                f.seek(max(0, os.path.getsize(f.name) - 4000))
+                last = [l for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()][-1:]
+            if last and "ERROR" in last[0]:
+                st["problem"] = last[0].split("ERROR:", 1)[-1].strip()
+        except OSError:
+            pass
+    if state != "FINISHED" and rate_h > 0 and total > done:
+        st["eta_rescore_h"] = (total - done) / rate_h / 60
+        st["finish_at"] = now + st["eta_rescore_h"] * 3600
+    return st
+
+
+def render_relabel(st):
+    thr, total = st["throttle"], st["total"] or 1
+    adapt = ""
+    if "active" in thr and st["running"] and not st["paused"]:
+        game = ", game detected (GPU 3D)" if "game" in thr.get("raw", "") else ""
+        adapt = f" (adaptive: {thr['active']} of {thr['max']} engines active, other programs {thr.get('other', 0)} % CPU{game})"
+    lines = [f"DarkHorse relabelling run      (updated {time.strftime('%F %T', time.localtime(st['updated']))})",
+             f"state:      {st['state']}{adapt}",
+             f"target:     {fmt(st['total'])} positions (root + every move, {st['workers']} workers)",
+             f"settings:   {st['settings'] or 'not started yet'}"]
+    if st["current"]:
+        lines.append(f"now:        {st['current']}")
+    if st.get("problem"):
+        lines.append(f"stopped by: {st['problem']}")
+    lines.append(f"relabelled: {fmt(st['rescored'])} of {fmt(total)} ({100 * st['rescored'] / total:.1f} %), "
+                 f"{st['chunks_done']} of {st['chunks'] or '?'} chunks, validation set "
+                 f"{'done' if st['val_done'] else 'not done'}")
+    if st["rate_rescore"] > 0 and "finish_at" in st:
+        lines.append(f"speed:      {st['rate_rescore'] / 1e3:,.0f}k positions/min (last hour)")
+        lines.append(f"estimate:   done in ~{st['eta_rescore_h']:.1f} h of running time")
+        lines.append(f"finished:   {when(st['finish_at'])}   (if it keeps running at this speed)")
+    if st["stored_bytes"]:
+        lines.append(f"files:      {st['stored_bytes'] / 1e9:.1f} GB in out/ ({st['raw_bytes'] / 1e9:.1f} GB unpacked)")
     lines.append(f"log:        {st['log']}")
     return "\n".join(lines) + "\n"
 

@@ -131,7 +131,9 @@ class _WeightAverages:
 
 def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False,
         log_every=50, precision="tf32", print_every=2000, limit_train_batches=None,
-        limit_val_batches=None, avg=False, avg_opts=None):
+        limit_val_batches=None, avg=False, avg_opts=None, extra_val=()):
+    """extra_val: [(suffix, loader)] further validation sets, logged as val<suffix>/* (e.g. "_cap" ->
+    val_cap/*, and val_ema_cap/* for the averaged weights)"""
     dev = torch.device("cuda")
     model.to(dev)
     optimizers, schedulers = model.configure_optimizers()
@@ -214,7 +216,7 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
                 writer.close()
                 print(f"paused: checkpoint after epoch {epoch} batch {i + 1}/{n_train} "
                       f"(global step {global_step}) in {last}", flush=True)
-                for loader in (train_loader, val_loader):
+                for loader in (train_loader, val_loader, *(ld for _, ld in extra_val)):
                     if hasattr(loader, "close"):
                         loader.close()
                 return
@@ -248,6 +250,19 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
         if log.acc and train_epoch == train_epoch:
             log.acc["val/train_loss"] = (train_epoch, 1.0)
         log.flush_val(global_step - 1)
+        extra_losses = {}
+
+        def run_extra(prefix):
+            for suffix, loader in extra_val:
+                log.rename, log.mode = ("val", f"{prefix}{suffix}"), "val"
+                with torch.no_grad(), autocast:
+                    for j, vb in enumerate(loader):
+                        model.validation_step(vb, j)
+                a = log.acc.get(f"{prefix}{suffix}/loss", (0.0, 1.0))
+                extra_losses[f"{prefix}{suffix}"] = float(a[0] / a[1]) if a[1] else float("nan")
+                log.flush_val(global_step - 1)
+                log.rename, log.mode = None, None
+        run_extra("val")
 
         # ---- epoch end: weight statistics, LR step, .quant export, checkpoint
         log.mode = "epoch"
@@ -282,6 +297,7 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
                 avg_losses[which] = float(a[0] / a[1]) if a[1] else float("nan")
                 log.flush_val(global_step - 1)
                 log.rename, log.mode = None, None
+                run_extra(f"val_{which}")
                 model.save_quantized_bucket(f"{model.run_name}-{which}_{epoch}.quant")
                 model.to(dev)
                 averages.swap(which)
@@ -298,8 +314,9 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
         print(f"epoch {epoch} done: {n_train} batches in {train_time:.0f} s "
               f"({(n_train - first) / train_time:.1f} it/s), {n_val} val batches, val/loss {vl:.4f}"
               + (f", train/loss {train_epoch:.6f}" if train_epoch == train_epoch else "")
-              + "".join(f", {k} {v:.6f}" for k, v in avg_losses.items()), flush=True)
+              + "".join(f", {k} {v:.6f}" for k, v in avg_losses.items())
+              + "".join(f", {k}/loss {v:.6f}" for k, v in extra_losses.items()), flush=True)
     writer.close()
-    for loader in (train_loader, val_loader):     # clean thread shutdown (see close())
+    for loader in (train_loader, val_loader, *(ld for _, ld in extra_val)):     # clean thread shutdown (see close())
         if hasattr(loader, "close"):
             loader.close()

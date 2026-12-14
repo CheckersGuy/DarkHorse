@@ -3,7 +3,7 @@
 (same page as run_status.html) plus forms to queue SPRTs / SPSA runs, a job queue,
 stop buttons and pause/resume of the data run.
 
-    control_server.py [--port 8765] [--run-dir /mnt/c/TrainingData/vrun]
+    control_server.py [--port 8765] [--run-dir DIR] [--no-jobs]
     -> open http://localhost:8765 in the Windows browser
 
 Start it detached:  setsid nohup python3 Training/scripts/control_server.py \
@@ -994,6 +994,9 @@ class LiveCount:
         return self.piece_size
 
     def count(self):
+        if rs.run_kind(self.d) == "relabel":     # a relabelling run: finished files + parts + the part in progress
+            self.value = dict(t=time.time(), generated=0, rescored=rs.relabel_done(self.d, self.cache))
+            return self.value
         gen = 0
         try:
             with os.scandir(os.path.join(self.d, "gen.samples.pieces")) as it:
@@ -1229,11 +1232,21 @@ def ppid(pid):
 
 
 def data_run(action, run_dir):
-    if action not in ("pause", "resume"):
+    if action not in ("pause", "resume", "start"):
         raise Bad("unknown action")
-    r = subprocess.run(["bash", LOCAL_RUN, action], capture_output=True, text=True, timeout=120,
-                       env=dict(os.environ, RUN_DIR=run_dir))
-    return (r.stdout + r.stderr).strip()[-2000:]
+    env = dict(os.environ, RUN_DIR=run_dir)
+    r = subprocess.run(["bash", LOCAL_RUN, action], capture_output=True, text=True, timeout=120, env=env)
+    out = (r.stdout + r.stderr).strip()
+    # "start" is the owner's go: from then on the run also comes back by itself after a reboot
+    if action == "start" and r.returncode == 0 and not os.environ.get("DH_NO_AUTOSTART"):
+        r = subprocess.run(["bash", LOCAL_RUN, "autostart-install"], capture_output=True, text=True, timeout=120, env=env)
+        out += "\n" + (r.stdout + r.stderr).strip()
+        # the page's own autostart entry: without a run folder, so it shows the run of Training/data_run_dir
+        penv = {k: v for k, v in os.environ.items() if k != "RUN_DIR"}
+        r = subprocess.run(["bash", os.path.join(TRAIN, "scripts", "control.sh"), "autostart-install"],
+                           capture_output=True, text=True, timeout=120, env=penv)
+        out += "\n" + (r.stdout + r.stderr).strip()
+    return out[-2000:]
 
 
 # ---------------- status ----------------
@@ -1260,6 +1273,10 @@ def _status_data(run_dir):
     except (OSError, ValueError):
         st = dict(updated=time.time(), state="unknown", running=False, total=0, generated=0, pieces=[],
                   throttle={}, segments=[], text="status.js of the data run not found", log="", log_tail=[])
+    # pause / resume show at once (the run's status file is rewritten only once a minute)
+    if st.get("running") and st.get("state") in ("running", "PAUSED"):
+        st["paused"] = os.path.exists(os.path.join(run_dir, ".paused"))
+        st["state"] = "PAUSED" if st["paused"] else "running"
     st["rescore_runs"] = rs.rescore_runs(rescore_hist)   # cloud_rescore.sh runs (Training/rescore_runs.json)
     with lock:
         st["jobs"] = rs.collect_jobs(known_jobs)
@@ -1750,8 +1767,18 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8765)
-    ap.add_argument("--run-dir", default="/mnt/c/TrainingData/vrun")
+    ap.add_argument("--run-dir", default=None,
+                    help="the data run to show (default: the folder named in Training/data_run_dir, "
+                         "else /mnt/c/TrainingData/vrun)")
+    ap.add_argument("--no-jobs", action="store_true",
+                    help="tests: a second server next to the real one; it starts no queued jobs and no net evaluations")
     a = ap.parse_args()
+    if not a.run_dir:
+        try:
+            a.run_dir = open(os.path.join(TRAIN, "data_run_dir")).read().split("\n")[0].strip() or None
+        except OSError:
+            pass
+        a.run_dir = a.run_dir or "/mnt/c/TrainingData/vrun"
     ThreadingHTTPServer.daemon_threads = True  # open event streams must not block a restart
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
     srv.run_dir = a.run_dir
@@ -1759,11 +1786,13 @@ def main():
     RUN_DIR_FOR_LOGS = a.run_dir
     global machine
     machine = cat.Machine(a.run_dir)
-    threading.Thread(target=scheduler, daemon=True).start()
+    if not a.no_jobs:
+        threading.Thread(target=scheduler, daemon=True).start()
     global live
     live = LiveCount(a.run_dir)
     threading.Thread(target=live.loop, daemon=True).start()
-    threading.Thread(target=cat.auto_eval_loop, daemon=True).start()  # evaluates every net on the common validation set
+    if not a.no_jobs:
+        threading.Thread(target=cat.auto_eval_loop, daemon=True).start()  # evaluates every net on the common validation set
     print(time.strftime("%F %T"), f"control page on http://localhost:{a.port}", flush=True)
     srv.serve_forever()
 

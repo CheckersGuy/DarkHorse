@@ -499,6 +499,146 @@ with the residual build) and compare.
   relabel at a higher budget. Yardstick (label check, 10+ pieces, loss vs the 50k labels): 2.5k labels 0.0035,
   5k 0.0024, 10k 0.0015, 20k 0.0007; NNUE static 0.0125. "Too close": the net's loss against the 2.5k labels
   falls to about the teacher's own error (~0.0035), i.e. the label error is as large as the net's imitation error.
+  **What the yardstick means (owner, 2026-12-13):** it says when training on the CURRENT labels no longer makes
+  sense, not that deeper labels are no better. Open question for future runs: how much the net can take up from
+  deeper labels (e.g. 50k). Known so far (8 x 512 at step 440,400, 10+ pieces): the net's loss vs the 50k labels
+  (0.0085) is the sum of two practically independent parts, net vs 2.5k labels 0.0052 + 2.5k vs 50k labels
+  0.0035 (the embedded NNUE the same way: 0.0088 + 0.0035 = 0.0124); so ~40 % of its error against the deep
+  reference comes from the labels. Upper bound if deeper labels were imitated as well: 5k -11 %, 10k -21 %, 20k
+  -31 %, 50k -39 % on that loss (label cost per 1M positions, value only, 14 workers: 87 / 168 / 329 / 793 s);
+  the real gain is smaller (deeper values are harder to see without search), by an unknown amount. Proposed
+  measurement (not yet run): continue the trained net on the 1M label-check positions (100k held out) once with
+  the 2.5k and once with the 50k labels (value head only, and the whole net at a low learning rate), compare on
+  the held-out part against the 50k labels; then, if it shows something, a pilot with ~20M relabelled training
+  positions. A small net on little data cannot show it (its own error hides the label error). Policy: a deep
+  comparison set is still missing (see transformer_vast.md).
+  **Measured (2026-12-13, details in transformer_vast.md "Label depth, value labels, second pass"):** from scratch
+  on 20M relabelled positions (value only), 10k instead of 2.5k labels, judged against the 50k labels: 4 x 128
+  -0.8 % (7 % of the possible gain), 8 x 256 -3.6 % (29 %); the final 8 x 512 continued for one epoch -2.9 % (11 %).
+  The share taken up grows with the net. **The 1B set's own value labels are weak:** November engine, no
+  database; against 50k values 0.00594, a fresh 2.5k label of the label-check engine with the 9-piece database
+  0.00391 (-34 %; 10-12 pieces -41 %), a 10k label ~0.0016. The best move's score of a policy record is a better
+  value label than its root value (-16..-20 %, worth a ~3.8k search), not a deep one. The 4B set's labels were
+  made with the database already. Rescoring the 1B set's root values (policy labels kept): ~14 h locally at 2.5k,
+  ~47 h at 10k. Owner: "maybe 10k labels is enough"; the next final net ~16 x 1024; a second pass of the 8 x 512
+  over the 1B set runs since 2026-12-13 12:45 (peak rate 5e-4 from the final weights, run tf8x512_vs_1b_p2).
+  **Ceiling matches** (MCTS test switch `--oracle`: values / policy from alpha-beta helper searches, 400
+  evaluations per move): 2.5k-search values vs the value head +54.2 +- 18.1 (228 games), 10k vs 2.5k values
+  +11.1 +- 14.3 (188), 5k value + policy vs the net +70.4 +- 39.8 (62). Owner: the 2.5k teacher is good enough;
+  **the planned relabelling of the 4B set is root + every child move at 2.5k with today's engine and the 9-piece
+  database**, the full 4B (owner): 18.5 days locally; proven positions get child moves too; database positions
+  are looked up, not searched. It is set up as a managed data run like the old generation run (page, throttle
+  modes, pause, autostart): run folder `TrainingData/relabel4b` (`.kind` = relabel), work script
+  `Training/scripts/relabel_chunks.sh`, started by `local_run.sh` or the page's Start button. **Not started:
+  the owner gives the go** (Start on the Data run tab = start + autostart). `Training/data_run_dir` names the
+  run the control page shows (control.sh / local_run.sh / dh_status.py default to it). Output: packed chunks
+  `out/data.cN.dhz` (~80-87 GB for 4B), index `chunks.tsv`. Details and tests: transformer_vast.md.
+  **Decision (owner, 2026-12-13, evening): the next net on the relabelled 4B data stays 8 x 512** (not 16 x 1024).
+  Why (owner): the cost; no sign that the net was clearly limited by its size, it kept improving with more data;
+  4x the data; stronger labels (today's engine, database). One pass over 4B = ~60 h of a 5090 (the 1B pass took
+  ~15 h), ~$40. Owner's guess: several epochs will gain a lot, "up to 5 on the 4B data" (~$200 for five; no
+  direct measurement yet; proposal: decide pass by pass + a local epochs-vs-fresh-data test).
+  **Move-score head (owner, 2026-12-13 evening, test queued):** `train_transformer.py --move-value ce|score` = a
+  second from-to head that predicts every legal move's label score (default off, bit-identical), next to the
+  policy head; validation rows "move scores" / "both heads". Why: size and data alone are estimated to end near
+  regret 4, the owner wants 2 to 3. Details and the queued runs: transformer_vast.md.
+  **Later the same evening (owner): "Right now I am leaning towards a 16x768"** for that run, within 10 days of a
+  5090 (one pass over 4B = 10-11 days, ~$160-180, 118M weights, 4.5x fewer evaluations in the search); a size
+  experiment "later on". A leaning, not yet a decision. Background: the 8 x 512's regret fell ~15 % per
+  doubling of data (7.3 after 1B), which extrapolates to 4-5 on the 4B plan, not 2. Details: transformer_vast.md.
+  **During the relabelling: architecture experiments on the local GPU (owner).** After a look at what Lc0's
+  BT nets do, the owner chose two to test: the board-wide input embedding (`train_transformer.py
+  --board-embed 64`) and more, smaller heads (`--heads 16`). SwiGLU (`--ffn swiglu|glu`, switch exists) and the
+  rest are not tested. Protocol and results: transformer_vast.md "Architecture experiments".
+  Before that, the same day: **a 16 x 1024 on the relabelled data; postponed for cost** (one pass over 4B
+  ~16-20 days of a 5090, ~$230-290; training locally not worth it). Estimates, what is missing (multi-GPU,
+  memory check), the capture-set measurement and a Vast price scan: transformer_vast.md.
+  **Chunk reader (2026-12-13):** `train_transformer.py --train-chunks DIR` reads the relabelling run's chunks
+  (`data.cN.dhz` packed or raw) in order instead of one file (`Experimental.ChunkedPolicyDataSet`): packed chunks
+  are unpacked one ahead with `movegen unpack` and deleted after use (~1 GB of scratch), `--chunk-wait` waits for
+  chunks still to come (training next to the relabelling), `--resume` continues in the right chunk. Measured with
+  10M-position chunks: switch 20 ms, packed ceiling 0.62M positions/s (5090: 8 x 512 needs 21k). Details and
+  checks: transformer_vast.md.
+  **int8, measured (2026-12-13, details and table in transformer_vast.md):** post-training int8 of the four big
+  products on the final 8 x 512 (PyTorch simulation, `scripts/tf_int8_study.py`): best recipe (per-channel
+  prescale, unsigned codes after the GELU, mean offsets, bias correction) picks the fp32 net's top move in
+  98.0 % of 100k positions, regret +0.05 +- 0.05, value loss +0.1..0.3 % +- 0.13; naive int8 92.1 %, regret
+  +0.32; int8 weights alone cost nothing, the loss is in the activations; fp8 is worse (94.6 %) and cannot run
+  on the 3060 Ti. No Elo measurement and no int8 kernels yet. Owner (same evening): a quantisation-aware
+  fine-tune is worth testing ("at most having QAT should not hurt if we really stick to int8 inference"):
+  switch `train_transformer.py --int8-qat RECIPE --init-from NET`, test on the final 8 x 512 running.
+  **Labelling scheme (owner's question, 2026-12-13 evening):** per-move searches against one multi-PV search of
+  the root (engine test switches `--children_mpv K`, `--children_same_depth`, `--children_depths`, default off,
+  bench unchanged). The owner leans towards multi-PV (every move scored at the same depth; a leaning, no decision).
+  Measured on 37,666 positions against deep labels of both kinds: multi-PV with all moves needs about twice the
+  nodes for the per-move scheme's accuracy at 1.25k .. 10k per move (regret of the label's best move at 2.5k: 4.39
+  against 3.37), its root value is no better (3.35e-3 against 3.23e-3 for the per-move root search, 2.58e-3 for
+  the per-move best child); the per-move scheme's sibling scores do come from uneven depths (7 / 8 / 11 plies).
+  Whether same-depth labels are easier to learn is tested by a training comparison (12.45M positions labelled
+  both ways, files in `TrainingData/mpvtest`). Details: transformer_vast.md "Labelling scheme".
+  **Later the same evening (details: transformer_vast.md "Cheaper or better per-move labels"):** 10.7 % of the
+  searched move scores (11.9 % of the root values) are only bounds (a search cut off by its node budget inside a
+  depth that had failed high / low); they hold about half of the label error, but they are the symptom of unstable
+  positions: with the failing depth finished the same moves are as wrong (9.57 -> 9.31e-3). The owner's "finish
+  the depth" (`--label_finish`) removes the bounds but costs +41 % nodes; at matched cost the per-move labels get
+  worse (regret 3.65 against 3.37), multi-PV gains (4.39 -> 3.99, still behind per move). Most accurate at equal
+  cost: no root search (root value = best move's score) + early stop of clearly worse moves, the saved nodes given
+  back (regret 3.02 / root value error 2.15e-3 at "300 behind after 25 %", 2.73 / 2.07 at "300 behind after 10 %",
+  against 3.37 / 3.23). The training comparison's second label set is multi-PV + finish at matched cost (no
+  bounds, one depth). MCTS as the labeller (owner's question): at equal throughput ~10x (5090) to ~30x (3060 Ti)
+  smaller than today's label search by match-result estimates; direct measurement queued.
+  **Decision (owner, 2026-12-13, 21:45): "I dont think the labels make much of a difference. We should stick with
+  finishing the depth though. Lets skip all tests. We add finishing the depth and we remove the search at root."**
+  The 4B relabelling keeps the per-move scheme with two engine options: `--label_finish 300` (a search at its node
+  limit finishes the depth in progress; no bound labels; cut off only 300 % past the limit, 0.3 % of the searches)
+  and `--children_no_root` (the position's value = its best move's score). Budget unchanged (2500,2500,1500,750):
+  measured +27 % CPU against the old settings (3,000 positions), so ~23.5 days locally instead of 18.5 (my choice of
+  the unchanged budget, not stated by the owner; NODES in relabel.env scales it). Set up: `relabel_chunks.sh` reads
+  LABEL_ARGS (relabel.env; part of settings.used), `relabel4b/bin` holds the new engine builds (bench 1842465; the
+  old ones in `bin_prev/`). All other label test switches are removed from the engine (multi-PV labels, same-depth
+  prototype, early stop, capped windows, finishing only failing depths, diagnostics); the full set is kept as
+  `experiments/2026-12-13/labelscheme/label_switches.patch` (applies to the sources before the two options) and in
+  the session scratchpad `mpv/backup/all_switches/`. Checked: default labels and labels with both options
+  identical to the evening's test build (3,000 positions each); 20,000 positions through `movegen rescore` with
+  the options. Cancelled: the training comparison of label sets (labelling stopped at 10M of 12.45M) and the MCTS
+  label measurement. **Started 2026-12-14 01:25 on the owner's go** (budget unchanged,
+  ~23.5 days; autostart installed; my local GPU training runs wait while it runs). **Net for it (owner,
+  2026-12-14): 8 x 512, possibly 3 epochs, on interruptible (spot) machines at about half the price**
+  (`scripts/spot_train.sh`, `spot_pull.sh`, `train_transformer.py --ckpt-minutes`; tested with kills).
+  **int8 in the MCTS engine's own kernels** (`--q8 1`, NAME.q8 from `scripts/export_q8.py`; the four big products
+  per block + smolgen's compress projection): 1,219 -> 1,023 us per batch of 16 (1.19x; 1.34x at batch 64); at
+  800 evaluations int8 vs fp16 +6.1 +- 12.0 (396 games); a QAT fine-tune gave nothing measurable (QAT int8 vs
+  float control +1.7 +- 10.7, vs post-training int8 +5.2 +- 11.0); int4 and a smolgen restructure were dropped.
+  **Structure test (2026-12-14):** at width 256, 12 layers with a 1.5x feed-forward layer beat 8 layers at 4x at
+  equal weights (regret 15.85 against 16.22 / 16.25, value loss -3..4 %), 8 layers at 1.5x lost ~1.3 %; in the
+  own kernels at width 512 the 12-layer net is 8 % (fp16) / 20 % (int8) slower, the 8-layer narrow one 1.35x /
+  1.22x faster. **Owner: no change, the net structure stays (8 x 512, feed-forward 4x, smolgen).** Weight
+  averaging exists as `train_transformer.py --avg` (EMA + SWA; untested on a real run).
+  **CPU labelling and local GPU jobs one after the other** (2026-12-13): the GPU bridge stalled and a training run
+  was killed while a 12-engine deep labelling run ran beside it.
+  **Local GPU jobs:** through `scripts/gpu_cap.py 0.6` (4.9 GB limit) and one PyTorch process at a time: the
+  owner's PC froze on 2026-12-13 while a study filled the card and other PyTorch test processes ran beside it.
+  **int8 / fp8 inference (2026-12-13, survey + proposal; details transformer_vast.md):**
+  Lc0 has no released int8 kernels (only TensorRT through ONNX Runtime; its proposed BT6 format carries a
+  post-training int8 recipe: four sites per block, per-channel prescale, value-head refit; no Elo numbers). Our
+  own kernels can use int8 tensor-core operands on every RTX card (2x the products per instruction, half the
+  bytes; expected ~1.5x for the 8 x 512); fp8 needs RTX 40 / 50, not the 3060 Ti. Everything can be tested on
+  the finished 8 x 512 without a training run (offline accuracy table, one-product speed test, equal-evaluation
+  match through LibTorch), then the kernel path and an SPRT.
+  **Own kernels on a rented 5090** (same day): correct; 33k evaluations/s at batch 16 (3060 Ti 15k), 63k at 64,
+  73k at 384 = PyTorch's ceiling on that card; in the search at 100 ms 2,990 evaluations per move with batch 16,
+  5,070 with 64 (3060 Ti ~1,300), nothing more beyond 64. The owner then planned to kill the Vast instance
+  (label-depth test stopped, second pass at step ~26,000; checkpoints and logs copied home).
+- **Relabelling includes capture positions (owner, 2026-12-13):** "Once we do some relabeling at a higher node-count
+  we will include capture positions as well." = the capture set (CAP1: positions with >= 2 capture options, root
+  value + a score per capture; 59.2M training positions) is relabelled at the higher budget together with the
+  quiet positions. Single forced captures get no label and need none (owner): the search follows them and takes
+  the value of what comes after. Correction of an earlier claim of mine: the value head IS trained on the capture
+  set's root values (the capture rows are part of the value loss, 121 per 2,048 quiet rows); 8 x 512 run at step
+  430,800: value loss 0.00387 on the capture validation set vs 0.00330 on new.val. So the net can evaluate a
+  position with a choice between captures directly: switch `--capture_direct` (see the MCTS paragraph below).
+  State at the time: value loss vs the 2.5k labels (10+ pieces) 0.0052, the teacher's own error ~0.0035:
+  relabelling is not due yet by the teacher-distance yardstick.
 - **Captures for a pure policy player (owner, 2026-12-09, after the first transformer net):** the data has only quiet
   positions and the 128-move encoding cannot describe captures. Plan: keep the existing data; measure with an
   instrumented generator run (same sampling rule as the 1B set: nodes=1500 prob=0.05) the share r of positions with
@@ -506,6 +646,79 @@ with the residual build) and compare.
   higher weight), label every capture option with the usual node budget (new child-move format: from, landing square,
   captured pieces for ambiguous paths), mix them in; policy head from-square x to-square (32 x 32, Lc0 style), the
   quiet targets map from the 128 codes to from -> to.
+
+- **MCTS research engine `DarkHorse-MCTS` (owner, 2026-12-12; `Checkers/CheckerEngineMCTS/`, next to CheckerEngineX):**
+  PUCT search with the transformer policy on the GPU (LibTorch from the training venv) and the NNUE value net until
+  the transformer has a value head; same match protocol as MainEngine. Build only with `cmake -DDH_MCTS=ON .`
+  (target DarkHorse-MCTS, off by default); net export `Training/scripts/export_transformer.py`. First matches with
+  the local 8 x 256 test net (MCTS 100 ms, mixed_40_100, TB search + adjudication): vs alpha-beta 1 ms +107 +- 59
+  (21 games), vs 10 ms -74 +- 20 (201 games). Policy cache by position (transpositions; default on): SPRT vs no
+  cache at 10 ms **H1 +49.1 +- 8.8** (1,026 games). Transpositions merged in the search (graph search, `--dag`,
+  default on; node = position + the positions that can still be repeated, so repetitions stay exact): SPRT vs the
+  tree at 10 ms **H1 +14.7 +- 5.8** (2,316 games). Default net (owner, 2026-12-12): `Networks/mcts/default.pt` ->
+  the 5090 run's 16 x 512 checkpoint (step 29,400). **TensorRT back end** (11.5 from the training venv; used
+  automatically on a GPU when NAME.onnx is next to NAME.pt, export_transformer.py writes both; plan compiled per GPU
+  at the first start and checked against LibTorch before use, because TensorRT silently miscompiled the policy
+  head in its first form): a batch of 16 in 1.82 ms instead of 3.41 ms (16 x 512, 3060 Ti), 1.8x the evaluations
+  at equal time; SPRT vs LibTorch at 10 ms **H1 +157.2 +- 12.7** (1,026 games). With all of that, MCTS 100 ms vs
+  alpha-beta 10 ms again: -63 +- 18 (201 games): the self-play gains do not carry over. The 5090 run (16 x 512, policy
+  only) was paused at step 48,600 (regret 13.6; checkpoint copied locally); **the next 5090 run is 8 x 512 with a value
+  head (owner, 2026-12-12)**: flat value head (Lc0), value CE x 1 (Lc0's loss balance; weight 50 hurt the policy) and
+  smolgen (local 8 x 256 tests: value loss -10..-14 %, regret 19.1 -> 16.2, no slower). MCTS matches run one game at a time
+  (the engines share the GPU). Design, options, checks, ranked ideas: `Training/notes/transformer_vast.md`.
+  Evening of 2026-12-12: CUDA graphs (evaluations per move ~2x for the smolgen net), solver with proof distances
+  (default, owner; SPRT 10 ms stopped at +3.9 +- 6.2), `--net_value 1` (leaf value from the transformer's value head;
+  as good as the NNUE leaf with the 6,000-step test net), default net = the 8 x 256 smolgen test net; vs alpha-beta
+  10 ms at 100 ms now -23.5 +- 29.8 (NNUE leaf) / -27.0 +- 21.8 (value head). Transformer value targets are no longer
+  clamped to +-500 (`--value-clamp 0` default, owner). cpuct scan at 10 ms: optimum 1.0-1.25 (+5..8 vs 1.5). The
+  8 x 512 run (smolgen, flat value head, CE x 1, unclamped values) runs on a second rented 5090 (~15 h, from
+  2026-12-12 19:10).
+  **Finished 2026-12-13 10:15** (487,535 steps, one pass over the 1B set; net `Networks/mcts/tf8x512_final.*`, snapshot
+  `Networks/tf8x512_vs_1b_snap/step487535.pt`). Final validation (embedded NNUE in brackets): value loss 0.00322
+  (0.00665), 9+ pieces 0.00420 (0.00824), regret 7.32 (22.02), top-1 93.1 % (87.9 %), CE 1.2465 (1.4546); label
+  check 10+ pieces vs the 50k labels 0.00845 (0.01243), vs the 2.5k labels 0.00510 (0.00876); captures regret 3.15
+  (most material 56.88). As a pure policy player (one evaluation, no search; 4,001 games each, mixed_40_100): vs
+  the NNUE policy net alone **+268.6 +- 10.3**, vs alpha-beta depth 1 **+51.4 +- 7.6** (step 79,200: -60.7), depth 2
+  **-11.4 +- 7.1**, depth 3 **-80.2 +- 7.1**: just below a depth-2 search.
+  MCTS with the final net and the latest engine at 100 ms vs alpha-beta 10 ms (mixed_40_100, TB search +
+  adjudication, 3060 Ti): **-3.4 +- 15.8** (202 games, W-L-D 34-36-132, penta [0 12 79 10 0]; step 102,000 with
+  the engine of that time: -24.4 +- 18.1).
+  Policy only vs alpha-beta with the node budget of a 1 ms search (2,300 nodes, 8-piece TB search; policy on the
+  CPU): **-232.8 +- 7.3** (4,002 games, W-L-D 65-2406-1531); the NNUE policy alone against the same opponent:
+  -429.1 +- 12.6 (2 wins). Ladder of the final net as a pure policy player: depth 1 (~35 nodes) +51, depth 2
+  (~90) -11, depth 3 (~220) -80, 1 ms (2,300) -233: it plays like a ~100-node search, far below its teachers (value
+  labels 2.5k nodes, policy labels in effect ~20k). Details and the label-depth tests: transformer_vast.md.
+  **Own CUDA back end (2026-12-13, owner):** `--backend own` = the engine's own kernels (tf_kernels.cu, embedded
+  as PTX, driver API only; weights NAME.dht from export_transformer.py); target `DarkHorse-MCTS-own` is built
+  without LibTorch / TensorRT (needs only the NVIDIA driver; the route to a small CheckerBoard DLL). The whole
+  net is one kernel launch (blocks walk a phase table with barriers). Batch of 16 (8 x 512, 3060 Ti): 1.07 ms vs
+  TensorRT 1.15 ms (first version 1.51; second pass 1.24: fp16 partial sums on the tensor units, operands loaded a step
+  ahead, results written in whole 32-byte sectors, polynomial GELU; third pass: smolgen's small layers as a side
+  track on a few blocks beside the q / k / v product, phases as separate functions because the product needs
+  every register, blocks report "done" at a barrier before they read their next op, the next product's first
+  weights fetched while waiting there, tokens and results in mapped host memory = one stream operation per
+  evaluation); in the engine 12.2k vs 11.9k evaluations/s (1.08 vs 1.10 ms per batch; per move at 100 ms 1,300 vs 1,277);
+  more accurate than TensorRT's fp16 plan (largest logit difference to fp32 0.026 vs 0.051, mean 0.0015 vs 0.0042). Self-check at every start. auto = TensorRT, then own, then LibTorch.
+  Details, checks, what was tried, the Triton comparison: `Training/notes/transformer_vast.md`.
+  **Transformer only (owner, 2026-12-13):** the MCTS engine no longer uses or embeds the NNUE nets (all builds;
+  `--net_value`, `--threat`, `--no_mlh` removed; a net without a value head is refused). Quiet positions take value
+  and policy from one evaluation; a capture position's value is the minimax over its forced capture sequences of
+  the quiet positions behind them (value head, cache, exact results). `--capture_direct 1` (default since 2026-12-13): only
+  single forced captures are followed, a position with a choice between captures is evaluated by the net itself
+  (10 ms: 166 instead of 149 simulations per search at equal evaluations). SPRT 1 vs 0 (10 ms, [0, 2], net step 410,400, mixed_40_100, TB search + adjudication): **H1 +6.9 +- 3.9** (4,396 games, W-D-L 814-2,855-727, penta [0 271 1573 350 4], LLR 2.97; no decision at my 4,000-game cap, LLR 2.82, then continued on new openings to a bound over all games, `scratchpad sprt_continue.py` = Sprt.h's LLR ported; the 396 added games alone +4.4 +- 13.3). **Default 1 since 2026-12-13** (owner's point: only positions with a choice between captures need an evaluation); `--capture_direct 0` = the full resolution. Capture nodes now cost evaluations (10 ms:
+  145 simulations per search instead of 194); `--headroom 8` (default) lets the capture leaves that overflow a
+  batch go in the same GPU call (+3.1 % evaluations at 100 ms). Against the build with NNUE capture values (10 ms,
+  601 games each, W-D-L): net step 102,000 105-367-129, -13.3 +- 11.3; net step 410,400 117-380-104,
+  **+8.1 +- 10.5**. Rule (owner): compare MCTS versions with the latest net; an early net makes the value head
+  look worse than it is. SPRT 8 vs 0 (10 ms, [0, 2], net step 410,400, mixed_40_100, TB search + adjudication): **H1 +9.2 +- 4.6** (3,216 games, W-D-L 622-2,057-537, penta [0 195 1133 280 0]); default 8.
+  **CheckerBoard DLL of the MCTS engine (2026-12-13):** target `DarkMCTS` (Windows, `-DDH_MCTS=ON
+  -DDH_MCTS_NET=NAME.dht`), file `DarkHorse-MCTS-0.1.dll`, 56.6 MB (54.5 MB fp16 weights; lossless coding would
+  save at most 15 %, int8 weights half: not decided). Embeds only the weights and the kernels; needs egdb64.dll
+  next to it and an NVIDIA driver; without a usable GPU it says "NO GPU SEARCH: reason" and plays the first legal
+  move. Own registry key `HKCU\Software\DarkHorseMCTS`; `set hashsize` = search memory (graph + policy cache).
+  `-DDH_TEST_REGISTRY=ON` builds `...-test.dll` for "set" tests. Behaviour, build steps and tests:
+  `Training/notes/transformer_vast.md`. The DLL in the owner's Windows folder embeds the final net (step 487,535)
+  since 2026-12-13 10:24, with capture_direct on since 10:34.
 
 ## 8-bit input layer and engine speed (2026-12-02)
 

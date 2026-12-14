@@ -6,6 +6,7 @@ import pytorch_lightning as pl
 from torch.optim import Adam, AdamW
 from ranger import Ranger
 import os
+import time
 import struct
 import numpy as np
 import torch.nn as nn
@@ -506,9 +507,11 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
 
     def __init__(self, run_name, l1=256, label_mode="soft", temperature=50.0,
                  tie_tol=10.0, blunder_cp=50.0, num_buckets=128, residual=False, res_buckets=None,
-                 res_depth=4):
+                 res_depth=4, ft_head=False):
         """l1 = width of ONE accumulator half (the C++ template's L1). residual / res_buckets /
-        res_depth: the residual hidden stack as in ValueNetwork (engine DH_POLICY_RES)."""
+        res_depth: the residual hidden stack as in ValueNetwork (engine DH_POLICY_RES).
+        ft_head: 1024 outputs = from-to pairs (ftmoves.py; quiet moves and captures) instead of the
+        128 quiet-move codes."""
         super().__init__()
         assert label_mode in ("soft", "hard")
         self.save_hyperparameters()
@@ -528,7 +531,7 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
 
         self.accu = nn.Linear(120, 2 * l1)
         self.layer_one = BucketLinear(l1, L2, self.num_buckets)
-        self.n_out = 128
+        self.n_out = 1024 if ft_head else 128
         self.residual = residual
         if residual:
             self.res_buckets = rb = res_buckets or self.num_buckets
@@ -1198,8 +1201,10 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
     Use it for validation so every validation epoch sees the same samples."""
 
     def __init__(self, batch_size, buffer_size, file_path, shuffle=True, one_pass=False,
-                 rotate=False, limit=0, min_pieces=0, low_keep=0.0):
+                 rotate=False, limit=0, min_pieces=0, low_keep=0.0, value_clamp=500):
         super().__init__()
+        # fill_compact's root values clamped to +-value_clamp (0: not clamped; needs the loader of 2026-12-12)
+        self.value_clamp = int(value_clamp)
         # rotate: every pass over the file starts at a random record, so the shuffle
         # buffers (blocks of buffer_size consecutive samples) differ between epochs
         self.rotate = rotate
@@ -1226,6 +1231,12 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
         self._served = 0
 
     def _make_loader(self):
+        loader = self._make_loader_plain()
+        if self.value_clamp != 500:
+            loader.set_value_clamp(self.value_clamp)
+        return loader
+
+    def _make_loader_plain(self):
         if self.min_pieces:   # needs the loader with the min_pieces option (2026-12-06)
             return string_sum.PolicyBatchProvider(self.file_path, self.buffer_size, self.batch_size, self.shuffle,
                                                   self.rotate, self.limit, self.min_pieces, self.low_keep)
@@ -1291,6 +1302,258 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
         return (evals.reshape(B, 1), buckets.reshape(B, 1),
                 inputs.reshape(B, 120), q_score.reshape(B, 128),
                 q_mask.reshape(B, 128), blk_rows, blk_bucket, pos)
+
+
+class ChunkedPolicyDataSet:
+    """Training data as a series of chunk files read in order, e.g. the output of the relabelling run
+    (scripts/relabel_chunks.sh): DIR/data.cN.dhz (packed with `movegen pack`) or DIR/data.cN.children.samples
+    (raw POL1), N = first, first + 1, ... Takes the place of PolicyBatchDataSet in ThreadedBatchLoader for a
+    training set (an endless stream of batches).
+
+    Every chunk is read once per pass: its (positions // batch size) whole batches from a Rust loader of its own
+    (shuffle buffers inside the chunk; the positions left over, fewer than one batch, are a random few of its
+    last buffer), then the next chunk; after the last chunk the first comes again. Chunks
+    are not mixed with each other, so each one should be a random sample of the whole set (the relabelling run's
+    chunks are). A packed chunk is unpacked into `scratch` with `movegen unpack` while the chunk before it is
+    still being read, and the unpacked copy is deleted when it has been read: at most two unpacked chunks are on
+    disk (~1 GB for chunks of 10M positions).
+
+    wait=True: a chunk that is not there yet is waited for (training next to a running relabelling). The files
+    must appear complete, i.e. be written under another name and renamed (relabel_chunks.sh and rsync do that);
+    `count` must be given then. positions: length of a pass when it cannot be counted (chunks still missing);
+    otherwise missing chunks count with the mean size of those present.
+    start_at(batches): for a resumed run, continue where a run stands after that many batches (in the chunk it
+    had reached, after as many batches as it had taken from it; that chunk is shuffled anew, so a few of its
+    positions come twice and as many not at all in this pass).
+    Shutdown: stop_waiting(), then close the loader that reads from this set, then close()."""
+
+    one_pass = False
+
+    def __init__(self, batch_size, buffer_size, chunk_dir, first=1, count=0, wait=False, positions=0,
+                 value_clamp=500, shuffle=True, movegen=None, scratch=None, threads=4, poll=30.0, log=print):
+        import threading
+        self.batch_size, self.buffer_size = int(batch_size), int(buffer_size)
+        self.dir, self.first, self.wait = chunk_dir, int(first), bool(wait)
+        self.value_clamp, self.shuffle = int(value_clamp), shuffle
+        self.threads, self.poll, self.log = int(threads), float(poll), log
+        self.movegen = movegen or os.environ.get("DH_MOVEGEN") or os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "Rust", "target", "release", "movegen")
+        self.scratch = scratch or os.path.join(chunk_dir, ".unpacked")
+        if not os.path.isdir(chunk_dir):
+            raise SystemExit(f"chunk folder {chunk_dir} does not exist")
+        if os.path.realpath(self.scratch) == os.path.realpath(chunk_dir):
+            # files named like chunks are deleted in the scratch folder (copies left by a killed run)
+            raise SystemExit("the folder for unpacked copies must not be the chunk folder itself")
+        self.count = int(count)
+        if not self.count:
+            if self.wait:
+                raise SystemExit("waiting for chunks needs the number of chunks (count)")
+            while self._path(self.first + self.count):
+                self.count += 1
+            if not self.count:
+                raise SystemExit(f"no chunk data.c{self.first}.dhz / .children.samples in {chunk_dir}")
+        known = {i: self._positions(self._path(i)) for i in range(self.first, self.first + self.count) if self._path(i)}
+        if not known and not positions:
+            raise SystemExit(f"no chunk in {chunk_dir} yet: the length of a pass is unknown (give the positions)")
+        B = self.batch_size
+        self.known_at_start = len(known)
+        if known and min(known.values()) < B:
+            raise SystemExit(f"a chunk in {chunk_dir} holds fewer positions than one batch")
+        mean = sum(known.values()) / len(known) if known else 0
+        counted = sum((n // B) * B for n in known.values()) + (self.count - len(known)) * int(mean // B) * B
+        # positions of one pass (whole batches per chunk); `positions` replaces the count if given
+        self.num_samples = int(positions) if positions else counted
+        self.exact = len(known) == self.count and not positions
+        self._k = 0              # running chunk number over all passes; chunk index = first + k % count
+        self._cur = None         # {"loader", "left", "raw", "temp", "index"}
+        self._next = None        # (thread, result holder) preparing chunk k + 1
+        self._skip = 0           # batches to skip in the first chunk opened (start_at)
+        self._stop = threading.Event()
+        self._scratch = None     # numpy arrays for skipped batches
+        os.makedirs(self.scratch, exist_ok=True)
+        for f in os.listdir(self.scratch):       # copies left behind by a killed run
+            if f.startswith("data.c") and (f.endswith(".children.samples") or f.endswith(".tmp")):
+                os.remove(os.path.join(self.scratch, f))
+
+    # ---- files
+    def _path(self, i):
+        # packed first: next to a running relabelling a raw chunk is only there until it has been packed
+        for ext in (".dhz", ".children.samples"):
+            p = os.path.join(self.dir, f"data.c{i}{ext}")
+            if os.path.exists(p):
+                return p
+        return None
+
+    @staticmethod
+    def _positions(path):
+        with open(path, "rb") as f:
+            head = f.read(24)
+        if path.endswith(".dhz"):       # "DHZ1", version, then the POL1 header of the packed file
+            if head[:4] != b"DHZ1" or struct.unpack("<I", head[4:8])[0] != 2:
+                raise SystemExit(f"{path} is not a packed sample file (DHZ1, version 2)")
+            head = head[8:]
+        magic, n = struct.unpack("<IQ", head[:12])
+        if magic != 0x504F4C31:
+            raise SystemExit(f"{path} is not a policy-sample file")
+        return n
+
+    def __len__(self):
+        return self.num_samples // self.batch_size
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):                    # iter(ds) is all the loaders ask for; the batches come from fill_*_into
+        raise TypeError("ChunkedPolicyDataSet is read with fill_compact_into / fill_value_into / fill_into")
+
+    # ---- one chunk
+    def _prepare(self, k):
+        """chunk number k ready to read: waits for the file (wait=True), unpacks a packed one, opens its loader"""
+        i = self.first + k % self.count
+        told = False
+        for attempt in range(3):
+            while True:
+                path = self._path(i)
+                if path or self._stop.is_set():
+                    break
+                if not self.wait:
+                    raise RuntimeError(f"chunk data.c{i} is missing in {self.dir}")
+                if not told:
+                    self.log(f"chunks: waiting for data.c{i} in {self.dir}", flush=True)
+                    told = True
+                self._stop.wait(self.poll)
+            if self._stop.is_set():
+                return None
+            try:
+                return self._open(i, path)
+            except BaseException:      # incl. the Rust loader's panic when the file cannot be opened
+                # a raw chunk that was replaced by its packed form between the look and the open: look again
+                if os.path.exists(path) or attempt == 2:
+                    raise
+
+    def _open(self, i, path):
+        raw, temp, t0 = path, False, time.time()
+        if path.endswith(".dhz"):
+            import subprocess
+            raw = os.path.join(self.scratch, f"data.c{i}.children.samples")
+            r = subprocess.run([self.movegen, "unpack", path, raw + ".tmp", str(self.threads)],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"movegen unpack {path} failed ({self.movegen}): {r.stderr.strip()[-300:]}")
+            os.replace(raw + ".tmp", raw)
+            temp = True
+        n = self._positions(raw)
+        if n < self.batch_size:
+            raise RuntimeError(f"chunk {path} holds {n} positions, fewer than one batch")
+        # shuffle buffers that tile the chunk (the Rust loader fills a buffer with consecutive records and, at the
+        # end of the file, goes on with the first records): equal buffers of at most buffer_size, so a pass does
+        # not see the chunk's first records twice (rounding can repeat at most one record per buffer)
+        nbuf = -(-n // self.buffer_size)
+        loader = string_sum.PolicyBatchProvider(raw, -(-n // nbuf), self.batch_size, self.shuffle)
+        if self.value_clamp != 500:
+            loader.set_value_clamp(self.value_clamp)
+        return {"loader": loader, "left": n // self.batch_size, "raw": raw, "temp": temp, "index": i, "n": n,
+                "secs": time.time() - t0, "packed": path.endswith(".dhz")}
+
+    def _prepare_async(self, k):
+        import threading
+        box = {}
+
+        def work():
+            try:
+                box["chunk"] = self._prepare(k)
+            except BaseException as e:   # noqa: BLE001  (shown in the thread that reads)
+                box["error"] = e
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        self._next = (t, box)
+
+    def _release(self, c):
+        if c is None:
+            return
+        c["loader"] = None                 # the Rust loader closes the file
+        if c["temp"] and os.path.exists(c["raw"]):
+            os.remove(c["raw"])
+
+    def _switch(self):
+        """the next chunk becomes the current one; the one after it starts to be prepared"""
+        if self._next is None:
+            self._prepare_async(self._k)
+        t, box = self._next
+        t.join()
+        if "error" in box:
+            raise box["error"]
+        self._release(self._cur)
+        self._cur, self._next = box["chunk"], None
+        if self._cur is None:              # closed while waiting
+            raise StopIteration
+        c = self._cur
+        self.log(f"chunks: data.c{c['index']} ({c['n']:,} positions, {c['left']:,} batches"
+                 f"{', unpacked' if c['packed'] else ''}, ready in {c['secs']:.0f} s)", flush=True)
+        self._k += 1
+        self._prepare_async(self._k)
+        if self._skip:                     # resumed run: the batches this chunk had already given
+            n, self._skip = min(self._skip, c["left"]), 0
+            B, cap = self.batch_size, self.batch_size * 64
+            if self._scratch is None:
+                self._scratch = (np.empty(B * 3, np.int64), np.empty(B, np.float32), np.empty(B, np.int64),
+                                 np.empty(cap, np.int64), np.empty(cap, np.int64), np.empty(cap, np.float32))
+            for _ in range(n):
+                c["loader"].fill_compact(*self._scratch)
+            c["left"] -= n
+            if c["left"] == 0:
+                self._switch()
+
+    def _loader(self):
+        if self._cur is None or self._cur["left"] == 0:
+            self._switch()
+        self._cur["left"] -= 1
+        return self._cur["loader"]
+
+    def start_at(self, batches):
+        """before the first batch: continue a run that has consumed `batches` batches (chunk order and the
+        number of batches per chunk are fixed, so the place is known; needs the sizes of the chunks before it)"""
+        assert self._cur is None and self._next is None, "start_at after reading has begun"
+        B, left, k = self.batch_size, int(batches), 0
+        while True:
+            path = self._path(self.first + k % self.count)
+            if path is None:
+                raise SystemExit(f"cannot resume at batch {batches}: chunk data.c{self.first + k % self.count} "
+                                 f"(read before the stop) is missing in {self.dir}")
+            per = self._positions(path) // B
+            if left < per:
+                break
+            left -= per
+            k += 1
+        self._k, self._skip = k, left
+        self.log(f"chunks: resuming in data.c{self.first + k % self.count} after {left:,} of its batches", flush=True)
+
+    # ---- the PolicyBatchDataSet interface used by the loaders
+    def fill_compact_into(self, slot):
+        return self._loader().fill_compact(slot["pos"].numpy(), slot["evals"].numpy(), slot["buckets"].numpy(),
+                                           slot["child_row"].numpy(), slot["child_enc"].numpy(),
+                                           slot["child_score"].numpy())
+
+    def fill_value_into(self, slot):
+        self._loader().fill_value(slot["pos"].numpy(), slot["evals"].numpy(), slot["buckets"].numpy())
+
+    def fill_into(self, inputs, evals, buckets, q_score, q_mask):
+        self._loader().fill(inputs, evals, buckets, q_score, q_mask)
+
+    def stop_waiting(self):
+        """ends a wait for a missing chunk: the reader gets StopIteration instead of the next batch"""
+        self._stop.set()
+
+    def close(self):
+        """drops the loaders and deletes the unpacked copies (call it when nothing reads any more)"""
+        self._stop.set()
+        if self._next is not None:
+            t, box = self._next
+            t.join(timeout=600)
+            self._release(box.get("chunk"))
+            self._next = None
+        self._release(self._cur)
+        self._cur = None
 
 
 # ---- value-net move choice (value_acc / value_regret) --------------------------------

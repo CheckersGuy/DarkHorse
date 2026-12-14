@@ -28,13 +28,14 @@ const Row = ({ label, children }) => (
 function Generation({ st }) {
   const live = useLive();
   const gen = live?.generated ?? st.generated, res = live?.rescored ?? st.rescored;
-  const rescoring = st.phase === "rescoring" || st.rescoring;
+  const relabel = st.kind === "relabel";
+  const rescoring = st.phase === "rescoring" || st.rescoring || relabel;
   const done = rescoring ? res : gen, total = st.total || 1;
   const thr = st.throttle || {};
   const state = st.state === "PAUSED" || st.paused ? <Pill tone="warn">paused</Pill>
     : st.state === "running" ? <Pill tone="good" dot>{thr.active === 0 ? "idle" : `${thr.active}/${thr.max} engines`}</Pill> : <Pill>{st.state}</Pill>;
   return (
-    <Tap to="run" title={`Data run · ${rescoring ? "rescoring" : "generation"}`} right={state}>
+    <Tap to="run" title={`Data run · ${relabel ? "relabelling" : rescoring ? "rescoring" : "generation"}`} right={state}>
       <div className="text-[22px] font-bold tracking-tight tnum">{big(done)} <span className="text-sm font-semibold text-muted-foreground">/ {big(total)}</span></div>
       <Bar value={(100 * done) / total} className="my-2" thin />
       <Row label="speed (per minute)">{big(rescoring ? st.rate_rescore : st.rate_gen)}</Row>

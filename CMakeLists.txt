@@ -152,6 +152,12 @@ add_executable(MainEngine-avx512-pres8 ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/Chec
 target_compile_options(MainEngine-avx512-pres8 PRIVATE ${AVX512_FLAGS})
 target_compile_definitions(MainEngine-avx512-pres8 PUBLIC "USEDB" "DH_POLICY_RES=8")
 set_target_properties(MainEngine-avx512-pres8 PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DH_BIN_DIR}")
+# MainEngine-avx512-pft: policy net with 1024 from-to outputs, judges captures too (train_policy.py --ft-head;
+# needs --policy_file; POLICY_CAPTURES 1 orders captures by the policy)
+add_executable(MainEngine-avx512-pft ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/main.cpp ${CHeaders} ${CSources})
+target_compile_options(MainEngine-avx512-pft PRIVATE ${AVX512_FLAGS})
+target_compile_definitions(MainEngine-avx512-pft PUBLIC "USEDB" "DH_POLICY_OUT=1024")
+set_target_properties(MainEngine-avx512-pft PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DH_BIN_DIR}")
 # AVX2 / AVX-VNNI builds with the 8-bucket residual value net (the CheckerBoard DLL's instruction
 # sets; check bit-exactness and speed of the AVX2 residual kernel against MainEngine-avx512-res8).
 # Since 2026-12-06 the residual net is the default (DH_VALUE_RES=8): these equal MainEngine / -vnni / -avx512.
@@ -219,6 +225,7 @@ dh_pgo_net(MainEngine-avx512-dual avx512 value_file "")
 dh_pgo_net(MainEngine-avx512-plain avx512 value_file value2048_1B40_998.5M_39.quant)
 dh_pgo_net(MainEngine-avx512-res avx512 value_file "")
 dh_pgo_net(MainEngine-avx512-pres8 avx512 policy_file policy_res8_1B_998.5M-ema_39.quant)
+dh_pgo_net(MainEngine-avx512-pft avx512 policy_file "")
 set(vb_nets 1 "" 12 buckets_12_Test_C_998.5M_2.quant 32 buckets_32_Test_D_998.5M_2.quant
     36 buckets_36_Test_E_998.5M_2.quant 2561 buckets_256_Test_F_998.5M_2.quant
     2562 buckets_256_Test_G_998.5M_2.quant 512 buckets_512_Test_I_998.5M_2.quant)
@@ -298,3 +305,15 @@ set_target_properties(MainEngine PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DH_BIN_D
 set_target_properties(MainEngine-vnni PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DH_BIN_DIR}")
 set_target_properties(generator PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${DH_BIN_DIR}")
 
+
+# DarkHorse-MCTS (research engine, Checkers/CheckerEngineMCTS): MCTS with the transformer net on a GPU
+# (LibTorch, TensorRT or the engine's own CUDA kernels), policy and value head, no NNUE nets. Off by default:
+#   cmake -DDH_MCTS=ON . && cmake --build . --target DarkHorse-MCTS       (Linux, needs LibTorch)
+#   cmake -DDH_MCTS=ON . && cmake --build . --target DarkHorse-MCTS-own   (Linux, own kernels only, needs nothing)
+#   cmake -DDH_MCTS=ON . && cmake --build . --target DarkMCTS             (Windows: the CheckerBoard DLL
+#                                                                           DarkHorse-MCTS-<version>.dll)
+option(DH_MCTS "build the MCTS research engine DarkHorse-MCTS / DarkHorse-MCTS-own / the DLL DarkMCTS" OFF)
+if (DH_MCTS)
+  # generated build files under CMakeFiles/, not in the source folder (the build folder is the repo root)
+  add_subdirectory(Checkers/CheckerEngineMCTS "${CMAKE_BINARY_DIR}/CMakeFiles/DarkHorse-MCTS-build")
+endif()

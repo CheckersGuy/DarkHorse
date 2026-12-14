@@ -139,6 +139,11 @@ struct RootDiag {
 };
 extern RootDiag root_diag;
 
+// Labelling (--label_finish PCT, owner 2026-12-13): a search that reaches its node limit finishes the depth in
+// progress and stops then, so its score is the exact score of a completed depth and never a bound from a depth
+// that had failed high or low. PCT % past the limit it is cut off as before. 0 = off (the search is unchanged).
+extern int label_finish_pct;
+
 // --log_evals FILE --log_rate N: sample every N-th evaluated position
 void set_eval_log(const std::string &path, int rate);
 
@@ -223,8 +228,25 @@ extern Network<VALUE_L1, 32, 32, 1, VALUE_BUCKETS, VALUE_DUAL, VALUE_RES, DH_VAL
 
 extern Network<128, 32, 32, 1, 128> mlh_net;
 
-// the embedded policy net can be used (128 buckets, plain hidden layers)
-constexpr bool POLICY_EMBEDDED = POLICY_BUCKETS == EMBEDDED_BUCKETS && DH_POLICY_RES == 0;
-extern Network<1024, 32, 32, 128, POLICY_BUCKETS, false, DH_POLICY_RES> policy;
+// outputs of the policy net: 128 = quiet-move codes (Move::policy_index), 1024 = from-to pairs
+// (Move::policy_index_ft; captures too; build -pft, train_policy.py --ft-head)
+#ifndef DH_POLICY_OUT
+#define DH_POLICY_OUT 128
+#endif
+constexpr int POLICY_OUT = DH_POLICY_OUT;
+static_assert(POLICY_OUT == 128 || POLICY_OUT == 1024, "DH_POLICY_OUT: 128 or 1024");
+// the policy output of a move (side to move black: mirrored to white's view)
+inline int policy_slot(const Move &m, bool black_to_move) {
+  if constexpr (POLICY_OUT == 1024)
+    return m.policy_index_ft(black_to_move);
+  else
+    return m.policy_index(black_to_move);
+}
+// the policy net judges captures too (from-to net)
+constexpr bool POLICY_HAS_CAPTURES = POLICY_OUT == 1024;
+
+// the embedded policy net can be used (128 buckets, plain hidden layers, 128 outputs)
+constexpr bool POLICY_EMBEDDED = POLICY_BUCKETS == EMBEDDED_BUCKETS && DH_POLICY_RES == 0 && POLICY_OUT == 128;
+extern Network<1024, 32, 32, POLICY_OUT, POLICY_BUCKETS, false, DH_POLICY_RES> policy;
 
 #endif // CHECKERSTEST_GAMELOGIC_H

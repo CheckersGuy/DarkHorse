@@ -57,13 +57,27 @@ def unreachable():
     print(f"**Vast machine {host}:{port} is not reachable** (stopped, outbid or destroyed).")
 
 
-def datarun():
-    print("## Data run (4B rescoring)\n```")
+def current_run():
+    """the data run the control page shows (Training/data_run_dir), else the 4B run"""
     try:
-        print("\n".join(open(os.path.join(RUN, "STATUS.txt")).read().splitlines()[:8]))
+        return open(os.path.join(ROOT, "Training", "data_run_dir")).read().split("\n")[0].strip() or RUN
+    except OSError:
+        return RUN
+
+
+def datarun():
+    run = current_run()
+    relabel = os.path.exists(os.path.join(run, ".kind"))
+    print(f"## Data run ({'relabelling of the 4B set' if relabel else '4B rescoring'})\n```")
+    try:
+        print("\n".join(open(os.path.join(run, "STATUS.txt")).read().splitlines()[:10 if relabel else 8]))
     except OSError:
         print("STATUS.txt not readable")
     print("```")
+    if relabel:
+        st = os.statvfs(run)
+        print(f"\nFree on the Linux disk: {st.f_bavail * st.f_frsize / 1e9:.0f} GB")
+        return
     fm = tail(os.path.join(MOVED, "final_merge.log"), 2)
     if fm:
         print("Final merge (Linux disk): " + " / ".join(fm))

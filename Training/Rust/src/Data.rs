@@ -127,13 +127,16 @@ fn rescoring_pol1(
     children: bool,
 ) -> std::io::Result<()> {
     const AVG_CHILDREN: f64 = 8.0;
-    let to_rescore = count_positions_to_rescore(&paths, RESCORE_VALUE_THRESHOLD)?;
+    let to_rescore = count_positions_to_rescore(&paths, rescore_value_threshold())?;
     let paths = expand_game_paths(&paths)?;
 
     // rough estimate: ~1 ms per search (time mode, or ~1500 nodes)
     let per_pos_ms = 1.0 + if children { AVG_CHILDREN } else { 0.0 };
     let est_hours = to_rescore as f64 * per_pos_ms / 1000.0 / num_workers as f64 / 3600.0;
     println!("{} positions, estimated {:.2} hours ({})", to_rescore, est_hours, budget);
+    if rescore_value_threshold() != 5000 {
+        println!("stored values below {} are searched again (DH_RESCORE_THRESHOLD)", rescore_value_threshold());
+    }
     if !extra_engine_args().is_empty() {
         println!("extra engine options (DH_ENGINE_ARGS): {}", extra_engine_args());
     }
@@ -223,9 +226,14 @@ fn rescoring_pol1(
                 if f.read_line(&mut buf).is_err() {
                     continue;
                 }
+                // A stored proven result (database / mate range) is kept when the new search does not prove
+                // one: such positions only reach a worker with DH_RESCORE_THRESHOLD raised (to give them child
+                // moves). Checked 2026-12-13: of 22,243 stored proven results a 5k search failed to prove 136;
+                // 500k-node searches confirmed 133 of them and contradicted none.
+                let keep_proven = |old: i16, new: i16| if old.abs() >= 5000 && new.abs() < 5000 { old } else { new };
                 if !children {
                     match buf.trim().parse::<i16>() {
-                        Ok(v) => ps.sample.value = v,
+                        Ok(v) => ps.sample.value = keep_proven(ps.sample.value, v),
                         Err(_) => {
                             println!("Worker {worker_id} could not parse '{}'", buf.trim());
                             continue;
@@ -234,7 +242,7 @@ fn rescoring_pol1(
                 } else {
                     match parse_children_line(&buf) {
                         Some((root, children)) => {
-                            ps.sample.value = root;
+                            ps.sample.value = keep_proven(ps.sample.value, root);
                             ps.children = children;
                         }
                         None => {
@@ -273,7 +281,7 @@ fn rescoring_pol1(
             filter.set(&sample.position);
 
             let ps = PolicySample::new(sample);
-            if sample.value.abs() >= RESCORE_VALUE_THRESHOLD {
+            if sample.value.abs() >= rescore_value_threshold() {
                 // keep the old value, no children
                 if result_tx.send(ps).is_err() {
                     break;
@@ -348,7 +356,13 @@ pub fn extra_engine_args() -> String {
     std::env::var("DH_ENGINE_ARGS").unwrap_or_default()
 }
 
-const RESCORE_VALUE_THRESHOLD: i16 = 5000; // don't bother rescoring decisive/TB-range evals
+/// Positions whose stored value is at or above this (decisive / database results) are not searched again: they
+/// keep their value and get no child moves. Default 5000. Environment DH_RESCORE_THRESHOLD=N overrides it;
+/// 15000 = every position is searched (decided positions get child moves = policy labels too; positions with a
+/// stored value >= 15000 are dropped as before).
+fn rescore_value_threshold() -> i16 {
+    std::env::var("DH_RESCORE_THRESHOLD").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(5000)
+}
 
 pub fn expand_game_paths(paths: &[&str]) -> std::io::Result<Vec<String>> {
     let mut result = Vec::new();
@@ -418,10 +432,10 @@ pub fn rescoring_data(
 ) -> std::io::Result<()> {
     println!(
         "Counting positions that need rescoring (threshold={})...",
-        RESCORE_VALUE_THRESHOLD
+        rescore_value_threshold()
     );
     let count_start = Instant::now();
-    let to_rescore = count_positions_to_rescore(&paths, RESCORE_VALUE_THRESHOLD)?;
+    let to_rescore = count_positions_to_rescore(&paths, rescore_value_threshold())?;
 
     let paths = expand_game_paths(&paths)?;
     println!(
@@ -563,7 +577,7 @@ pub fn rescoring_data(
 
             total_count += 1;
 
-            if sample.value.abs() >= RESCORE_VALUE_THRESHOLD {
+            if sample.value.abs() >= rescore_value_threshold() {
                 skipped_rescoring += 1;
                 if result_tx.send(sample).is_err() {
                     break;

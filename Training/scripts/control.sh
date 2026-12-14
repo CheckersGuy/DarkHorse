@@ -8,9 +8,11 @@
 #   autostart-install    crontab @reboot entry (WSL start) + Windows Startup script
 #                        darkhorse_control.vbs that runs "control.sh daemon" at logon
 #   autostart-remove     removes both
-# Environment: PORT (default 8765), RUN_DIR (default /mnt/c/TrainingData/vrun)
+# Environment: PORT (default 8765), RUN_DIR (the data run the page shows; default: the folder named in
+# Training/data_run_dir, else /mnt/c/TrainingData/vrun)
 T=/home/leaguerobin/DarkHorse/Training
 PORT=${PORT:-8765}
+[ -n "${RUN_DIR:-}" ] || { [ -s "$T/data_run_dir" ] && RUN_DIR=$(head -1 "$T/data_run_dir"); }
 RUN_DIR=${RUN_DIR:-/mnt/c/TrainingData/vrun}
 PIDF=$T/.control_server.pid
 LOG=$T/control_server.log
@@ -31,7 +33,7 @@ stop() {
 }
 startup_file() {
   local appdata
-  appdata=$(cmd.exe /c 'echo %APPDATA%' 2>/dev/null | tr -d '\r')
+  appdata=$("$(command -v cmd.exe || echo /mnt/c/Windows/System32/cmd.exe)" /c 'echo %APPDATA%' 2>/dev/null | tr -d '\r')
   wslpath "$appdata\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\darkhorse_control.vbs"
 }
 
@@ -45,7 +47,7 @@ daemon)
   while true; do sleep 30; alive || { echo "$(date '+%F %T') server gone, restarting" >> "$LOG"; start >> "$LOG"; }; done
   ;;
 autostart-install)
-  ENTRY="@reboot PORT=$PORT RUN_DIR=$RUN_DIR $SELF start >> $LOG 2>&1"
+  ENTRY="@reboot PORT=$PORT $SELF start >> $LOG 2>&1"     # the run folder comes from Training/data_run_dir
   ( crontab -l 2>/dev/null | grep -v "control.sh"; echo "$ENTRY" ) | crontab -
   WINF=$(startup_file)
   printf 'Set sh = CreateObject("WScript.Shell")\r\nsh.Run "wsl.exe -d %s -u %s -- bash -lc ""%s daemon""", 0, False\r\n' \

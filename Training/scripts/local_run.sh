@@ -27,14 +27,22 @@
 # so freezing changes no result. The run also has the lowest priority inside WSL.
 # After a reboot or a WSL shutdown simply run "local_run.sh start" again.
 #
-# Environment: RUN_DIR (default /mnt/c/TrainingData/vrun), ADAPTIVE, RESERVE (CPUs kept
+# Run kinds: a run folder with a file .kind = "relabel" is a relabelling run (relabel_chunks.sh:
+# the 4B run's chunks relabelled with child moves; settings in RUN_DIR/relabel.env). Start, pause,
+# throttle, status and autostart work the same; "extend ADD" raises its target (more chunks).
+#
+# Environment: RUN_DIR (default: the folder named in Training/data_run_dir = the run the control
+# page shows, else /mnt/c/TrainingData/vrun), ADAPTIVE, RESERVE (CPUs kept
 # free while other programs are active, default 1), plus everything cloud_pipeline.sh
 # accepts (CHUNK_M, GEN_PIECE_M, NODES_PHASE, VAL_POS, ...).
 set -u
 R=$(cd "$(dirname "$0")/../.." && pwd)            # repo
 S=$R/Training/scripts
+PTR=$R/Training/data_run_dir                      # the current data run (one line: its folder)
+[ -n "${RUN_DIR:-}" ] || { [ -s "$PTR" ] && RUN_DIR=$(head -1 "$PTR"); }
 RUN_DIR=${RUN_DIR:-/mnt/c/TrainingData/vrun}
 BIN=$RUN_DIR/bin
+KIND=$(cat "$RUN_DIR/.kind" 2>/dev/null || true)  # "" = generation + value rescoring, "relabel"
 CMD=${1:-status}
 mkdir -p "$RUN_DIR"
 PGF=$RUN_DIR/.pgid
@@ -48,7 +56,16 @@ next_segment() {   # first extension segment that is not merged yet
     [ -e "$d/merged" ] || { echo "$d"; return; }
   done
 }
-finished() { base_done && [ -z "$(next_segment)" ]; }
+READY=$RUN_DIR/rescore/train.ready
+[ "$KIND" = relabel ] && READY=$RUN_DIR/relabel.ready
+finished() {
+  if [ "$KIND" = relabel ]; then   # the ready file names the target it reached
+    [ -f "$READY" ] && [ -s "$RUN_DIR/.args" ] &&
+      [ "$(awk '{print $1; exit}' "$READY")" = "$(awk '{print $1; exit}' "$RUN_DIR/.args")" ]
+    return
+  fi
+  base_done && [ -z "$(next_segment)" ]
+}
 pol1_n() { od -An -t u8 -j 4 -N 8 "$1" | tr -d ' '; }
 merge_segment() {   # append a finished segment's training data to the main training file
   local seg=$1 B=$RUN_DIR/rescore/train.children.samples E=$1/rescore/train.children.samples
@@ -66,19 +83,20 @@ status_pid() { [ -s "$RUN_DIR/.status_pid" ] && cat "$RUN_DIR/.status_pid"; }
 start_status() {
   local p; p=$(status_pid)
   [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return
-  setsid nohup python3 "$S/run_status.py" --run-dir "$RUN_DIR" >> "$RUN_DIR/status.out" 2>&1 < /dev/null &
+  setsid nohup python3 "$S/run_status.py" --run-dir "$RUN_DIR" >> "$RUN_DIR/status.out" 2>&1 < /dev/null 8>&- &
   echo $! > "$RUN_DIR/.status_pid"
 }
-STARTUP_WIN="$(cmd.exe /c 'echo %APPDATA%' 2>/dev/null | tr -d '\r')\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\darkhorse_datagen.vbs"
+CMDEXE=$(command -v cmd.exe || echo /mnt/c/Windows/System32/cmd.exe)   # cron has no Windows PATH
+STARTUP_WIN="$("$CMDEXE" /c 'echo %APPDATA%' 2>/dev/null | tr -d '\r')\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\darkhorse_datagen.vbs"
 
 case "$CMD" in
 start)
   exec 8> "$RUN_DIR/.start.lock"; flock 8     # cron and the Windows autostart may fire together
-  if finished; then echo "run in $RUN_DIR is finished ($(cat "$RUN_DIR/rescore/train.ready"))"; exit 0; fi
+  if finished; then echo "run in $RUN_DIR is finished ($(cat "$READY"))"; exit 0; fi
   if alive; then echo "already running (pgid $(pgid)); use pause/resume/stop"; start_status; exit 0; fi
   rm -f "$RUN_DIR/.paused"
   if [ ! -s "$RUN_DIR/.args" ]; then
-    echo "${2:-2000000000} ${3:-$(nproc)}" > "$RUN_DIR/.args"
+    echo "${2:-$([ "$KIND" = relabel ] && echo 4000000000 || echo 2000000000)} ${3:-$(nproc)}" > "$RUN_DIR/.args"
   fi
   read -r TOTAL WORKERS < "$RUN_DIR/.args"
   if [ ! -x "$BIN/MainEngine" ] || [ ! -x "$BIN/movegen" ]; then
@@ -89,20 +107,23 @@ start)
     git -C "$R" rev-parse HEAD > "$BIN/commit"
     "$BIN/MainEngine" --bench | tail -1 > "$BIN/bench"
   fi
-  setsid nohup nice -n 19 "$0" _chain >> "$RUN_DIR/start.out" 2>&1 < /dev/null &
+  # 8>&-: the detached processes must not inherit the start lock (they would hold it for the whole run: a
+  # second start, e.g. cron and the Windows logon together, stayed blocked and started the run after a stop)
+  setsid nohup nice -n 19 "$0" _chain >> "$RUN_DIR/start.out" 2>&1 < /dev/null 8>&- &
   echo $! > "$PGF"
   sleep 2
   if ! alive; then echo "pipeline did not start, see $RUN_DIR/start.out"; exit 1; fi
   if [ "${ADAPTIVE:-1}" = 1 ]; then
     setsid nohup python3 "$S/adaptive_throttle.py" --pgid "$(pgid)" --run-dir "$RUN_DIR" \
-      --reserve "${RESERVE:-1}" >> "$RUN_DIR/throttle.out" 2>&1 < /dev/null &
+      --reserve "${RESERVE:-1}" >> "$RUN_DIR/throttle.out" 2>&1 < /dev/null 8>&- &
     echo $! > "$RUN_DIR/.throttle_pid"
   fi
   start_status
-  echo "started: $TOTAL positions (value-only), $WORKERS workers, run dir $RUN_DIR$([ "${ADAPTIVE:-1}" = 1 ] && echo ", adaptive")"
+  echo "started: $TOTAL positions ($([ "$KIND" = relabel ] && echo "relabelling with child moves" || echo "value-only")), $WORKERS workers, run dir $RUN_DIR$([ "${ADAPTIVE:-1}" = 1 ] && echo ", adaptive")"
   echo "status: $RUN_DIR/STATUS.txt (updated once a minute)"
   ;;
 _chain)   # internal: the main run, then every queued extension segment (+ merge)
+  [ "$KIND" = relabel ] && exec "$S/relabel_chunks.sh" "$RUN_DIR"
   read -r TOTAL WORKERS < "$RUN_DIR/.args"
   export VALUE_ONLY=1 MOVEGEN="$BIN/movegen" ENGINE_DIR="$BIN"
   export OPENING_STATE="$RUN_DIR/.next_opening"   # one book position for the run and its extensions
@@ -124,6 +145,14 @@ _chain)   # internal: the main run, then every queued extension segment (+ merge
 extend)
   ADD=${2:?usage: local_run.sh extend ADD}
   read -r TOTAL WORKERS < "$RUN_DIR/.args"
+  if [ "$KIND" = relabel ]; then
+    # more chunks: a running run picks the new target up before its next chunk, a finished one starts again
+    was_ready=0; [ -f "$READY" ] && was_ready=1
+    TOTAL=$(( TOTAL + ADD )); echo "$TOTAL $WORKERS" > "$RUN_DIR/.args"
+    echo "target raised to $TOTAL positions (nothing is redone)"
+    [ $was_ready = 1 ] && ! alive && "$0" start
+    exit 0
+  fi
   if ! base_done && [ ! -s "$RUN_DIR/gen.samples" ] && [ ! -e "$RUN_DIR/rescore/split.done" ] &&
      [ ! -e "$RUN_DIR/rescore/chunks.done" ]; then
     # still generating: raise the target of the main run (restart picks it up)

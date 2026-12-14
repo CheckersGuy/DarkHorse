@@ -7,6 +7,7 @@ evaluated on the same validation batches by the same metric code.
     ~/training/bin/python train_transformer.py --run tf8x256 [--layers 8 --dim 256 --heads 8]
         [--train /mnt/c/TrainingData/train.children.samples --positions 300000000 --epochs 1]
         [--val ../TrainingData/new.val.children.samples] [--resume]
+        [--train-chunks DIR [--chunk-count N] [--chunk-wait] [--movegen PATH]]   instead of --train
         [--captures caps.train.cap1 --captures-val caps.val.cap1 --capture-frac 0.072]
 
 Input: one token per square (empty / own man / own king / opponent man / opponent king), side to move
@@ -15,8 +16,28 @@ from-to square pair, 32 x 32 = 1024, from a bilinear query-key product of the fr
 style), masked to the legal moves; quiet moves map from the data's 128 codes (4 * from + direction) to
 32 * from + to, captures come from a CAP1 file (scripts/capture_data.py, --captures). --head enc = the
 old head (4 logits per square token = the 128 codes, quiet moves only).
-Value: mean over the tokens -> MLP -> logit; loss as the NNUE value net (MSE of sigmoid(logit) against
-sigmoid(value / 127)). Policy loss as train_policy.py: soft label softmax(q / 20), rows with >= 2 moves.
+Value: mean over the tokens -> MLP -> logit (--value-head mean), or every token -> 32 numbers, all 32 x 32
+together -> MLP -> logit (--value-head flat, keeps which square says what; Lc0's value head). Loss
+(--value-loss): mse = the NNUE value net's loss, (sigmoid(logit) - sigmoid(value / 127))^2; ce = cross-entropy
+of the same two win probabilities (the two-outcome form of Lc0's WDL loss). --value-weight scales it against
+the policy CE. Lc0 / AlphaZero use 1 x policy CE + 1 x value loss with the value on a -1..+1 scale, which is
+weight 4 for mse here (ce: 1); at weight 50 the value gradient on the trunk is ~13x the policy's and the
+policy learns much more slowly (measured 2026-12-12). The reported "value loss" is always the mse.
+Policy loss as train_policy.py: soft label softmax(q / 20), rows with >= 2 moves. --pol-embed N puts Lc0's
+"policy embedding" (dense N + activation per square) in front of the query / key projections.
+--smolgen: Lc0's "smolgen", a position-dependent attention bias per layer and head: the layer's normalised input
+is compressed to --smolgen-channels numbers per square, all 32 squares -> dense --smolgen-hidden + swish + layer
+norm -> dense heads x --smolgen-gen + swish + layer norm -> per head a shared dense (one for all layers, no bias)
+-> 32 x 32 bias, added to the scaled attention logits (Lc0 defaults 16 / 128 / 128).
+A value head for a net trained without one: --init-from CKPT loads its weights (the value head starts fresh),
+--freeze-trunk then trains the value head alone (everything else fixed: the policy stays exactly as it was).
+--train-chunks DIR: the training data is a series of chunk files read in order instead of one file, e.g. the
+relabelling run's output (DIR/data.cN.dhz packed, or data.cN.children.samples; Experimental.ChunkedPolicyDataSet):
+each chunk once per pass, packed chunks are unpacked one ahead with `movegen unpack` (--movegen, default
+Rust/target/release/movegen or $DH_MOVEGEN) into --chunk-scratch (default DIR/.unpacked/<run>) and deleted after use.
+A pass = all chunks from --chunk-first (--chunk-count of them, default: all that are there), or --positions.
+--chunk-wait: a chunk that is not there yet is waited for (training next to a running relabelling; give
+--chunk-count and, for an exact schedule, --positions). --resume continues in the chunk the run had reached.
 Log: exp_logs/<run>.log, checkpoint Networks/<run>_tf_ckpt/last.pt (every --eval-every steps).
 """
 import argparse
@@ -87,48 +108,264 @@ def tokens_from_inputs(x):
     return t
 
 
+class Smolgen(nn.Module):
+    """Lc0's smolgen (per layer): the layer's normalised input [B, 32, d] -> attention bias [B, heads, 32, 32];
+    the last projection (gen sz -> 32 x 32) is shared by all layers and passed in"""
+
+    def __init__(self, d, heads, channels=16, hidden=128, gen=128):
+        super().__init__()
+        self.compress = nn.Linear(d, channels, bias=False)
+        self.hidden = nn.Linear(32 * channels, hidden)
+        self.ln1 = nn.LayerNorm(hidden)
+        self.gen_from = nn.Linear(hidden, heads * gen)
+        self.ln2 = nn.LayerNorm(heads * gen)
+        self.heads, self.gen = heads, gen
+
+    def forward(self, x, shared):
+        c = self.compress(x).flatten(1)                          # [B, 32 * channels]
+        g = self.ln1(F.silu(self.hidden(c)))
+        g = self.ln2(F.silu(self.gen_from(g))).view(-1, self.heads, self.gen)
+        return shared(g).view(-1, self.heads, 32, 32)            # added to q.k / sqrt(head dim)
+
+
+class QatLinear(nn.Linear):
+    """A block's matrix product with its operands rounded as the int8 kernels would round them (the training side
+    of scripts/tf_int8_study.py): input codes round((x - m) * r) clamped to [lo, hi], weight codes
+    round(W * s / step) with one step per output row (largest |W * s| / 127), s = 1 / (r * D) the per-channel
+    prescale and D the input step; gradients pass straight through the rounding. m, r, D, lo, hi are fixed
+    (fitted to the starting net on calibration positions); the weight step follows the weights. The parameters
+    keep the plain layer's names; the fixed numbers are not part of the state dict (checkpoint key int8_q)."""
+
+    def set_q(self, m, r, D, lo, hi):
+        dev = self.weight.device
+        self.register_buffer("q_m", m.detach().float().clone().to(dev), persistent=False)
+        self.register_buffer("q_r", r.detach().float().clone().to(dev), persistent=False)
+        self.register_buffer("q_s", (1.0 / (r.detach().float() * float(D))).to(dev), persistent=False)
+        self.q_D, self.q_lo, self.q_hi = float(D), float(lo), float(hi)
+        return self
+
+    def forward(self, x):
+        with torch.autocast(x.device.type, enabled=False):   # the rounding in fp32, the product as the net's others
+            W = self.weight.float()
+            ws = W * self.q_s
+            step = (ws.abs().amax(1, keepdim=True).clamp_min(1e-12) / 127).detach()
+            bias = self.bias.float() + W @ self.q_m
+            if torch.is_grad_enabled():
+                c0 = (x.float() - self.q_m) * self.q_r
+                inside = ((c0 >= self.q_lo) & (c0 <= self.q_hi)).detach()
+                g = c0 * inside               # carries the gradient: 1 inside the code range, 0 where it clips
+                xq = (torch.clamp(c0.detach(), self.q_lo, self.q_hi).round_() + (g - g.detach())) * self.q_D
+                wc = ws / step
+                wq = (torch.round(wc).detach() + (wc - wc.detach())) * step   # exactly the codes; gradient 1
+            else:                             # evaluation: one fp32 copy of the input, rounded in place
+                xq = (x.float() - self.q_m).mul_(self.q_r).clamp_(self.q_lo, self.q_hi).round_().mul_(self.q_D)
+                wq = torch.round(ws / step) * step
+        return F.linear(xq, wq, bias)
+
+
+QAT_SITES = {"qkv": lambda b: ("qkv", None), "proj": lambda b: ("proj", None), "ff1": lambda b: ("ff", 0),
+             "ff2": lambda b: ("ff", 2)}
+
+
+def int8_qat_fit(model, recipe, a, dev, rows=8192, cal_batch=512, cal_batches=64):
+    """the recipe's fixed numbers for the net as it is: statistics of every product's input on the first positions
+    of the training files, then the fit of scripts/tf_int8_study.py (the same positions and code as its tables).
+    Returns one dict per quantised product: kind, layer, m, r, D, lo, hi."""
+    sys.path.insert(0, os.path.join(HERE, "scripts"))
+    import tf_int8_study as Q
+    spec = dict(kv.split("=") for kv in recipe.split(",") if kv)
+    calib = [b["t"] for b in Q.load_quiet(a.train, cal_batch, cal_batches, dev)["batches"]]
+    if a.captures:
+        calib += [b["t"] for b in Q.load_caps(a.captures, cal_batch, max(1, 2048 // cal_batch), dev)["batches"]]
+    plain = [(b.qkv, b.proj, b.ff[0], b.ff[2]) for b in model.blocks]
+    sites = Q.wrap(model)
+    out = []
+    with torch.no_grad():
+        for s in sites:
+            s.mode, s.take = "collect", -(-rows // len(calib))
+        Q.run_tokens(model, calib, dev)
+        for s in sites:
+            s.mode, s.take = "float", 0
+            s.X = torch.cat(s.rows)[:rows]
+            s.rows = []
+            Q.fit(s, Q.site_spec(spec, s.kind), dev)
+            if s.q is not None:
+                if s.q["act"] != "int":
+                    raise SystemExit("--int8-qat: the recipe must give int8 operands (a=s8 or a=u8)")
+                out.append(dict(kind=s.kind, layer=s.layer, m=s.q["m"].float().cpu(), r=s.q["r"].float().cpu(),
+                                D=float(s.q["D"]), lo=float(s.q["lo"]), hi=float(s.q["hi"])))
+    for b, (qkv, proj, f0, f2) in zip(model.blocks, plain):   # the plain layers back
+        b.qkv, b.proj, b.ff[0], b.ff[2] = qkv, proj, f0, f2
+    return out
+
+
+def int8_qat_apply(model, qlist):
+    """replace the listed products by QatLinear layers that share the plain layers' parameters"""
+    for q in qlist:
+        b = model.blocks[q["layer"]]
+        name, idx = QAT_SITES[q["kind"]](b)
+        lin = getattr(b, name) if idx is None else getattr(b, name)[idx]
+        ql = QatLinear(lin.in_features, lin.out_features).to(lin.weight.device)
+        ql.weight, ql.bias = lin.weight, lin.bias
+        ql.set_q(q["m"], q["r"], q["D"], q["lo"], q["hi"])
+        if idx is None:
+            setattr(b, name, ql)
+        else:
+            getattr(b, name)[idx] = ql
+
+
+class Gated(nn.Module):
+    """activation of a gated feed-forward layer: the first layer's output is two halves [a | b];
+    swiglu: silu(a) * b (Shazeer 2020, "GLU variants improve transformer"; LLaMA),
+    glu: a * sigmoid(b) (what Lc0's BT6 format calls its sigmoid-gated FFN)"""
+
+    def __init__(self, kind):
+        super().__init__()
+        self.kind = kind
+
+    def forward(self, x):
+        a, b = x.chunk(2, -1)
+        return F.silu(a) * b if self.kind == "swiglu" else a * torch.sigmoid(b)
+
+
+def gated_hidden(d, ff):
+    """hidden width of a gated feed-forward layer with about the weights of the plain one (three matrices
+    instead of two: 2/3 of ff * d), rounded down to a multiple of 32: 672 for d 256, 1,344 for d 512"""
+    return (2 * ff * d // 3) // 32 * 32
+
+
 class Block(nn.Module):
-    def __init__(self, d, heads, ff):
+    def __init__(self, d, heads, ff, smolgen=None, ffn="gelu", ff_hidden=0):
         super().__init__()
         self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
         self.qkv, self.proj = nn.Linear(d, 3 * d), nn.Linear(d, d)
-        self.ff = nn.Sequential(nn.Linear(d, ff * d), nn.GELU(), nn.Linear(ff * d, d))
+        if ffn == "gelu":
+            hid = ff_hidden or ff * d
+            self.ff = nn.Sequential(nn.Linear(d, hid), nn.GELU(), nn.Linear(hid, d))
+        else:   # ff[0] gives both halves, ff[2] reads the gated product (same module names as the plain layer)
+            hid = ff_hidden or gated_hidden(d, ff)
+            self.ff = nn.Sequential(nn.Linear(d, 2 * hid), Gated(ffn), nn.Linear(hid, d))
         self.heads = heads
+        self.smol = Smolgen(d, heads, *smolgen) if smolgen else None
 
-    def forward(self, h):
+    def forward(self, h, smol_shared=None):
         B, T, D = h.shape
-        q, k, v = self.qkv(self.n1(h)).view(B, T, 3, self.heads, D // self.heads).permute(2, 0, 3, 1, 4)
-        a = F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(B, T, D)
+        x = self.n1(h)
+        q, k, v = self.qkv(x).view(B, T, 3, self.heads, D // self.heads).permute(2, 0, 3, 1, 4)
+        bias = self.smol(x, smol_shared).to(q.dtype) if self.smol is not None else None
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(B, T, D)
         h = h + self.proj(a)
         return h + self.ff(self.n2(h))
 
 
 class CheckersTransformer(nn.Module):
-    def __init__(self, layers=8, dim=256, heads=8, ff=4, value=True, head="ft", head_dim=64):
+    def __init__(self, layers=8, dim=256, heads=8, ff=4, value=True, head="ft", head_dim=64, init="torch",
+                 value_head="mean", pol_embed=0, smolgen=None, ffn="gelu", ff_hidden=0, board_embed=0,
+                 board_embed_ff=0, move_value=0):
         super().__init__()
-        self.tok = nn.Embedding(5, dim)
+        self.board_embed = board_embed
+        if board_embed:
+            # Lc0's "dense" input embedding (BT3 / BT4, "plays as if 15 % larger for 5 % latency"): one dense layer
+            # over the whole board (the 128 piece bits) gives every square board_embed numbers; joined with the
+            # square's own state -> dim, activation, norm, a factor and an offset per square and channel (the
+            # offset is self.sq), then a feed-forward layer (residual x alpha = (2 layers)^-0.25) with its own norm
+            hid = board_embed_ff or dim
+            self.be_pre = nn.Linear(32 * 4, 32 * board_embed)
+            self.be_in = nn.Linear(5 + board_embed, dim)
+            self.be_ln = nn.LayerNorm(dim)
+            self.be_mult = nn.Parameter(torch.ones(32, dim))
+            self.be_ffn = nn.Sequential(nn.Linear(dim, hid), nn.GELU(), nn.Linear(hid, dim))
+            self.be_ln2 = nn.LayerNorm(dim)
+            self.be_alpha = (2 * layers) ** -0.25
+        else:
+            self.tok = nn.Embedding(5, dim)
         self.sq = nn.Parameter(torch.randn(32, dim) * 0.02)
-        self.blocks = nn.ModuleList(Block(dim, heads, ff) for _ in range(layers))
+        self.blocks = nn.ModuleList(Block(dim, heads, ff, smolgen, ffn, ff_hidden) for _ in range(layers))
+        # smolgen = (channels, hidden, gen) or None; the 32 x 32 generator is shared by all layers (as in Lc0)
+        self.smol_gen = nn.Linear(smolgen[2], 32 * 32, bias=False) if smolgen else None
         self.norm = nn.LayerNorm(dim)
         self.head = head
+        self.pe = None
         if head == "ft":   # logit(from, to) = q(from token) . k(to token) / sqrt(head_dim)
-            self.pq, self.pk = nn.Linear(dim, head_dim), nn.Linear(dim, head_dim)
+            if pol_embed:  # Lc0: a dense layer + activation per square before the query / key projections
+                self.pe = nn.Sequential(nn.Linear(dim, pol_embed), nn.GELU())
+            self.pq, self.pk = nn.Linear(pol_embed or dim, head_dim), nn.Linear(pol_embed or dim, head_dim)
             self.scale = head_dim ** -0.5
         else:
             self.pol = nn.Linear(dim, 4)
-        self.val = nn.Sequential(nn.Linear(dim, 128), nn.GELU(), nn.Linear(128, 1)) if value else None
+        self.value_head = value_head
+        if not value:
+            self.val = None
+        elif value_head == "flat":   # per token dim -> 32, the 32 x 32 values together -> 128 -> 1
+            self.val = nn.Sequential(nn.Linear(dim, 32), nn.GELU(), nn.Flatten(1), nn.Linear(32 * 32, 128), nn.GELU(),
+                                     nn.Linear(128, 1))
+        else:                        # mean over the tokens -> 128 -> 1
+            self.val = nn.Sequential(nn.Linear(dim, 128), nn.GELU(), nn.Linear(128, 1))
+        if init == "scaled":   # GPT-2 style: N(0, 0.02), zero biases, block outputs scaled by 1/sqrt(2 * layers)
+            for mod in self.modules():
+                if isinstance(mod, (nn.Linear, nn.Embedding)):
+                    nn.init.normal_(mod.weight, std=0.02)
+                    if getattr(mod, "bias", None) is not None:
+                        nn.init.zeros_(mod.bias)
+            for b in self.blocks:
+                nn.init.normal_(b.proj.weight, std=0.02 / math.sqrt(2 * layers))
+                nn.init.normal_(b.ff[2].weight, std=0.02 / math.sqrt(2 * layers))
+        # move-score head (--move-value): a score per from-to pair, score(from, to) = base(position) +
+        # q(from token) . k(to token) / sqrt(width), read as the logit of the win probability after the move
+        # (= the move's label score / 127). Created last, so the rest of the net starts exactly as without it.
+        self.mv = None
+        if move_value:
+            self.mv = nn.ModuleDict({"q": nn.Linear(dim, move_value), "k": nn.Linear(dim, move_value),
+                                     "base": nn.Sequential(nn.Linear(dim, 128), nn.GELU(), nn.Linear(128, 1))})
+            self.mv_scale = move_value ** -0.5
+            if init == "scaled":
+                for mod in self.mv.modules():
+                    if isinstance(mod, nn.Linear):
+                        nn.init.normal_(mod.weight, std=0.02)
+                        nn.init.zeros_(mod.bias)
+
+    def embed(self, t):
+        """square states [B, 32] -> the residual stream's start [B, 32, dim]"""
+        if not self.board_embed:
+            return self.tok(t) + self.sq
+        oh = F.one_hot(t, 5).to(self.sq.dtype)                                   # [B, 32, 5]
+        p = self.be_pre(oh[..., 1:].flatten(1)).view(-1, 32, self.board_embed)   # the board seen from every square
+        h = self.be_ln(F.gelu(self.be_in(torch.cat([oh, p.to(oh.dtype)], -1))))
+        h = h * self.be_mult + self.sq
+        return self.be_ln2(h + self.be_alpha * self.be_ffn(h))
+
+    def trunk(self, t):
+        h = self.embed(t)
+        for b in self.blocks:
+            h = b(h, self.smol_gen)
+        return self.norm(h)   # [B, 32, dim]
+
+    def value(self, h):
+        if self.val is None:
+            return None
+        return self.val(h if self.value_head == "flat" else h.mean(1)).view(-1)
+
+    def policy(self, h):
+        if self.head == "ft":
+            if self.pe is not None:
+                h = self.pe(h)
+            return torch.einsum("bfd,btd->bft", self.pq(h), self.pk(h)).flatten(1) * self.scale   # [B, 1024]
+        return self.pol(h).flatten(1)   # [B, 128] (4 * sq + dir)
+
+    def move_scores(self, h):
+        """[B, 1024] score logits per from-to pair (None without the head)"""
+        if self.mv is None:
+            return None
+        pair = torch.einsum("bfd,btd->bft", self.mv["q"](h), self.mv["k"](h)).flatten(1) * self.mv_scale
+        return self.mv["base"](h.mean(1)) + pair
 
     def forward(self, t):
-        h = self.tok(t) + self.sq
-        for b in self.blocks:
-            h = b(h)
-        h = self.norm(h)
-        v = self.val(h.mean(1)).view(-1) if self.val is not None else None
-        if self.head == "ft":
-            pol = torch.einsum("bfd,btd->bft", self.pq(h), self.pk(h)).flatten(1) * self.scale   # [B, 1024]
-        else:
-            pol = self.pol(h).flatten(1)   # [B, 128] (4 * sq + dir)
-        return pol, v   # v: [B] or None (--policy-only)
+        h = self.trunk(t)
+        return self.policy(h), self.value(h)   # value: [B] or None (--policy-only)
+
+    def forward_all(self, t):
+        h = self.trunk(t)
+        return self.policy(h), self.value(h), self.move_scores(h)
 
 
 def policy_terms(logits, q, m):
@@ -145,8 +382,98 @@ def policy_terms(logits, q, m):
     return ce, regret
 
 
-def value_terms(vlogit, ev):
-    return (torch.sigmoid(vlogit.float()) - torch.sigmoid(ev.clamp(-500, 500) / EVAL_SCALE)).pow(2)
+class MultiOpt:
+    """several optimizers driven as one (Muon + AdamW): lr schedule over all groups, one zero_grad / step"""
+
+    def __init__(self, opts):
+        self.opts = opts
+
+    @property
+    def param_groups(self):
+        return [g for o in self.opts for g in o.param_groups]
+
+    def zero_grad(self, set_to_none=True):
+        for o in self.opts:
+            o.zero_grad(set_to_none=set_to_none)
+
+    def step(self):
+        for o in self.opts:
+            o.step()
+
+    def state_dict(self):
+        return {"multi": [o.state_dict() for o in self.opts]}
+
+    def load_state_dict(self, sd):
+        for o, d in zip(self.opts, sd["multi"]):
+            o.load_state_dict(d)
+
+
+def policy_ce_masked(logits, q, m):
+    """training loss without boolean indexing (fixed shapes for CUDA graphs): per-row soft-label CE and the row
+    weight (1 for rows with >= 2 moves, else 0); sum(ce * w) / sum(w) = policy_terms(...)[0].mean()"""
+    w = (m.sum(1) >= 2).float()
+    log_p = F.log_softmax(logits.float().masked_fill(~m, E.NEG), 1)
+    target = torch.softmax(q.masked_fill(~m, E.NEG) / TEMPERATURE, 1)
+    return -(target * log_p).sum(1) * w, w
+
+
+TOPK = (2, 3, 5)
+
+
+def topk_hits(logits, q, m):
+    """rows with >= 2 moves: for k in TOPK, 1 if one of the net's k highest-ranked legal moves is within TIE_TOL of
+    the label's best move (top-k accuracy, ties counted as in "top1 tie10"); positions with fewer than k legal moves
+    count as hits"""
+    keep = m.sum(1) >= 2
+    logits, q, m = logits[keep].float(), q[keep], m[keep]
+    qm = q.clamp(-500, 500).masked_fill(~m, E.NEG)
+    good = (qm >= qm.max(1, keepdim=True).values - TIE_TOL) & m
+    order = logits.masked_fill(~m, E.NEG).argsort(1, descending=True)
+    good_sorted = good.gather(1, order)
+    return {k: good_sorted[:, :k].any(1).float() for k in TOPK}
+
+
+def value_target(ev, clamp=500):
+    """win probability of a label; clamp 0 = the stored value (database / no-move results up to +-13000)"""
+    return torch.sigmoid((ev.clamp(-clamp, clamp) if clamp else ev.float()) / EVAL_SCALE)
+
+
+def value_terms(vlogit, ev, clamp=500):
+    """squared error of the win probabilities (the NNUE value net's loss; the reported "value loss", always
+    with the labels clamped to +-500 as for the NNUE: comparable over all runs)"""
+    return (torch.sigmoid(vlogit.float()) - value_target(ev, clamp)).pow(2)
+
+
+def value_ce(vlogit, ev, clamp=500):
+    """cross-entropy of the same two win probabilities (training only, --value-loss ce); its gradient at the
+    logit is p - target, the mse's is 2 (p - target) p (1 - p)"""
+    return F.binary_cross_entropy_with_logits(vlogit.float(), value_target(ev, clamp), reduction="none")
+
+
+MV_PRIOR = EVAL_SCALE / TEMPERATURE   # score logits (score / 127) -> policy logits (score / 20, the soft label's scale)
+
+
+def move_value_loss(z, q, m, kind, clamp=0):
+    """move-score head: per-row loss (mean over the row's legal moves) and the row weight (1 for rows with >= 2
+    moves, as the policy CE). ce: cross-entropy of the win probabilities sigmoid(z) and sigmoid(score / 127)
+    (the value loss "ce", per move; clamp as --value-clamp); score: Huber loss (linear from 127 points) of z
+    against score / 127 with the score clamped to +-500 (linear in the score, like regret)"""
+    w = (m.sum(1) >= 2).float()
+    z = z.float()
+    if kind == "ce":
+        per = F.binary_cross_entropy_with_logits(z, value_target(q, clamp), reduction="none")
+    else:
+        per = F.smooth_l1_loss(z, q.clamp(-500, 500) / EVAL_SCALE, beta=1.0, reduction="none")
+    return (per * m).sum(1) / m.sum(1).clamp(min=1) * w, w
+
+
+def head_rows(pl_, mz):
+    """validation rows of a net with a move-score head: the moves ranked by the scores alone (as policy logits:
+    score / 20, so "policy CE" is that of the prior the scores imply) and by both heads together"""
+    if mz is None:
+        return {}
+    sp = mz.float() * MV_PRIOR
+    return {"move scores": sp, "both heads": pl_.float() + sp}
 
 
 def load_refs(dev, value=True):
@@ -182,9 +509,9 @@ def load_refs(dev, value=True):
 class CpuBatches:
     """synchronous loader for CPU runs (smoke tests): fill_compact + expand_compact"""
 
-    def __init__(self, path, batch, limit, shuffle, one_pass):
-        self.ds = E.PolicyBatchDataSet(batch, 1_000_000 if shuffle else 100_000, path, shuffle=shuffle,
-                                       one_pass=one_pass, rotate=shuffle, limit=limit)
+    def __init__(self, path, batch, limit, shuffle, one_pass, value_clamp=500, ds=None):
+        self.ds = ds or E.PolicyBatchDataSet(batch, 1_000_000 if shuffle else 100_000, path, shuffle=shuffle,
+                                             one_pass=one_pass, rotate=shuffle, limit=limit, value_clamp=value_clamp)
         self.B = batch
 
     def __len__(self):
@@ -212,46 +539,85 @@ class CaptureBatches:
     def __init__(self, path, batch, train, dev, seed=1):
         sys.path.insert(0, os.path.join(HERE, "scripts"))
         import capture_data as CD   # noqa: E402
-        r = CD.read_cap1(path)
-        self.n_pos, self.B, self.train, self.dev = len(r), batch, train, dev
-        self.wp, self.bp, self.k = (torch.from_numpy(r[f].astype(np.int64)) for f in ("wp", "bp", "k"))
-        self.root = torch.from_numpy(r["root"].astype(np.float32))
-        n = torch.from_numpy(r["n"].astype(np.int64))
-        self.valid = torch.arange(CD.MAXC)[None, :] < n[:, None]
-        self.idx = torch.from_numpy(r["frm"].astype(np.int64) * 32 + r["to"].astype(np.int64))
-        self.score = torch.from_numpy(r["score"].astype(np.float32))
-        taken = torch.from_numpy(r["taken"].astype(np.float32))
-        self.mat = (taken % 16) + 1.5 * torch.div(taken, 16, rounding_mode="floor")
+        self.d = CD.open_cap1(path)            # memory map: the batches are decoded from the file (3.8 GB for 59M)
+        self.maxc = CD.MAXC
+        self.n_pos, self.B, self.train, self.dev = len(self.d), batch, train, dev
         self.gen = torch.Generator().manual_seed(seed)
 
     def __len__(self):
         return (self.n_pos + self.B - 1) // self.B
 
     def batch(self, sel):
+        return self._to_dev(self._cpu_batch(sel))
+
+    def _to_dev(self, b):
+        nb = b[0].is_pinned()
+        return tuple(t.to(self.dev, non_blocking=nb) for t in b)
+
+    def _cpu_batch(self, sel, pin=False):
+        sel = np.sort(np.asarray(sel))            # sorted: cheaper page access; the order within a batch is irrelevant
+        r = np.array(self.d[sel])                 # B records in RAM
         B = len(sel)
-        valid, idx = self.valid[sel], self.idx[sel]
+        n = torch.from_numpy(r["n"].astype(np.int64))
+        valid = torch.arange(self.maxc)[None, :] < n[:, None]
+        c = r["c"]
+        idx = torch.from_numpy(c["frm"].astype(np.int64) * 32 + c["to"].astype(np.int64))
+        score = torch.from_numpy(c["score"].astype(np.float32))
+        taken = torch.from_numpy(c["taken"].astype(np.float32))
+        mat_c = (taken % 16) + 1.5 * torch.div(taken, 16, rounding_mode="floor")
         rows = torch.arange(B)[:, None].expand_as(idx)
         q = torch.zeros(B, 1024); m = torch.zeros(B, 1024, dtype=torch.bool); mat = torch.zeros(B, 1024)
-        q[rows[valid], idx[valid]] = self.score[sel][valid]
+        q[rows[valid], idx[valid]] = score[valid]
         m[rows[valid], idx[valid]] = True
-        mat[rows[valid], idx[valid]] = self.mat[sel][valid]
-        d = self.dev
-        t = tokens_from_bitboards(self.wp[sel].to(d), self.bp[sel].to(d), self.k[sel].to(d))
-        return self.root[sel].to(d), t, q.to(d), m.to(d), mat.to(d)
+        mat[rows[valid], idx[valid]] = mat_c[valid]
+        wp, bp, k = (torch.from_numpy(r[f].astype(np.int64)) for f in ("wp", "bp", "k"))
+        out = (torch.from_numpy(r["root"].astype(np.float32)), tokens_from_bitboards(wp, bp, k), q, m, mat)
+        return tuple(t.pin_memory() for t in out) if pin else out
+
+    def _draw(self, B):
+        return torch.randint(0, self.n_pos, (B,), generator=self.gen).numpy()
+
+    def start_prefetch(self, B, depth=4):
+        """a background thread decodes the next random training batches (CPU only, pinned memory); sample()
+        takes them in order, so the rows are the same as without prefetching"""
+        import queue
+        import threading
+        self.pf_B, self.pf_q, self.pf_stop = B, queue.Queue(maxsize=depth), threading.Event()
+
+        def work():
+            while not self.pf_stop.is_set():
+                b = self._cpu_batch(self._draw(B), pin=self.dev != "cpu")
+                while not self.pf_stop.is_set():
+                    try:
+                        self.pf_q.put(b, timeout=0.2)
+                        break
+                    except queue.Full:
+                        pass
+        self.pf_thread = threading.Thread(target=work, daemon=True)
+        self.pf_thread.start()
+
+    def close(self):
+        if getattr(self, "pf_thread", None) is not None:
+            self.pf_stop.set()
+            self.pf_thread.join()
+            self.pf_thread = None
 
     def sample(self, B):
-        return self.batch(torch.randint(0, self.n_pos, (B,), generator=self.gen))
+        if getattr(self, "pf_q", None) is not None and B == self.pf_B:
+            return self._to_dev(self.pf_q.get())
+        return self.batch(self._draw(B))
 
     def __iter__(self):
         for s in range(0, self.n_pos, self.B):
-            yield self.batch(torch.arange(s, min(s + self.B, self.n_pos)))
+            yield self.batch(np.arange(s, min(s + self.B, self.n_pos)))
 
 
-def make_loader(path, batch, limit, train, dev):
+def make_loader(path, batch, limit, train, dev, value_clamp=500, ds=None):
+    """ds: a ready data set in place of the file (E.ChunkedPolicyDataSet for --train-chunks)"""
     if dev == "cpu":
-        return CpuBatches(path, batch, limit, shuffle=train, one_pass=not train)
-    ds = E.PolicyBatchDataSet(batch, 5_000_000 if train else 500_000, path, shuffle=train, one_pass=not train,
-                              rotate=train, limit=limit)
+        return CpuBatches(path, batch, limit, shuffle=train, one_pass=not train, value_clamp=value_clamp, ds=ds)
+    ds = ds or E.PolicyBatchDataSet(batch, 5_000_000 if train else 500_000, path, shuffle=train, one_pass=not train,
+                                    rotate=train, limit=limit, value_clamp=value_clamp)
     return E.ThreadedBatchLoader(ds, depth=4, device=dev, compact=True, kind="policy")
 
 
@@ -272,9 +638,13 @@ def evaluate(model, loader, dev, refs, max_batches=0, amp=True):
         ev = ev.view(-1)
         nine, ten = x.sum(1) >= 9, x.sum(1) >= 10
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and dev != "cpu"):
-            pl_, vl = model(tokens_from_inputs(x))
+            if model.mv is None:
+                (pl_, vl), mz = model(tokens_from_inputs(x)), None
+            else:
+                pl_, vl, mz = model.forward_all(tokens_from_inputs(x))
         ft = model.head == "ft"
         outs = {"transformer": (pl_.float(), vl.float() if vl is not None else None)}
+        outs.update({name: (lg, None) for name, lg in head_rows(pl_, mz).items()})
         if refs:
             blocks = E.bucket_blocks_gpu(bk, 128)
             pr = refs["policy"].forward(x, bk, blocks).float() if "policy" in refs else None
@@ -294,6 +664,8 @@ def evaluate(model, loader, dev, refs, max_batches=0, amp=True):
                 add(name, "policy CE", ce)
                 add(name, "regret", regret)
                 add(name, "top1 tie10", (regret <= TIE_TOL).float())
+                for k, hit in topk_hits(plog, q, m).items():
+                    add(name, f"top{k} tie10", hit)
                 add(name, "blunder", (regret > BLUNDER).float())
     model.train()
     return {name: {k: a / n for k, (a, n) in s.items() if n} for name, s in acc.items()}
@@ -313,12 +685,18 @@ def evaluate_captures(model, caps, dev, amp=True):
 
     for root, t, q, m, mat in caps:
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and dev != "cpu"):
-            pl_, vl = model(t)
-        ce, regret = policy_terms(pl_.float(), q, m)
-        add("transformer", "policy CE", ce)
-        add("transformer", "regret", regret)
-        add("transformer", "top1 tie10", (regret <= TIE_TOL).float())
-        add("transformer", "blunder", (regret > BLUNDER).float())
+            if model.mv is None:
+                (pl_, vl), mz = model(t), None
+            else:
+                pl_, vl, mz = model.forward_all(t)
+        for name, lg in {"transformer": pl_.float(), **head_rows(pl_, mz)}.items():
+            ce, regret = policy_terms(lg, q, m)
+            add(name, "policy CE", ce)
+            add(name, "regret", regret)
+            add(name, "top1 tie10", (regret <= TIE_TOL).float())
+            for k, hit in topk_hits(lg, q, m).items():
+                add(name, f"top{k} tie10", hit)
+            add(name, "blunder", (regret > BLUNDER).float())
         if vl is not None:
             add("transformer", "value loss", value_terms(vl.float(), root))
         qm = q.clamp(-500, 500).masked_fill(~m, E.NEG)
@@ -335,7 +713,8 @@ def evaluate_captures(model, caps, dev, amp=True):
 
 
 def fmt(res):
-    keys = ["value loss", "value loss 9+", "value loss 10+", "policy CE", "regret", "top1 tie10", "blunder"]
+    keys = ["value loss", "value loss 9+", "value loss 10+", "policy CE", "regret", "top1 tie10"] + \
+        [f"top{k} tie10" for k in TOPK] + ["blunder"]
     lines = ["  " + f"{'':16s}" + "".join(f"{k:>15s}" for k in keys)]
     for name, s in res.items():
         lines.append("  " + f"{name:16s}" + "".join(f"{s[k]:15.6f}" if k in s else f"{'-':>15s}" for k in keys))
@@ -344,19 +723,52 @@ def fmt(res):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--run", required=True)
+    ap.add_argument("--run", "--run-name", dest="run", required=True,
+                    help="run name (--run-name under torch.distributed.run, whose parser takes --run for its own)")
     ap.add_argument("--train", default="/mnt/c/TrainingData/train.children.samples")
     ap.add_argument("--val", default=os.path.join(HERE, "../TrainingData/new.val.children.samples"))
-    ap.add_argument("--positions", type=int, default=300_000_000, help="training positions per epoch (first N of the shuffled file)")
+    ap.add_argument("--positions", type=int, default=None, help="training positions per epoch (first N of the shuffled "
+                    "file; default 300,000,000, with --train-chunks: all chunks)")
+    ap.add_argument("--train-chunks", default="", help="folder of chunk files data.cN.dhz / data.cN.children.samples read "
+                    "in order (instead of --train)")
+    ap.add_argument("--chunk-first", type=int, default=1, help="number of the first chunk")
+    ap.add_argument("--chunk-count", type=int, default=0, help="chunks per pass (0: all present at the start)")
+    ap.add_argument("--chunk-wait", action="store_true", help="wait for chunks that are not there yet")
+    ap.add_argument("--chunk-scratch", default="", help="folder for the unpacked copy of the chunk being read")
+    ap.add_argument("--movegen", default="", help="movegen binary for unpacking .dhz chunks")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--dim", type=int, default=256)
     ap.add_argument("--heads", type=int, default=8)
     ap.add_argument("--batch-size", type=int, default=2048)
+    ap.add_argument("--init", choices=["torch", "scaled"], default="torch",
+                    help="torch: PyTorch default init; scaled: GPT-2 style, block outputs scaled by depth")
+    ap.add_argument("--seed", type=int, default=1, help="seed of the initialisation")
+    ap.add_argument("--sdpa", choices=["auto", "flash", "efficient", "cudnn"], default="auto",
+                    help="attention kernel (auto = PyTorch's choice, flash on current GPUs); with 32 tokens the memory-efficient "
+                         "kernel is faster (5090, 16 x 512: 1.50 vs 2.13 ms per layer forward + backward)")
+    ap.add_argument("--compile-mode", choices=["default", "max-autotune"], default="default",
+                    help="max-autotune: torch.compile benchmarks several GEMM kernels per shape and keeps the fastest "
+                         "(longer start, needs a GPU with many SMs; CUDA graphs as set below)")
+    ap.add_argument("--no-cuda-graphs", dest="cuda_graphs", action="store_false",
+                    help="without CUDA graphs (default on a GPU: forward + loss + backward of a training step compiled "
+                         "with torch.compile mode reduce-overhead; same arithmetic up to rounding, ~9 %% faster on a 3060 Ti)")
+    ap.add_argument("--no-prefetch", action="store_true", help="capture batches decoded in the training loop "
+                    "instead of a background thread (same rows either way)")
+    ap.add_argument("--accum", type=int, default=1, help="micro-batches per step (gradient accumulation, same update, less GPU memory)")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
+    ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw",
+                    help="muon: Muon (Moonshot RMS matching, same lr) for the block matrices, AdamW for the rest")
     ap.add_argument("--warmup", type=float, default=0.02)
-    ap.add_argument("--value-weight", type=float, default=50.0, help="value MSE (~0.008) x this + policy CE (~1.4)")
+    ap.add_argument("--value-weight", type=float, default=50.0, help="policy CE + this x value loss (Lc0's balance: "
+                    "4 for mse, 1 for ce; 50 makes the value gradient ~13x the policy's)")
+    ap.add_argument("--value-clamp", type=int, default=0,
+                    help="training value target sigmoid(clamp(label) / 127); 0 = no clamp (database and no-move "
+                         "results up to +-13000 become ~1; default, 2026-12-12). 500 = the NNUE value nets' range. Validation always "
+                         "reports the loss with 500 (comparable)")
+    ap.add_argument("--value-loss", choices=["mse", "ce"], default="mse",
+                    help="mse: squared error of the win probabilities (NNUE loss); ce: their cross-entropy (Lc0 style)")
     ap.add_argument("--eval-every", type=int, default=10000, help="steps between validations / checkpoints")
     ap.add_argument("--eval-batches", type=int, default=0, help="validation batches per check (0 = whole set)")
     lc = os.path.join(HERE, "../TrainingData/labelcheck")
@@ -364,9 +776,38 @@ def main():
                     help="NAME=FILE value sets evaluated at every validation (label check: the same 1M positions "
                          "labelled with 2.5k nodes = the training labels' quality, and with 50k nodes = near truth)")
     ap.add_argument("--policy-only", action="store_true", help="no value head (policy loss and metrics only)")
+    ap.add_argument("--value-head", choices=["mean", "flat"], default="mean",
+                    help="mean: mean over the tokens -> MLP; flat: every token -> 32 numbers, all 1024 -> MLP")
+    ap.add_argument("--init-from", default="", help="checkpoint (last.pt) whose weights the net starts from; parts "
+                    "the checkpoint does not have (a value head) start fresh")
+    ap.add_argument("--freeze-trunk", action="store_true", help="train the value head alone (with --init-from)")
     ap.add_argument("--head", choices=["ft", "enc"], default="ft",
                     help="ft: 32 x 32 from-to policy (captures possible); enc: the old 128-code head (quiet only)")
     ap.add_argument("--head-dim", type=int, default=64, help="query / key width of the from-to head")
+    ap.add_argument("--move-value", choices=["off", "ce", "score"], default="off",
+                    help="move-score head next to the policy head: a predicted score for every from-to pair, "
+                         "trained on every legal move's label score. ce: cross-entropy of the win probabilities "
+                         "(sigmoid(score / 127)); score: Huber loss on score / 127 (clamped to +-500). Validation "
+                         "adds the rows 'move scores' (moves ranked by the scores) and 'both heads'")
+    ap.add_argument("--move-value-dim", type=int, default=64, help="query / key width of the move-score head")
+    ap.add_argument("--move-value-weight", type=float, default=1.0, help="weight of the move-score loss")
+    ap.add_argument("--policy-weight", type=float, default=1.0,
+                    help="weight of the policy CE (0 with --move-value: the scores replace the policy target)")
+    ap.add_argument("--smolgen", action="store_true", help="Lc0's smolgen: position-dependent attention biases")
+    ap.add_argument("--ffn", choices=["gelu", "swiglu", "glu"], default="gelu",
+                    help="feed-forward layer: gelu (dim -> 4 dim -> dim), or gated with about the same weights: "
+                         "swiglu = silu(a) * b, glu = a * sigmoid(b), [a | b] = the first layer's two halves")
+    ap.add_argument("--ff-hidden", type=int, default=0, help="hidden width of the feed-forward layer (0: 4 dim for "
+                    "gelu, 2/3 of that rounded down to a multiple of 32 for the gated kinds)")
+    ap.add_argument("--board-embed", type=int, default=0, help="Lc0's board-wide input embedding: numbers per square "
+                    "computed from the whole board by one dense layer (0 = off: token + square embedding)")
+    ap.add_argument("--board-embed-ff", type=int, default=0, help="hidden width of the embedding's feed-forward layer "
+                    "(0 = dim)")
+    ap.add_argument("--smolgen-channels", type=int, default=16, help="smolgen: numbers per square after compression")
+    ap.add_argument("--smolgen-hidden", type=int, default=128, help="smolgen: width of the position summary")
+    ap.add_argument("--smolgen-gen", type=int, default=128, help="smolgen: vector per head fed to the shared generator")
+    ap.add_argument("--pol-embed", type=int, default=0, help="Lc0's policy embedding: a dense layer of this width + "
+                    "activation per square before the query / key projections (0 = none)")
     ap.add_argument("--captures", default="", help="CAP1 training file (scripts/capture_data.py), mixed into every batch")
     ap.add_argument("--captures-val", default="", help="CAP1 validation file (capture metrics at every validation)")
     ap.add_argument("--capture-frac", type=float, default=0.072,
@@ -376,25 +817,141 @@ def main():
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--no-refs", action="store_true", help="skip the embedded-net comparison")
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (smoke tests)")
+    ap.add_argument("--stop-after", type=int, default=0, help="stop after this many steps WITHOUT shortening the "
+                    "schedule (the first N steps of the full run, e.g. learning-rate tests before a second pass)")
+    ap.add_argument("--int8-qat", default="", metavar="RECIPE",
+                    help="quantisation-aware training for int8 inference, with --init-from: the four products of "
+                         "every block round their operands as the int8 kernels would (straight-through gradients); "
+                         "RECIPE as in scripts/tf_int8_study.py without the name, e.g. "
+                         "rng=omse,ff2.a=u8,ff2.off=min,alpha=0.8,qkv.off=mean,ff1.off=mean,proj.off=mean; its "
+                         "scales are fitted once to the starting net and stay fixed (checkpoint key int8_q)")
+    ap.add_argument("--avg", action="store_true", help="weight averaging as in train_value.py: an EMA of the weights "
+                    "(--ema-half) and their plain average over the last part of the run (SWA, --swa-start); both are "
+                    "validated next to the trained weights (rows transformer-ema / -swa) and written as ema.pt / "
+                    "swa.pt beside last.pt (same format: export_transformer.py takes them). Off: nothing changes")
+    ap.add_argument("--ema-half", type=int, default=5000, help="--avg: EMA half-life in steps")
+    ap.add_argument("--swa-start", type=float, default=0.8, help="--avg: SWA averages from this fraction of all "
+                    "steps on (0.8 = the last 20 %%)")
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--ckpt-minutes", type=float, default=0.0, help="also write the checkpoint every this many "
+                    "minutes, without a validation (interruptible machines: an interruption then costs at most "
+                    "that much; 0 = only at the validations). SIGTERM always writes one and ends the run")
+    ap.add_argument("--no-tb", action="store_true", help="no TensorBoard log (default: lightning_logs/<run>_tf/version_N)")
     a = ap.parse_args()
 
     dev = a.device
+    # Several GPUs: started as  python -m torch.distributed.run --nproc_per_node N train_transformer.py ...
+    # (scripts/spot_train.sh: SPOT_GPUS=N). One process per GPU; process 0 (the lead) reads the data, validates,
+    # logs and writes the checkpoints, and sends every batch to the others; each process computes the gradient of
+    # its rows (every N-th row) with the loss scaled as for the whole batch, the gradients are summed over the
+    # processes and every process takes the same optimiser step: the update of one GPU on the whole batch, up to
+    # rounding. Steps, schedule, --batch-size (the whole batch) and the checkpoints mean what they mean with one GPU.
+    W, rank = int(os.environ.get("WORLD_SIZE", "1")), int(os.environ.get("RANK", "0"))
+    lead, dist = rank == 0, None
+    if W > 1:
+        import torch.distributed as dist
+        if dev != "cpu":
+            dev = f"cuda:{os.environ.get('LOCAL_RANK', rank)}"
+            torch.cuda.set_device(dev)
+        import datetime     # (long: the helpers wait at a broadcast while the lead validates or waits for chunks)
+        dist.init_process_group("gloo" if dev == "cpu" else "nccl", timeout=datetime.timedelta(days=7))
+        if not lead:        # the helpers: no data, no validation, no averages, no files, no output
+            sys.stdout = open(os.devnull, "w")
+            a.no_tb, a.no_refs, a.avg, a.captures, a.captures_val, a.train_chunks = True, True, False, "", "", ""
     torch.backends.cuda.matmul.allow_tf32 = True
     if a.captures and a.head != "ft":
         raise SystemExit("--captures needs --head ft")
+    torch.manual_seed(a.seed)   # reproducible initialisation
+    if a.freeze_trunk and (a.policy_only or not a.init_from):
+        raise SystemExit("--freeze-trunk trains the value head of a net given by --init-from")
     model = CheckersTransformer(a.layers, a.dim, a.heads, value=not a.policy_only, head=a.head,
-                                head_dim=a.head_dim).to(dev)
+                                head_dim=a.head_dim, init=a.init, value_head=a.value_head,
+                                pol_embed=a.pol_embed,
+                                smolgen=(a.smolgen_channels, a.smolgen_hidden, a.smolgen_gen) if a.smolgen else None,
+                                ffn=a.ffn, ff_hidden=a.ff_hidden, board_embed=a.board_embed,
+                                board_embed_ff=a.board_embed_ff,
+                                move_value=a.move_value_dim if a.move_value != "off" else 0).to(dev)
     nparams = sum(p.numel() for p in model.parameters())
-    decay = [p for n, p in model.named_parameters() if p.dim() >= 2 and "sq" not in n]
-    no_decay = [p for n, p in model.named_parameters() if not (p.dim() >= 2 and "sq" not in n)]
-    opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
-                            lr=a.lr, betas=(0.9, 0.95), fused=dev != "cpu")
+    if a.init_from:
+        src = torch.load(a.init_from, map_location=dev, weights_only=False)["model"]
+        own = model.state_dict()
+        src = {k: v for k, v in src.items() if not (k.startswith("val.") and k in own and v.shape != own[k].shape)}
+        fresh = [k for k in own if k not in src]   # only the value head may be missing (or of the other kind)
+        wrong = [k for k in own if k in src and src[k].shape != own[k].shape]
+        may_miss = ("val.", "mv.")                 # ... and the move-score head
+        if wrong or any(not k.startswith(may_miss) for k in fresh):
+            raise SystemExit(f"--init-from {a.init_from}: not the same net (layers / dim / heads / policy head); "
+                             f"missing {[k for k in fresh if not k.startswith(may_miss)][:4]}, other shape {wrong[:4]}")
+        model.load_state_dict({k: v for k, v in src.items() if k in own}, strict=False)
+        print(f"weights from {a.init_from}; fresh: {fresh if fresh else 'nothing'}"
+              + (f"; not used: {[k for k in src if k not in own]}" if any(k not in own for k in src) else ""), flush=True)
+    int8_q = None
+    if a.int8_qat:
+        last = os.path.join(HERE, "Networks", f"{a.run}_tf_ckpt", "last.pt")
+        if a.resume and os.path.exists(last):   # a resumed run keeps the numbers it started with
+            int8_q = torch.load(last, map_location="cpu", weights_only=False).get("int8_q")
+        if int8_q is None:
+            if not a.init_from:
+                raise SystemExit("--int8-qat fine-tunes a trained net: give it with --init-from")
+            t_q = time.time()
+            int8_q = int8_qat_fit(model, a.int8_qat, a, dev)
+            print(f"int8 QAT: scales fitted to the starting net ({time.time() - t_q:.0f} s)", flush=True)
+        int8_qat_apply(model, int8_q)
+        print(f"int8 QAT: {len(int8_q)} products with rounded operands ({a.int8_qat})", flush=True)
+    if a.freeze_trunk:
+        for n, p in model.named_parameters():
+            p.requires_grad_(n.startswith("val."))
+        head_p = [p for p in model.parameters() if p.requires_grad]
+        opt = torch.optim.AdamW([{"params": [p for p in head_p if p.dim() >= 2], "weight_decay": a.weight_decay},
+                                 {"params": [p for p in head_p if p.dim() < 2], "weight_decay": 0.0}],
+                                lr=a.lr, betas=(0.9, 0.95), fused=dev != "cpu")
+        print(f"trunk and policy head frozen: training the value head alone ({sum(p.numel() for p in head_p):,} "
+              f"parameters, AdamW)", flush=True)
+    elif a.optimizer == "muon":
+        # Muon for the 2-D weight matrices inside the blocks (attention qkv / proj, MLP); AdamW for the rest
+        # (embeddings, square vectors, norms, biases, policy / value heads), as in Keller Jordan's recipe.
+        # adjust_lr_fn "match_rms_adamw" (Moonshot): Muon's update scaled to AdamW's RMS, so the same lr / decay apply.
+        muon_p = [p for n, p in model.named_parameters() if n.startswith("blocks.") and p.dim() == 2]
+        muon_ids = {id(p) for p in muon_p}
+        rest = [(n, p) for n, p in model.named_parameters() if id(p) not in muon_ids]
+        decay = [p for n, p in rest if p.dim() >= 2 and "sq" not in n and "be_mult" not in n]
+        no_decay = [p for n, p in rest if not (p.dim() >= 2 and "sq" not in n and "be_mult" not in n)]
+        opt = MultiOpt([
+            torch.optim.Muon(muon_p, lr=a.lr, weight_decay=a.weight_decay, momentum=0.95, nesterov=True,
+                             adjust_lr_fn="match_rms_adamw"),
+            torch.optim.AdamW([{"params": decay, "weight_decay": a.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
+                              lr=a.lr, betas=(0.9, 0.95), fused=dev != "cpu")])
+        print(f"optimizer: Muon for {sum(p.numel() for p in muon_p) / 1e6:.2f}M parameters in {len(muon_p)} matrices, "
+              f"AdamW for {sum(p.numel() for _, p in rest) / 1e6:.2f}M", flush=True)
+    else:
+        decay = [p for n, p in model.named_parameters() if p.dim() >= 2 and "sq" not in n and "be_mult" not in n]
+        no_decay = [p for n, p in model.named_parameters() if not (p.dim() >= 2 and "sq" not in n and "be_mult" not in n)]
+        opt = torch.optim.AdamW([{"params": decay, "weight_decay": a.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
+                                lr=a.lr, betas=(0.9, 0.95), fused=dev != "cpu")
+    chunks = None
+    if a.train_chunks:      # the training data as chunk files read in order (see the module text)
+        chunks = E.ChunkedPolicyDataSet(a.batch_size, 5_000_000 if dev != "cpu" else 1_000_000, a.train_chunks,
+                                        first=a.chunk_first, count=a.chunk_count, wait=a.chunk_wait,
+                                        positions=a.positions or 0, value_clamp=a.value_clamp,
+                                        movegen=a.movegen or None,
+                                        scratch=a.chunk_scratch or os.path.join(a.train_chunks, ".unpacked", a.run))
+        how = "as given" if a.positions else "counted" if chunks.exact else "estimated from the chunks present"
+        a.positions = chunks.num_samples
+        print(f"chunks: {chunks.count} chunks from data.c{a.chunk_first} in {a.train_chunks} "
+              f"({chunks.known_at_start} present{', waiting for the rest' if a.chunk_wait else ''}); "
+              f"a pass = {a.positions:,} positions ({how})", flush=True)
+    elif a.positions is None:
+        a.positions = 300_000_000
+    if W > 1:               # the helpers take the pass length from the lead (it may come from the chunks)
+        npos = torch.tensor([a.positions if lead else 0], dtype=torch.int64, device=dev)
+        dist.broadcast(npos, 0)
+        a.positions = int(npos[0])
     steps_per_epoch = a.positions // a.batch_size
     total = steps_per_epoch * a.epochs
     if a.max_steps:
         total = min(total, a.max_steps)
     warm = max(1, int(a.warmup * total))
+    stop = min(total, a.stop_after) if a.stop_after else total
 
     def lr_at(s):
         if s < warm:
@@ -404,35 +961,185 @@ def main():
     ckdir = os.path.join(HERE, "Networks", f"{a.run}_tf_ckpt")
     os.makedirs(ckdir, exist_ok=True)
     step = 0
+    avg_ck = None
     if a.resume and os.path.exists(os.path.join(ckdir, "last.pt")):
         ck = torch.load(os.path.join(ckdir, "last.pt"), map_location=dev, weights_only=False)
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); step = ck["step"]
         print(f"resumed at step {step}", flush=True)
+        avg_ck = {k: ck.get(k) for k in ("ema", "swa", "swa_n")}
+        if chunks and step:
+            chunks.start_at(step)       # one batch per step: the chunk and the batch in it follow from the step
     print(f"run {a.run}: transformer {a.layers} x {a.dim} ({a.heads} heads, {a.head} policy head), "
           f"{nparams / 1e6:.2f}M parameters; "
           f"{a.positions:,} positions x {a.epochs} epochs = {total:,} steps of {a.batch_size}; lr {a.lr} cosine, "
-          f"{'policy only' if a.policy_only else f'value weight {a.value_weight}'}; train {a.train}; val {a.val}", flush=True)
+          f"{'policy only' if a.policy_only else f'{a.value_head} value head, {a.value_loss} x {a.value_weight}'}"
+          f"{f', policy embedding {a.pol_embed}' if a.pol_embed else ''}"
+          f"{f', smolgen {a.smolgen_channels}/{a.smolgen_hidden}/{a.smolgen_gen}' if a.smolgen else ''}"
+          f"{f', feed-forward {a.ffn} (hidden {a.ff_hidden or gated_hidden(a.dim, 4)})' if a.ffn != 'gelu' else ''}"
+          f"{f', feed-forward hidden {a.ff_hidden}' if a.ffn == 'gelu' and a.ff_hidden else ''}"
+          f"{f', board embedding {a.board_embed} (ff {a.board_embed_ff or a.dim})' if a.board_embed else ''}"
+          f"{f', move-score head {a.move_value} x {a.move_value_weight} (width {a.move_value_dim})' if a.move_value != 'off' else ''}"
+          f"{f', policy CE x {a.policy_weight}' if a.policy_weight != 1.0 else ''}"
+          f"; train {a.train}; val {a.val}",
+          flush=True)
+
+    a.cuda_graphs = a.cuda_graphs and dev != "cpu" and not a.no_compile
+    if a.sdpa != "auto":  # set before torch.compile traces the model: the kernel is chosen at trace time
+        torch.backends.cuda.enable_flash_sdp(a.sdpa == "flash")
+        torch.backends.cuda.enable_mem_efficient_sdp(a.sdpa == "efficient")
+        torch.backends.cuda.enable_cudnn_sdp(a.sdpa == "cudnn")
+        torch.backends.cuda.enable_math_sdp(False)
+
+    def micro_step(tk, qq, mm, ee, inv_n, inv_rows):
+        """one micro-batch: loss part (already divided by the batch's number of counted rows) and its CE /
+        value-loss sums for logging"""
+        if a.freeze_trunk:   # no gradients below the value head; the policy CE is only logged
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev != "cpu"):
+                with torch.no_grad():
+                    h = model.trunk(tk)
+                    ce_s = policy_ce_masked(model.policy(h), qq, mm)[0].sum() * inv_n
+                vl = model.value(h)
+            v_s = value_terms(vl, ee).sum() * inv_rows
+            v_t = (value_ce(vl, ee, a.value_clamp) if a.value_loss == "ce" else
+                   value_terms(vl, ee, a.value_clamp)).sum() * inv_rows
+            return a.value_weight * v_t, ce_s, v_s.detach(), torch.zeros((), device=tk.device)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev != "cpu"):
+            if model.mv is None:
+                (pl_, vl), mz = model(tk), None
+            else:
+                pl_, vl, mz = model.forward_all(tk)
+        ce_r, _w = policy_ce_masked(pl_, qq, mm)
+        ce_s = ce_r.sum() * inv_n
+        part = ce_s if a.policy_weight == 1.0 else a.policy_weight * ce_s
+        mv_s = torch.zeros((), device=tk.device)
+        if mz is not None:   # move-score head: mean over the counted rows (>= 2 moves), as the policy CE
+            mv_s = move_value_loss(mz, qq, mm, a.move_value, a.value_clamp)[0].sum() * inv_n
+            part = part + a.move_value_weight * mv_s
+        v_s = torch.zeros((), device=tk.device)
+        if vl is not None:
+            v_s = value_terms(vl, ee).sum() * inv_rows
+            v_t = (value_ce(vl, ee, a.value_clamp) if a.value_loss == "ce" else
+                   value_terms(vl, ee, a.value_clamp)).sum() * inv_rows
+            part = part + a.value_weight * v_t
+        return part, ce_s.detach(), v_s.detach(), mv_s.detach()
 
     fwd = model if (a.no_compile or dev == "cpu") else torch.compile(model)
+    step_fn = micro_step if (a.no_compile or dev == "cpu") else \
+        torch.compile(micro_step, mode=(("max-autotune" if a.cuda_graphs else "max-autotune-no-cudagraphs")
+                                        if a.compile_mode == "max-autotune" else
+                                        ("reduce-overhead" if a.cuda_graphs else "default")))
     refs = {} if a.no_refs else load_refs(dev, value=not a.policy_only)
-    train = make_loader(a.train, a.batch_size, a.positions, True, dev)
-    vals = [("new.val", make_loader(a.val, a.batch_size, 0, False, dev))]
-    for spec in ([] if a.policy_only else a.extra_val):
+    train = make_loader(a.train, a.batch_size, a.positions, True, dev, a.value_clamp, ds=chunks) if lead else None
+    vals = [("new.val", make_loader(a.val, a.batch_size, 0, False, dev))] if lead else []
+    for spec in ([] if a.policy_only or not lead else a.extra_val):
         name, path = spec.split("=", 1)
         if os.path.exists(path):
             vals.append((name, make_loader(path, a.batch_size, 0, False, dev)))
     caps_train = CaptureBatches(a.captures, a.batch_size, True, dev) if a.captures else None
     caps_val = CaptureBatches(a.captures_val, a.batch_size, False, dev) if a.captures_val else None
     n_cap = round(a.capture_frac * a.batch_size) if caps_train else 0
+    if caps_train and not a.no_prefetch:
+        caps_train.start_prefetch(n_cap)
     if caps_train:
         print(f"captures: {caps_train.n_pos:,} training positions ({a.captures}), {n_cap} per batch of "
               f"{a.batch_size} quiet positions" + (f"; validation {caps_val.n_pos:,}" if caps_val else ""), flush=True)
     ref_done = set()
-    t0, seen, run_pol, run_val = time.time(), 0, 0.0, 0.0
+    ref_cache = {}          # set -> {reference name: metrics}: drawn again at every validation (a flat line)
+    t0, seen, run_pol, run_val, run_mv = time.time(), 0, 0.0, 0.0, 0.0
+    tb = None
+    if not a.no_tb:
+        from torch.utils.tensorboard import SummaryWriter
+        root = os.path.join(HERE, "lightning_logs", f"{a.run}_tf")
+        os.makedirs(root, exist_ok=True)
+        ver = 0
+        while os.path.exists(os.path.join(root, f"version_{ver}")):
+            ver += 1
+        tb = SummaryWriter(os.path.join(root, f"version_{ver}"))
+        print(f"TensorBoard: {os.path.join(root, f'version_{ver}')}", flush=True)
+
+    tb_layout = {}          # custom-scalars layout: one chart per set and metric with the net and its reference
+
+    def tb_val(setname, res):
+        """one run (this version_N): tags "<set>/<metric>/<model>"; the Custom Scalars tab shows the net and
+        its reference (embedded NNUE / most material) in one chart per metric"""
+        if not tb:
+            return
+        res = {**ref_cache.setdefault(setname, {}), **res}
+        for model_name, metrics in res.items():
+            if model_name != "transformer":
+                ref_cache[setname][model_name] = metrics
+        new_chart = False
+        for model_name, metrics in res.items():
+            for metric, v in metrics.items():
+                tag = f"{setname}/{metric}/{model_name}"
+                tb.add_scalar(tag, v, step)
+                charts = tb_layout.setdefault(setname, {})
+                if tag not in charts.setdefault(metric, []):
+                    charts[metric].append(tag)
+                    new_chart = True
+        if new_chart:
+            tb.add_custom_scalars({sn: {m: ["Multiline", tags] for m, tags in ch.items()}
+                                   for sn, ch in tb_layout.items()})
+        tb.flush()
+
+    # --avg: averaged copies of the trained parameters (the net has no batch norm: nothing to recompute)
+    avg_p = [prm for prm in model.parameters() if prm.requires_grad] if a.avg else []
+    avg_names = [n for n, prm in model.named_parameters() if prm.requires_grad] if a.avg else []
+    ema = swa = None
+    swa_n, swa_from = 0, int(a.swa_start * total)
+    ema_keep = 0.5 ** (1.0 / max(1, a.ema_half))
+    if a.avg:
+        old = avg_ck or {}
+        ema = [t.to(dev) for t in old["ema"]] if old.get("ema") else [prm.detach().clone() for prm in avg_p]
+        if old.get("swa"):
+            swa, swa_n = [t.to(dev) for t in old["swa"]], int(old["swa_n"])
+        print(f"weight averaging: EMA half-life {a.ema_half:,} steps, SWA from step {swa_from:,}"
+              + (f" (resumed: SWA over {swa_n:,} steps so far)" if swa_n else ""), flush=True)
+
+    @torch.no_grad()
+    def avg_update():
+        nonlocal swa, swa_n
+        torch._foreach_lerp_(ema, [prm.detach() for prm in avg_p], 1.0 - ema_keep)
+        if step > swa_from:
+            if swa is None:
+                swa, swa_n = [prm.detach().clone() for prm in avg_p], 1
+            else:
+                swa_n += 1
+                torch._foreach_lerp_(swa, [prm.detach() for prm in avg_p], 1.0 / swa_n)
+
+    @torch.no_grad()
+    def avg_swap(other):
+        """exchanges the model's parameters with a list of tensors (and back with a second call)"""
+        for prm, t in zip(avg_p, other):
+            tmp = prm.detach().clone()
+            prm.copy_(t)
+            t.copy_(tmp)
 
     def save():
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step, "args": vars(a)},
-                   os.path.join(ckdir, "last.pt.tmp"))
+        if not lead:
+            return
+        if W > 1:           # the processes take the same steps: check that they still hold the same weights
+            command(cmd=2)
+            d = sync_weights()
+            if d:
+                print(f"weights of the {W} processes differed by up to {d:.2e} (now the lead's)", flush=True)
+        ck_out = {"model": model.state_dict(), "opt": opt.state_dict(), "step": step, "args": vars(a)}
+        if int8_q is not None:
+            ck_out["int8_q"] = int8_q
+        if a.avg:
+            ck_out["ema"], ck_out["swa"], ck_out["swa_n"] = ema, swa, swa_n
+            for tag, w in (("ema", ema), ("swa", swa)):     # as checkpoints of their own, for the exports
+                if w is None:
+                    continue
+                sd = {k: v.clone() for k, v in model.state_dict().items()}
+                for n, t in zip(avg_names, w):
+                    sd[n] = t.clone()
+                one = {"model": sd, "step": step, "args": vars(a), "averaged": tag}
+                if int8_q is not None:
+                    one["int8_q"] = int8_q
+                torch.save(one, os.path.join(ckdir, f"{tag}.pt.tmp"))
+                os.replace(os.path.join(ckdir, f"{tag}.pt.tmp"), os.path.join(ckdir, f"{tag}.pt"))
+        torch.save(ck_out, os.path.join(ckdir, "last.pt.tmp"))
         os.replace(os.path.join(ckdir, "last.pt.tmp"), os.path.join(ckdir, "last.pt"))
 
     def validate():
@@ -441,17 +1148,38 @@ def main():
             res = evaluate(model, loader, dev, refs if name not in ref_done else {}, a.eval_batches)
             ref_done.add(name)
             print(f"validation on {name} after step {step}:\n{fmt(res)}", flush=True)
+            tb_val(f"val {name}", res)
         if caps_val:
-            print(f"validation on the capture positions after step {step}:\n{fmt(evaluate_captures(model, caps_val, dev))}",
-                  flush=True)
+            res = evaluate_captures(model, caps_val, dev)
+            print(f"validation on the capture positions after step {step}:\n{fmt(res)}", flush=True)
+            tb_val("val captures", res)
+        for tag, w in (("ema", ema), ("swa", swa)):     # --avg: the same sets with the averaged weights
+            if w is None:
+                continue
+            avg_swap(w)
+            try:
+                for name, loader in vals:
+                    res = {f"transformer-{tag}": evaluate(model, loader, dev, {}, a.eval_batches)["transformer"]}
+                    print(f"validation on {name} after step {step} ({tag.upper()} weights):\n{fmt(res)}", flush=True)
+                    tb_val(f"val {name}", res)
+                if caps_val:
+                    res = {f"transformer-{tag}": evaluate_captures(model, caps_val, dev)["transformer"]}
+                    print(f"validation on the capture positions after step {step} ({tag.upper()} weights):\n{fmt(res)}",
+                          flush=True)
+                    tb_val("val captures", res)
+            finally:
+                avg_swap(w)
 
+    import signal
+    term = []
+    signal.signal(signal.SIGTERM, lambda *_: term.append(1))   # (the checkpoint is written at a step boundary)
+    last_save = time.time()
     model.train()
-    while step < total:
+    gparams = [prm for prm in model.parameters() if prm.requires_grad]
+    ended = []
+
+    def lead_batches():
         for ev, bk, x, q, m in train:
-            if step >= total:
-                break
-            for g in opt.param_groups:
-                g["lr"] = lr_at(step)
             tok, evs = tokens_from_inputs(x), ev.view(-1)
             if a.head == "ft":
                 q, m = enc_to_ft(q, 0.0), enc_to_ft(m, False)
@@ -459,32 +1187,158 @@ def main():
                 croot, ctok, cq, cm, _ = caps_train.sample(n_cap)
                 tok, evs = torch.cat([tok, ctok]), torch.cat([evs, croot])
                 q, m = torch.cat([q, cq]), torch.cat([m, cm])
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev != "cpu"):
-                pl_, vl = fwd(tok)
-            ce, _ = policy_terms(pl_, q, m)
-            vloss = value_terms(vl, evs).mean() if vl is not None else torch.zeros((), device=x.device)
-            loss = ce.mean() + a.value_weight * vloss if vl is not None else ce.mean()
+            yield tok, evs, q, m
+
+    def command(rows=0, cols=0, cmd=0, tcols=0):
+        """lead: tells the helpers what comes next (0 a batch, 1 the end, 2 the lead's weights)"""
+        dist.broadcast(torch.tensor([rows, cols, cmd, tcols], dtype=torch.int64, device=dev), 0)
+
+    @torch.no_grad()
+    def sync_weights():
+        """every process takes the lead's weights; returns the largest difference a helper had (the processes
+        compute the same update, so this is rounding at most)"""
+        flat = torch.cat([prm.detach().reshape(-1).float() for prm in model.parameters()])
+        mine = flat.clone()
+        dist.broadcast(flat, 0)
+        diff = (flat - mine).abs().max().reshape(1)
+        o = 0
+        for prm in model.parameters():
+            prm.copy_(flat[o:o + prm.numel()].view_as(prm))
+            o += prm.numel()
+        dist.all_reduce(diff, dist.ReduceOp.MAX)
+        return float(diff)
+
+    def helper_batches():
+        while True:
+            head = torch.zeros(4, dtype=torch.int64, device=dev)
+            dist.broadcast(head, 0)
+            rows, cols, cmd, tcols = (int(v) for v in head)
+            if cmd == 1:
+                ended.append(1)
+                return
+            if cmd == 2:
+                sync_weights()
+                continue
+            tok = torch.zeros(rows, tcols, dtype=torch.int64, device=dev)
+            evs = torch.zeros(rows, dtype=torch.float32, device=dev)
+            q = torch.zeros(rows, cols, dtype=torch.float32, device=dev)
+            m = torch.zeros(rows, cols, dtype=torch.uint8, device=dev)
+            for t in (tok, evs, q, m):
+                dist.broadcast(t, 0)
+            yield tok, evs, q, m.bool()
+
+    if W > 1 and lead:
+        command(cmd=2)
+        sync_weights()      # one starting point for all (the initialisation is seeded, this makes it certain)
+        print(f"{W} processes, one per GPU: each computes every {W}th row of the batch of {a.batch_size}", flush=True)
+    while step < stop and not term and not ended:
+        for tok, evs, q, m in (lead_batches() if lead else helper_batches()):
+            if lead and (step >= stop or term):
+                break
+            if W > 1 and lead:   # the lead computes with exactly what it sends
+                command(tok.shape[0], q.shape[1], 0, tok.shape[1])
+                tok, evs, q, m = (tok.long().contiguous(), evs.float().contiguous(), q.float().contiguous(),
+                                  m.to(torch.uint8).contiguous())
+                for t in (tok, evs, q, m):
+                    dist.broadcast(t, 0)
+                m = m.bool()
+            for g in opt.param_groups:
+                g["lr"] = lr_at(step)
+            # --accum K: the batch in K micro-batches, gradients summed; each part's CE is divided by the number
+            # of counted rows (>= 2 moves) of the WHOLE batch, i.e. the same update as one pass over the batch
+            # (loss = mean CE over the counted rows), with less GPU memory
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            inv_n = 1.0 / (m.sum(1) >= 2).sum().clamp(min=1).float()
+            inv_rows = torch.tensor(1.0 / tok.shape[0], device=tok.device)
+            if W > 1:       # this process's rows; the scales above stay those of the whole batch
+                whole = (tok, evs, q, m)
+                tok, evs, q, m = tok[rank::W], evs[rank::W], q[rank::W], m[rank::W]
+            if a.cuda_graphs:
+                torch.compiler.cudagraph_mark_step_begin()
+            ce_t, vloss, mvloss = 0.0, 0.0, 0.0
+            for tk, qq, mm, ee in zip(tok.chunk(a.accum), q.chunk(a.accum), m.chunk(a.accum), evs.chunk(a.accum)):
+                part, ce_s, v_s, mv_s = step_fn(tk, qq, mm, ee, inv_n, inv_rows)
+                part.backward()
+                ce_t, vloss, mvloss = ce_t + ce_s.clone(), vloss + v_s.clone(), mvloss + mv_s.clone()
+            ce = ce_t.reshape(1)
+            vl = None if a.policy_only else True
+            if W > 1:       # the gradients of all processes summed = the whole batch's gradient
+                flat = torch.cat([(prm.grad if prm.grad is not None else torch.zeros_like(prm)).reshape(-1).float()
+                                  for prm in gparams])
+                dist.all_reduce(flat)
+                o = 0
+                for prm in gparams:     # (a gradient that is None is None in every process: same net, same rows)
+                    if prm.grad is not None:
+                        prm.grad.copy_(flat[o:o + prm.numel()].view_as(prm))
+                    o += prm.numel()
+                ce_t, vloss, mvloss = ce_t * W, vloss * W, mvloss * W   # (the log: this process's share x N)
+                ce = ce_t.reshape(1)
+                if lead and step == 0 and os.environ.get("DH_TF_DIST_CHECK"):   # test: the whole batch here alone
+                    summed = [None if prm.grad is None else prm.grad.clone() for prm in gparams]
+                    opt.zero_grad(set_to_none=True)
+                    wt, we, wq, wm = whole
+                    for tk, qq, mm, ee in zip(wt.chunk(a.accum), wq.chunk(a.accum), wm.chunk(a.accum),
+                                              we.chunk(a.accum)):
+                        step_fn(tk, qq, mm, ee, inv_n, inv_rows)[0].backward()
+                    worst = max(float((prm.grad - g).abs().max() / g.abs().max().clamp(min=1e-12))
+                                for prm, g in zip(gparams, summed) if g is not None)
+                    print(f"DH_TF_DIST_CHECK: summed gradients of {W} processes against the whole batch in one: "
+                          f"largest difference {worst:.2e} of the tensor's largest entry", flush=True)
+                    for prm, g in zip(gparams, summed):
+                        prm.grad = g
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             step += 1
-            seen += x.shape[0]
+            if not lead:
+                continue
+            if a.avg:
+                avg_update()
+            seen += a.batch_size
             run_pol += float(ce.mean().detach()) if step % 100 == 0 else 0.0
             run_val += float(vloss.detach()) if step % 100 == 0 else 0.0
+            if a.move_value != "off" and step % 100 == 0:
+                run_mv += float(mvloss.detach())
+                if tb:
+                    tb.add_scalar("train/move-score loss (batch)", float(mvloss.detach()), step)
+            if tb and step % 100 == 0:
+                tb.add_scalar("train/policy CE (batch)", float(ce.mean().detach()), step)
+                if vl is not None:
+                    tb.add_scalar("train/value loss (batch)", float(vloss.detach()), step)
+                tb.add_scalar("train/lr", lr_at(step), step)
+                tb.add_scalar("train/positions per s", seen / (time.time() - t0), step)
             if step % 2000 == 0:
                 dt = time.time() - t0
                 print(f"step {step}/{total}  {seen / dt:,.0f} pos/s  lr {lr_at(step):.2e}  policy CE {run_pol / 20:.4f}  "
-                      f"value loss {run_val / 20:.6f}  (eta {(total - step) * a.batch_size / max(seen / dt, 1) / 3600:.1f} h)",
-                      flush=True)
-                run_pol = run_val = 0.0
-            if step % a.eval_every == 0 or step == total:
+                      f"value loss {run_val / 20:.6f}  "
+                      + (f"move-score loss {run_mv / 20:.4f}  " if a.move_value != "off" else "")
+                      + f"(eta {(total - step) * a.batch_size / max(seen / dt, 1) / 3600:.1f} h)", flush=True)
+                run_pol = run_val = run_mv = 0.0
+            if step % a.eval_every == 0 or step == stop:
                 save()
                 validate()
-    save()
-    print("done", flush=True)
+                last_save = time.time()
+            elif a.ckpt_minutes and time.time() - last_save >= a.ckpt_minutes * 60:
+                save()
+                last_save = time.time()
+    save()                  # (with several processes: also the last weight check, the helpers still listen)
+    if W > 1 and lead:
+        command(cmd=1)      # the helpers end
+    if term:
+        print(f"SIGTERM: checkpoint written at step {step}, ending (continue with --resume)", flush=True)
+    if tb:
+        tb.close()
+    if caps_train:
+        caps_train.close()
+    if not term:
+        print("done", flush=True)       # (the last line of a finished run: spot_train.sh looks for it)
+    if chunks:
+        chunks.stop_waiting()           # a loader thread waiting for a chunk can end
     if hasattr(train, "close"):
         train.close()
+    if chunks:
+        chunks.close()                  # deletes the unpacked copies
+    if term:
+        sys.exit(143)
 
 
 if __name__ == "__main__":

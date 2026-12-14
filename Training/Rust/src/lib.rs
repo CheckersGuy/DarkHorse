@@ -15,6 +15,7 @@ use dataloader::{DataLoader, PolicyDataLoader};
 struct PolicyBatchProvider {
     loader: PolicyDataLoader,
     batch_size: usize,
+    value_clamp: i32, // fill_compact: root values clamped to +-value_clamp (0 = not clamped); default 500
 }
 
 #[pymethods]
@@ -25,7 +26,14 @@ impl PolicyBatchProvider {
         PolicyBatchProvider {
             loader: PolicyDataLoader::new(path, size, shuffle, rotate, limit, min_pieces, low_keep).expect("Error could not load"),
             batch_size: bsize,
+            value_clamp: 500,
         }
+    }
+
+    /// fill_compact's root values: clamped to +-c (default 500, the NNUE value nets' range); 0 = the stored
+    /// values (database / no-move results up to +-13000; train_transformer.py --value-clamp 0)
+    fn set_value_clamp(&mut self, c: i32) {
+        self.value_clamp = c;
     }
 
     #[getter(num_samples)]
@@ -119,6 +127,7 @@ impl PolicyBatchProvider {
             )
         };
         let batch_size = self.batch_size;
+        let vclamp = self.value_clamp;
         let loader = &mut self.loader;
         let cap = row_a.len().min(enc_a.len()).min(score_a.len());
         let n = py.allow_threads(move || -> Result<usize, String> {
@@ -132,7 +141,8 @@ impl PolicyBatchProvider {
                 pos_a[3 * i] = p.wp as i64;
                 pos_a[3 * i + 1] = p.bp as i64;
                 pos_a[3 * i + 2] = p.k as i64;
-                eval_a[i] = dataloader::rec::value(r).clamp(-500, 500) as f32;
+                let v = dataloader::rec::value(r) as i32;
+                eval_a[i] = (if vclamp > 0 { v.clamp(-vclamp, vclamp) } else { v }) as f32;
                 bucket_a[i] = p.bucket_index();
                 for c in 0..dataloader::rec::n_children(r) {
                     let (enc, capture, score) = dataloader::rec::child(r, c);

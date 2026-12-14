@@ -38,6 +38,13 @@ struct Move {
     return black_to_move ? 127 - e : e;
   }
 
+  // from-to index of the policy net with 1024 outputs (DH_POLICY_OUT=1024): 32 * from + to, squares from
+  // white's view (black's moves mirrored, s -> 31 - s); captures: start and landing square
+  int policy_index_ft(bool black_to_move) const {
+    const int f = static_cast<int>(get_from_index()), t = static_cast<int>(get_to_index());
+    return black_to_move ? 32 * (31 - f) + (31 - t) : 32 * f + t;
+  }
+
   static Move from_encoding(int encoding);
 
   std::string get_move_as_string() const;

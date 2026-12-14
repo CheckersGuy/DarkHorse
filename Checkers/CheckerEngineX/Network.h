@@ -285,16 +285,17 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false, i
   // as the search reads them). The other entries of the returned buffer are not written. The
   // values are identical to get_raw_eval's; the search needs ~8 of the 128 outputs.
   template <typename List> int32_t *eval_moves(State &st, Position pos, const List &liste) const {
-    static_assert(Out == 128 && !RES && !DUAL, "policy net only");
+    static_assert((Out == 128 || Out == 1024) && !RES && !DUAL, "policy net only");
     const int bucket_index = pos.bucket_index<NUM_BUCKETS>();
     uint8_t *out = st.acc.forward(accumulator, st.input, pos);
     out = first_layer.forward(out, bucket_index, st.first_buffer, st.nnz);
     out = second_layer.forward(out, bucket_index, st.second_buffer);
     const bool flip = pos.color == BLACK;
     for (int k = 0; k < liste.length(); ++k) {
-      if (liste[k].is_capture())
+      // 128 outputs: quiet moves only; 1024 (from-to): every move, captures too
+      if (Out == 128 && liste[k].is_capture())
         continue;
-      const int enc = liste[k].policy_index(flip);
+      const int enc = Out == 1024 ? liste[k].policy_index_ft(flip) : liste[k].policy_index(flip);
       st.out_buffer[enc] = out_layer.forward_one(out, bucket_index, enc);
     }
     return st.out_buffer;

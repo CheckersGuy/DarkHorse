@@ -175,7 +175,8 @@ export default function App() {
   const running = jobs.filter((j) => j.running).length + q.filter((j) => j.state === "running" && !["sprt", "spsa", "train"].includes(j.kind)).length;
   const waiting = q.filter((j) => j.state === "queued").length;
   const thr = st?.throttle || {};
-  const gen = !st ? "" : st.state === "PAUSED" ? "generation paused" : st.state === "running" ? (thr.active === 0 ? "generation idle" : `generating (${thr.active}/${thr.max})`) : `data run ${st.state}`;
+  const rl = st?.kind === "relabel";
+  const gen = !st ? "" : st.state === "PAUSED" ? `${rl ? "relabelling" : "generation"} paused` : st.state === "running" ? (thr.active === 0 ? `${rl ? "relabelling" : "generation"} idle` : `${rl ? "relabelling" : "generating"} (${thr.active}/${thr.max})`) : `data run ${st.state}`;
   const live = { now: false, run: st?.state === "running" && thr.active > 0, sprt: jobs.some((j) => j.kind === "sprt" && j.running), spsa: jobs.some((j) => j.kind === "spsa" && j.running), train: jobs.some((j) => j.kind === "train" && j.running) };
   const stale = st && (!connected || ageSec > 30);
   const [, bump] = useState(0);
