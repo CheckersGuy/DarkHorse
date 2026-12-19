@@ -507,17 +507,21 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
 
     def __init__(self, run_name, l1=256, label_mode="soft", temperature=50.0,
                  tie_tol=10.0, blunder_cp=50.0, num_buckets=128, residual=False, res_buckets=None,
-                 res_depth=4, ft_head=False):
+                 res_depth=4, ft_head=False, score_clamp=0):
         """l1 = width of ONE accumulator half (the C++ template's L1). residual / res_buckets /
         res_depth: the residual hidden stack as in ValueNetwork (engine DH_POLICY_RES).
         ft_head: 1024 outputs = from-to pairs (ftmoves.py; quiet moves and captures) instead of the
-        128 quiet-move codes."""
+        128 quiet-move codes. score_clamp C > 0: the move scores are clamped to +-C before the training
+        target (soft label / best move) is formed, as the metrics do with +-500 (2026-12-19: proven
+        database results of +-10,2xx, a third of the relabelled positions, made the targets separate
+        moves the net cannot tell apart)."""
         super().__init__()
         assert label_mode in ("soft", "hard")
         self.save_hyperparameters()
         self.l1 = l1
         self.label_mode = label_mode
         self.temperature = temperature
+        self.score_clamp = score_clamp
         self.tie_tol = tie_tol          # cp: moves this close to the best count as a tie-hit
         self.blunder_cp = blunder_cp    # cp: regret above this counts as a blunder
         self.run_name = run_name
@@ -799,6 +803,8 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         logits = logits.masked_fill(~m, NEG)
         # metrics only: clamp so mate scores (~±13000) don't dominate the regret means
         q_metric = q.clamp(-500, 500).masked_fill(~m, NEG)
+        if getattr(self, "score_clamp", 0):
+            q = q.clamp(-self.score_clamp, self.score_clamp)
         q = q.masked_fill(~m, NEG)
 
         log_p = F.log_softmax(logits, dim=1)
@@ -882,7 +888,12 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         blocks = tuple(batch[5:8]) if len(batch) >= 8 else bucket_blocks_gpu(buckets, self.num_buckets)
         logits = self.forward(x, buckets, blocks)
         keep = (q_mask.sum(dim=1) >= 2).float()
+        if getattr(self, "skip_decided", 0):   # training only: positions whose best move is a proven result
+            best_abs = q_score.masked_fill(~q_mask, NEG).max(dim=1).values.abs()
+            keep = keep * (best_abs < self.skip_decided).float()
         logits = logits.masked_fill(~q_mask, NEG)
+        if getattr(self, "score_clamp", 0):
+            q_score = q_score.clamp(-self.score_clamp, self.score_clamp)
         q = q_score.masked_fill(~q_mask, NEG)
         log_p = F.log_softmax(logits, dim=1)
         if self.label_mode == "soft":
@@ -1325,13 +1336,22 @@ class ChunkedPolicyDataSet:
     start_at(batches): for a resumed run, continue where a run stands after that many batches (in the chunk it
     had reached, after as many batches as it had taken from it; that chunk is shuffled anew, so a few of its
     positions come twice and as many not at all in this pass).
-    Shutdown: stop_waiting(), then close the loader that reads from this set, then close()."""
+    Shutdown: stop_waiting(), then close the loader that reads from this set, then close().
+    reshuffle=True: every pass after the first reads the chunks in its own random order (a permutation fixed by
+    the pass number, so a resumed run finds the same order); the first pass stays in file order (needed while
+    chunks are still being written). limit(batches): the run takes no more than that many batches, so no chunk is
+    prepared (unpacked) that will not be read; batches asked for past the end come from the chunk already open."""
 
     one_pass = False
 
     def __init__(self, batch_size, buffer_size, chunk_dir, first=1, count=0, wait=False, positions=0,
-                 value_clamp=500, shuffle=True, movegen=None, scratch=None, threads=4, poll=30.0, log=print):
+                 value_clamp=500, shuffle=True, movegen=None, scratch=None, threads=4, poll=30.0, log=print,
+                 reshuffle=False):
         import threading
+        self.reshuffle = bool(reshuffle)
+        self._perms = {}         # pass -> chunk order (reshuffle)
+        self._limit = 0          # limit(): batches the run takes in all (0 = no limit)
+        self._given = 0          # batches handed out (incl. those of a resumed run before the start)
         self.batch_size, self.buffer_size = int(batch_size), int(buffer_size)
         self.dir, self.first, self.wait = chunk_dir, int(first), bool(wait)
         self.value_clamp, self.shuffle = int(value_clamp), shuffle
@@ -1376,6 +1396,22 @@ class ChunkedPolicyDataSet:
                 os.remove(os.path.join(self.scratch, f))
 
     # ---- files
+    def _index(self, k):
+        """chunk number of the k-th chunk read (over all passes)"""
+        p, j = divmod(int(k), self.count)
+        if not self.reshuffle or p == 0:
+            return self.first + j
+        if p not in self._perms:
+            import random
+            order = list(range(self.count))
+            random.Random(20261219 + p).shuffle(order)
+            self._perms[p] = order
+        return self.first + self._perms[p][j]
+
+    def limit(self, batches):
+        """the run takes at most this many batches (in all passes)"""
+        self._limit = int(batches)
+
     def _path(self, i):
         # packed first: next to a running relabelling a raw chunk is only there until it has been packed
         for ext in (".dhz", ".children.samples"):
@@ -1409,7 +1445,7 @@ class ChunkedPolicyDataSet:
     # ---- one chunk
     def _prepare(self, k):
         """chunk number k ready to read: waits for the file (wait=True), unpacks a packed one, opens its loader"""
-        i = self.first + k % self.count
+        i = self._index(k)
         told = False
         for attempt in range(3):
             while True:
@@ -1491,7 +1527,8 @@ class ChunkedPolicyDataSet:
         self.log(f"chunks: data.c{c['index']} ({c['n']:,} positions, {c['left']:,} batches"
                  f"{', unpacked' if c['packed'] else ''}, ready in {c['secs']:.0f} s)", flush=True)
         self._k += 1
-        self._prepare_async(self._k)
+        if not self._limit or self._given + c["left"] - min(self._skip, c["left"]) < self._limit:
+            self._prepare_async(self._k)   # the next chunk is needed: unpack it while this one is read
         if self._skip:                     # resumed run: the batches this chunk had already given
             n, self._skip = min(self._skip, c["left"]), 0
             B, cap = self.batch_size, self.batch_size * 64
@@ -1505,9 +1542,15 @@ class ChunkedPolicyDataSet:
                 self._switch()
 
     def _loader(self):
+        if self._limit and self._given >= self._limit and self._cur is not None:
+            # past the run's last batch (the trainer and its loader thread ask for a few more than they use): more
+            # batches from the chunk already open (its loader goes on from the file start), no new chunk unpacked
+            self._given += 1
+            return self._cur["loader"]
         if self._cur is None or self._cur["left"] == 0:
             self._switch()
         self._cur["left"] -= 1
+        self._given += 1
         return self._cur["loader"]
 
     def start_at(self, batches):
@@ -1516,17 +1559,17 @@ class ChunkedPolicyDataSet:
         assert self._cur is None and self._next is None, "start_at after reading has begun"
         B, left, k = self.batch_size, int(batches), 0
         while True:
-            path = self._path(self.first + k % self.count)
+            path = self._path(self._index(k))
             if path is None:
-                raise SystemExit(f"cannot resume at batch {batches}: chunk data.c{self.first + k % self.count} "
+                raise SystemExit(f"cannot resume at batch {batches}: chunk data.c{self._index(k)} "
                                  f"(read before the stop) is missing in {self.dir}")
             per = self._positions(path) // B
             if left < per:
                 break
             left -= per
             k += 1
-        self._k, self._skip = k, left
-        self.log(f"chunks: resuming in data.c{self.first + k % self.count} after {left:,} of its batches", flush=True)
+        self._k, self._skip, self._given = k, left, int(batches)
+        self.log(f"chunks: resuming in data.c{self._index(k)} after {left:,} of its batches", flush=True)
 
     # ---- the PolicyBatchDataSet interface used by the loaders
     def fill_compact_into(self, slot):

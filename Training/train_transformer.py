@@ -5,7 +5,7 @@ much of the label quality a large net can learn, compared with the embedded NNUE
 evaluated on the same validation batches by the same metric code.
 
     ~/training/bin/python train_transformer.py --run tf8x256 [--layers 8 --dim 256 --heads 8]
-        [--train /mnt/c/TrainingData/train.children.samples --positions 300000000 --epochs 1]
+        [--train /home/leaguerobin/DarkHorse/TrainingData/train.children.samples --positions 300000000 --epochs 1]
         [--val ../TrainingData/new.val.children.samples] [--resume]
         [--train-chunks DIR [--chunk-count N] [--chunk-wait] [--movegen PATH]]   instead of --train
         [--captures caps.train.cap1 --captures-val caps.val.cap1 --capture-frac 0.072]
@@ -60,6 +60,8 @@ VALUE_REF = os.path.join(HERE, "vast_sync/Networks/value4b_res8_lk01_3997.5M_ckp
 POLICY_REF = os.path.join(HERE, "vast_sync/Networks/policy_ft8_1B40_998.5M_ckpt/last.ckpt")     # embedded policy net (EMA)
 EVAL_SCALE = 127.0
 TEMPERATURE = 20.0
+LABEL_TEMP = 20.0   # the training target's temperature (--label-temp); validation always uses TEMPERATURE
+POLICY_CLAMP = 0.0  # --policy-clamp: move scores clamped to +-C before the training target (0 = off)
 TIE_TOL = 10.0
 BLUNDER = 50.0
 
@@ -228,40 +230,186 @@ class Gated(nn.Module):
         return F.silu(a) * b if self.kind == "swiglu" else a * torch.sigmoid(b)
 
 
+class ReLU2(nn.Module):
+    def forward(self, x):
+        return F.relu(x).square()
+
+
 def gated_hidden(d, ff):
     """hidden width of a gated feed-forward layer with about the weights of the plain one (three matrices
     instead of two: 2/3 of ff * d), rounded down to a multiple of 32: 672 for d 256, 1,344 for d 512"""
     return (2 * ff * d // 3) // 32 * 32
 
 
+def _move_graph_tables():
+    """square geometry in the mover's view (bit i = square i + 1, the mover's men move to lower rows): for every square
+    and diagonal direction (up-left, up-right, down-left, down-right) the neighbour and the square two steps away
+    (32 = off the board), and the one-hot matrices [4, 32, 32] of both"""
+    rc = {i: (i // 4, 2 * (i % 4) + (1 if (i // 4) % 2 == 0 else 0)) for i in range(32)}
+    sq = {v: k for k, v in rc.items()}
+    dirs = [(-1, -1), (-1, 1), (1, -1), (1, 1)]
+    n1 = torch.full((32, 4), 32, dtype=torch.long)
+    n2 = torch.full((32, 4), 32, dtype=torch.long)
+    for i in range(32):
+        r, c = rc[i]
+        for d, (dr, dc) in enumerate(dirs):
+            n1[i, d] = sq.get((r + dr, c + dc), 32)
+            n2[i, d] = sq.get((r + 2 * dr, c + 2 * dc), 32)
+    def onehot(n):
+        m = torch.zeros(4, 32, 33)
+        m.scatter_(2, n.t().unsqueeze(-1), 1.0)
+        return m[:, :, :32]
+    return n1, n2, onehot(n1), onehot(n2)
+
+
+MOVE_GRAPH_CHANNELS = 14
+
+
+def move_graph_channels(t, n1, n2, p1, p2):
+    """square states [B, 32] -> relation channels [B, 14, 32, 32] (query square i, key square j), 0 / 1:
+    diagonal neighbours, squares two steps apart (both fixed), then for the side to move and for the opponent: a
+    step i -> j is possible (a man forwards, a king any way, j empty), a jump i -> j (over a piece of the other side),
+    the piece on i can capture the piece on j; the six position channels also transposed (j -> i). Steps are listed
+    even when a capture is compulsory."""
+    B = t.shape[0]
+    tp = torch.cat([t, t.new_full((B, 1), 5)], 1)            # 5 = off the board (neither empty nor a piece)
+    own, opp = (tp == 1) | (tp == 2), (tp == 3) | (tp == 4)
+    own_k, opp_k, empty = tp == 2, tp == 4, tp == 0
+    a1 = lambda m: m[:, n1]   # noqa: E731   [B, 32, 4]: the neighbour in each direction
+    a2 = lambda m: m[:, n2]   # noqa: E731
+    up = torch.tensor([True, True, False, False], device=t.device)   # forward for the side to move
+    mov_m = own[:, :32, None] & (up | own_k[:, :32, None])
+    mov_o = opp[:, :32, None] & (~up | opp_k[:, :32, None])
+    step_m, step_o = mov_m & a1(empty), mov_o & a1(empty)
+    jump_m, jump_o = mov_m & a1(opp) & a2(empty), mov_o & a1(own) & a2(empty)
+    dt = p1.dtype
+    rel = lambda c, p: torch.einsum("bid,dij->bij", c.to(dt), p)   # noqa: E731
+    dyn = torch.stack([rel(step_m, p1), rel(jump_m, p2), rel(jump_m, p1),
+                       rel(step_o, p1), rel(jump_o, p2), rel(jump_o, p1)], 1)          # [B, 6, 32, 32]
+    fixed = torch.stack([p1.sum(0), p2.sum(0)]).clamp(max=1).unsqueeze(0).expand(B, -1, -1, -1)
+    return torch.cat([fixed, dyn, dyn.transpose(2, 3)], 1)
+
+
+class BoardMix(nn.Module):
+    """--canon (after "Canon layers", Physics of Language Models 4.1, 2025, put on the board): x + w0 * x + sum over the
+    four diagonal directions of w_d * x[neighbour in direction d] (a missing neighbour counts as 0), one weight per
+    direction and channel. Starts at zero = the identity; the weights are one flat vector (AdamW, not Muon / SOAP)."""
+    def __init__(self, d):
+        super().__init__()
+        self.w = nn.Parameter(torch.zeros(5 * d))
+        self.register_buffer("nb", _move_graph_tables()[0], persistent=False)   # [32, 4], 32 = off the board
+        # the same table and its inverse in int32 for the fused op (inv[u, d] = the square whose d-neighbour is u)
+        nb = self.nb.tolist()
+        inv = [[32] * 4 for _ in range(32)]
+        for t in range(32):
+            for d in range(4):
+                if nb[t][d] < 32:
+                    inv[nb[t][d]][d] = t
+        self.register_buffer("nb32", self.nb.to(torch.int32), persistent=False)
+        self.register_buffer("inv32", torch.tensor(inv, dtype=torch.int32), persistent=False)
+
+    def forward(self, x):
+        B, T, D = x.shape
+        w = self.w.view(5, D).to(x.dtype)
+        xp = torch.cat([x, x.new_zeros(B, 1, D)], 1)
+        nb = xp[:, self.nb]                                                     # [B, 32, 4, D]
+        return x + x * w[0] + (nb * w[1:]).sum(2)
+
+
+# --canon on the GPU: LayerNorm + BoardMix as one Triton op (fused_mix.py; same result up to fp32 rounding, about half
+# the cost of the separate steps); --no-fused-mix or no Triton: the plain PyTorch steps
+FUSED_MIX = True
+try:
+    import fused_mix
+except Exception as _e:     # noqa: BLE001
+    FUSED_MIX = False
+
+
+def softpick_attention(q, k, v, bias):
+    """--softpick (Zuhri et al. 2025): softmax replaced by relu(e^s - 1) / sum |e^s - 1|, computed as
+    relu(e^(s-m) - e^-m) / sum |e^(s-m) - e^-m| with m = max(row max, 0) (exact, no overflow); in fp32"""
+    s = torch.matmul(q.float(), k.float().transpose(-1, -2)) * q.shape[-1] ** -0.5
+    if bias is not None:
+        s = s + bias.float()
+    m = s.amax(-1, keepdim=True).clamp(min=0).detach()
+    e = torch.exp(s - m) - torch.exp(-m)
+    w = F.relu(e) / (e.abs().sum(-1, keepdim=True) + 1e-6)
+    return torch.matmul(w.to(v.dtype), v)
+
+
 class Block(nn.Module):
-    def __init__(self, d, heads, ff, smolgen=None, ffn="gelu", ff_hidden=0):
+    def __init__(self, d, heads, ff, smolgen=None, ffn="gelu", ff_hidden=0, attn_gate="off", value_residual=False,
+                 qk_norm=False, canon="", softpick=False):
         super().__init__()
         self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
         self.qkv, self.proj = nn.Linear(d, 3 * d), nn.Linear(d, d)
-        if ffn == "gelu":
+        if ffn in ("gelu", "relu2"):   # relu2: relu(x)^2 (Primer, So et al. 2021; modded-NanoGPT)
             hid = ff_hidden or ff * d
-            self.ff = nn.Sequential(nn.Linear(d, hid), nn.GELU(), nn.Linear(hid, d))
+            self.ff = nn.Sequential(nn.Linear(d, hid), nn.GELU() if ffn == "gelu" else ReLU2(), nn.Linear(hid, d))
         else:   # ff[0] gives both halves, ff[2] reads the gated product (same module names as the plain layer)
             hid = ff_hidden or gated_hidden(d, ff)
             self.ff = nn.Sequential(nn.Linear(d, 2 * hid), Gated(ffn), nn.Linear(hid, d))
         self.heads = heads
         self.smol = Smolgen(d, heads, *smolgen) if smolgen else None
+        # gated attention (--attn-gate; Lc0 BT6, Qwen's "gated attention" 2025): the attention output times
+        # sigmoid(linear(normed block input)), one gate per channel (elem) or per head (head), before the projection.
+        # Created last, so a net without it starts exactly as before (same seed).
+        self.attn_gate = attn_gate
+        self.gate = None if attn_gate == "off" else nn.Linear(d, d if attn_gate == "elem" else heads)
+        # value residual (--value-residual; Zhou et al. 2024 "Value residual learning", modded-NanoGPT): the attention
+        # values are mixed with the first block's, v + lam * (v1 - v), one learned lam per block (start 0.5)
+        self.vres = nn.Parameter(torch.tensor(0.5)) if value_residual else None
+        # --qk-norm (OLMo 2, Qwen3): queries and keys RMS-normalised per head (one learned gain per head channel,
+        # shared by the heads) before the attention; --canon a / c / ac: BoardMix on the normed input of the
+        # attention (a) and / or of the feed-forward layer (c); --softpick: softpick instead of the softmax.
+        # All created last and without random numbers, so a net without them starts exactly as before.
+        self.qn = nn.RMSNorm(d // heads) if qk_norm else None
+        self.kn = nn.RMSNorm(d // heads) if qk_norm else None
+        self.mix_a = BoardMix(d) if "a" in canon else None
+        self.mix_c = BoardMix(d) if "c" in canon else None
+        self.softpick = softpick
 
-    def forward(self, h, smol_shared=None):
+    def forward(self, h, smol_shared=None, extra_bias=None, v1=None):
         B, T, D = h.shape
-        x = self.n1(h)
+        if self.mix_a is not None and FUSED_MIX and h.is_cuda:
+            x = fused_mix.ln_mix(h, self.n1, self.mix_a)
+        else:
+            x = self.n1(h)
+            if self.mix_a is not None:
+                x = self.mix_a(x)
         q, k, v = self.qkv(x).view(B, T, 3, self.heads, D // self.heads).permute(2, 0, 3, 1, 4)
+        if self.qn is not None:
+            q, k = self.qn(q), self.kn(k)
+        v_own = v
+        if v1 is not None:
+            v = v + self.vres.to(v.dtype) * (v1 - v)
         bias = self.smol(x, smol_shared).to(q.dtype) if self.smol is not None else None
-        a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(B, T, D)
+        if extra_bias is not None:   # --move-graph: [B, heads, 32, 32]
+            bias = extra_bias.to(q.dtype) if bias is None else bias + extra_bias.to(q.dtype)
+        if self.softpick:
+            a = softpick_attention(q, k, v, bias).transpose(1, 2)
+        else:
+            a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2)   # [B, T, heads, D / heads]
+        if self.gate is not None:
+            g = torch.sigmoid(self.gate(x))
+            a = a * (g.view(B, T, self.heads, D // self.heads) if self.attn_gate == "elem" else g.unsqueeze(-1))
+        a = a.reshape(B, T, D)
         h = h + self.proj(a)
-        return h + self.ff(self.n2(h))
+        if self.mix_c is not None and FUSED_MIX and h.is_cuda:
+            y = fused_mix.ln_mix(h, self.n2, self.mix_c)
+        else:
+            y = self.n2(h)
+            if self.mix_c is not None:
+                y = self.mix_c(y)
+        h = h + self.ff(y)
+        return (h, v_own) if self.vres is not None else h
 
 
 class CheckersTransformer(nn.Module):
     def __init__(self, layers=8, dim=256, heads=8, ff=4, value=True, head="ft", head_dim=64, init="torch",
                  value_head="mean", pol_embed=0, smolgen=None, ffn="gelu", ff_hidden=0, board_embed=0,
-                 board_embed_ff=0, move_value=0):
+                 board_embed_ff=0, move_value=0, attn_gate="off", value_bins=0, move_graph=False, value_residual=False,
+                 qk_norm=False, canon="", softpick=False):
         super().__init__()
         self.board_embed = board_embed
         if board_embed:
@@ -280,7 +428,9 @@ class CheckersTransformer(nn.Module):
         else:
             self.tok = nn.Embedding(5, dim)
         self.sq = nn.Parameter(torch.randn(32, dim) * 0.02)
-        self.blocks = nn.ModuleList(Block(dim, heads, ff, smolgen, ffn, ff_hidden) for _ in range(layers))
+        self.value_residual = value_residual
+        self.blocks = nn.ModuleList(Block(dim, heads, ff, smolgen, ffn, ff_hidden, attn_gate, value_residual, qk_norm, canon, softpick)
+                                    for _ in range(layers))
         # smolgen = (channels, hidden, gen) or None; the 32 x 32 generator is shared by all layers (as in Lc0)
         self.smol_gen = nn.Linear(smolgen[2], 32 * 32, bias=False) if smolgen else None
         self.norm = nn.LayerNorm(dim)
@@ -298,9 +448,14 @@ class CheckersTransformer(nn.Module):
             self.val = None
         elif value_head == "flat":   # per token dim -> 32, the 32 x 32 values together -> 128 -> 1
             self.val = nn.Sequential(nn.Linear(dim, 32), nn.GELU(), nn.Flatten(1), nn.Linear(32 * 32, 128), nn.GELU(),
-                                     nn.Linear(128, 1))
+                                     nn.Linear(128, value_bins or 1))
         else:                        # mean over the tokens -> 128 -> 1
-            self.val = nn.Sequential(nn.Linear(dim, 128), nn.GELU(), nn.Linear(128, 1))
+            self.val = nn.Sequential(nn.Linear(dim, 128), nn.GELU(), nn.Linear(128, value_bins or 1))
+        # categorical value head (--value-bins N): N logits over equal win-probability buckets on [0, 1]; the value
+        # is the distribution's mean (value() returns its logit, so every metric and caller sees a plain logit)
+        self.value_bins = value_bins
+        if value_bins:
+            self.register_buffer("vcent", (torch.arange(value_bins) + 0.5) / value_bins, persistent=False)
         if init == "scaled":   # GPT-2 style: N(0, 0.02), zero biases, block outputs scaled by 1/sqrt(2 * layers)
             for mod in self.modules():
                 if isinstance(mod, (nn.Linear, nn.Embedding)):
@@ -323,6 +478,18 @@ class CheckersTransformer(nn.Module):
                     if isinstance(mod, nn.Linear):
                         nn.init.normal_(mod.weight, std=0.02)
                         nn.init.zeros_(mod.bias)
+        # move-graph attention bias (--move-graph): per layer and head a learned weight for each of the relation
+        # channels of move_graph_channels (which square can step to / jump to / capture which, for both sides,
+        # plus the fixed geometry), added to the attention scores beside smolgen. Created last and zero, so the net
+        # starts as the same net without it.
+        self.mg = None
+        if move_graph:
+            n1, n2, p1, p2 = _move_graph_tables()
+            for name, tab in (("mg_n1", n1), ("mg_n2", n2), ("mg_p1", p1), ("mg_p2", p2)):
+                self.register_buffer(name, tab, persistent=False)
+            self.mg = nn.ModuleList(nn.Linear(MOVE_GRAPH_CHANNELS, heads, bias=False) for _ in range(layers))
+            for lin in self.mg:
+                nn.init.zeros_(lin.weight)
 
     def embed(self, t):
         """square states [B, 32] -> the residual stream's start [B, 32, dim]"""
@@ -336,13 +503,37 @@ class CheckersTransformer(nn.Module):
 
     def trunk(self, t):
         h = self.embed(t)
-        for b in self.blocks:
-            h = b(h, self.smol_gen)
-        return self.norm(h)   # [B, 32, dim]
+        if self.mg is None and not self.value_residual:
+            for b in self.blocks:
+                h = b(h, self.smol_gen)
+            return self.norm(h)   # [B, 32, dim]
+        B = t.shape[0]
+        if self.mg is not None:
+            ch = move_graph_channels(t, self.mg_n1, self.mg_n2, self.mg_p1, self.mg_p2)   # [B, C, 32, 32]
+            ch = ch.flatten(2).transpose(1, 2).to(h.dtype)                                 # [B, 1024, C]
+        v1 = None
+        for i, b in enumerate(self.blocks):
+            eb = self.mg[i](ch).transpose(1, 2).reshape(B, -1, 32, 32) if self.mg is not None else None
+            if self.value_residual:
+                h, v = b(h, self.smol_gen, eb, v1)
+                v1 = v if v1 is None else v1
+            else:
+                h = b(h, self.smol_gen, eb)
+        return self.norm(h)
+
+    def value_logits(self, h):
+        """[B, N] bucket logits of the categorical value head (--value-bins)"""
+        return self.val(h if self.value_head == "flat" else h.mean(1))
+
+    def bins_to_logit(self, z):
+        p = (z.float().softmax(-1) * self.vcent).sum(-1).clamp(1e-6, 1 - 1e-6)
+        return torch.log(p) - torch.log1p(-p)
 
     def value(self, h):
         if self.val is None:
             return None
+        if self.value_bins:
+            return self.bins_to_logit(self.value_logits(h))
         return self.val(h if self.value_head == "flat" else h.mean(1)).view(-1)
 
     def policy(self, h):
@@ -363,6 +554,12 @@ class CheckersTransformer(nn.Module):
         h = self.trunk(t)
         return self.policy(h), self.value(h)   # value: [B] or None (--policy-only)
 
+    def forward_bins(self, t):
+        """policy logits, value logit and the bucket logits (categorical value head)"""
+        h = self.trunk(t)
+        z = self.value_logits(h)
+        return self.policy(h), self.bins_to_logit(z), z
+
     def forward_all(self, t):
         h = self.trunk(t)
         return self.policy(h), self.value(h), self.move_scores(h)
@@ -380,6 +577,120 @@ def policy_terms(logits, q, m):
     pred = logits.masked_fill(~m, E.NEG).argmax(1)
     regret = best - qm.gather(1, pred[:, None]).squeeze(1)
     return ce, regret
+
+
+def _newton_schulz5(g, steps=5):
+    """Muon's orthogonalisation (quintic Newton-Schulz, bf16) plus two cubic refinement steps, as in the SOAP-Muon code"""
+    x = g.bfloat16()
+    tr = x.shape[0] > x.shape[1]
+    if tr:
+        x = x.t()
+    x = x / (x.norm() + 1e-7)
+    a, b, c = 3.4445, -4.7750, 2.0315
+    for _ in range(steps):
+        m = x @ x.t()
+        x = a * x + (b * m + c * m @ m) @ x
+    for _ in range(2):
+        x = 1.5 * x - 0.5 * (x @ x.t()) @ x
+    return (x.t() if tr else x).float()
+
+
+class SoapMuon(torch.optim.Optimizer):
+    """SOAP and SOAP-Muon for the weight matrices inside the blocks.
+    soap (Vyas et al. 2024, "SOAP: improving and stabilizing Shampoo using Adam"): eigenbases QL, QR of the gradient
+    statistics G G^T and G^T G (EMA shampoo_beta), Adam run in the rotated basis QL^T G QR, the update rotated back;
+    the bases are refreshed every `freq` steps by one QR power step (columns ordered by the current eigenvalue
+    estimates, the second moments permuted with them). Plain Adam magnitude with bias correction (as the paper).
+    soap_muon (Vyas, Zhao, Morwani, Kwun, Kakade: "Improving SOAP using iterative whitening and Muon", code
+    github.com/nikhilvyas/SOAP_Muon, nanogpt_optimizer.py): the eigenbasis only on the smaller side (square: the input
+    side), Adam in that basis, then Muon's orthogonalisation, an elementwise square root (sign(x) sqrt|x|, their fix
+    for instabilities), back to the original basis. Deviation from the code: the update is scaled to RMS `rms`
+    (Moonshot's matching, as our Muon) without the bias-correction factor (meaningless after a normalisation), so
+    lr / weight decay mean the same as for our Muon. In both the first step only collects statistics."""
+
+    def __init__(self, params, mode="soap_muon", lr=1e-3, betas=None, shampoo_beta=None, eps=None, weight_decay=0.0,
+                 freq=10, ns_steps=5, rms=0.2):
+        assert mode in ("soap", "soap_muon")
+        sm = mode == "soap_muon"
+        super().__init__(params, dict(mode=mode, lr=lr, betas=betas or ((0.95, 0.98) if sm else (0.95, 0.95)),
+                                      shampoo_beta=shampoo_beta or (0.98 if sm else 0.95),
+                                      eps=eps or (1e-12 if sm else 1e-8), weight_decay=weight_decay, freq=freq,
+                                      ns_steps=ns_steps, rms=rms))
+
+    @staticmethod
+    def _eig(gg):
+        return torch.flip(torch.linalg.eigh(gg + 1e-30 * torch.eye(gg.shape[0], device=gg.device))[1], [1])
+
+    @staticmethod
+    def _refresh(q, gg):   # order by the eigenvalue estimates, one QR power step; returns the new basis and the order
+        order = torch.argsort((q.t() @ gg @ q).diagonal(), descending=True)
+        return torch.linalg.qr(gg @ q[:, order])[0], order
+
+    @torch.no_grad()
+    def step(self):
+        for gr in self.param_groups:
+            b1, b2 = gr["betas"]
+            sb = 1 - gr["shampoo_beta"]
+            sm = gr["mode"] == "soap_muon"
+            for p in gr["params"]:
+                if p.grad is None:
+                    continue
+                g = p.grad.float()
+                st = self.state[p]
+                if not st:
+                    left = (g.shape[0] <= g.shape[1]) if not sm else (g.shape[0] < g.shape[1])
+                    st["use_l"] = (not sm) or left       # soap: both sides; soap_muon: the smaller side only
+                    st["use_r"] = (not sm) or not left
+                    st["m"] = torch.zeros_like(g)
+                    st["v"] = torch.zeros_like(g)
+                    st["t"] = 0
+                    if st["use_l"]:
+                        st["gl"] = (g @ g.t()) * sb
+                        st["ql"] = self._eig(st["gl"])
+                    if st["use_r"]:
+                        st["gr"] = (g.t() @ g) * sb
+                        st["qr"] = self._eig(st["gr"])
+                    continue
+                ul, ur = st["use_l"], st["use_r"]
+
+                def proj(x):
+                    if ul:
+                        x = st["ql"].t() @ x
+                    return x @ st["qr"] if ur else x
+
+                def back(x):
+                    if ul:
+                        x = st["ql"] @ x
+                    return x @ st["qr"].t() if ur else x
+
+                st["t"] += 1
+                t = st["t"]
+                st["m"].lerp_(g, 1 - b1)
+                gp = proj(g)
+                st["v"].mul_(b2).addcmul_(gp, gp, value=1 - b2)
+                n = proj(st["m"]) / (st["v"].sqrt() + gr["eps"])
+                if sm:
+                    n = _newton_schulz5(n, gr["ns_steps"])
+                    n = n.sign() * n.abs().sqrt()
+                    n = n * (gr["rms"] / (n.square().mean().sqrt() + 1e-12))
+                    step = gr["lr"]
+                else:
+                    step = gr["lr"] * math.sqrt(1 - b2 ** t) / (1 - b1 ** t)
+                n = back(n)
+                if gr["weight_decay"]:
+                    p.mul_(1 - gr["lr"] * gr["weight_decay"])
+                p.add_(n.to(p.dtype), alpha=-step)
+                if ul:
+                    st["gl"].lerp_(g @ g.t(), sb)
+                if ur:
+                    st["gr"].lerp_(g.t() @ g, sb)
+                if t % gr["freq"] == 0:
+                    if ul:
+                        st["ql"], o = self._refresh(st["ql"], st["gl"])
+                        st["v"] = st["v"][o]
+                    if ur:
+                        st["qr"], o = self._refresh(st["qr"], st["gr"])
+                        st["v"] = st["v"][:, o]
 
 
 class MultiOpt:
@@ -413,7 +724,9 @@ def policy_ce_masked(logits, q, m):
     weight (1 for rows with >= 2 moves, else 0); sum(ce * w) / sum(w) = policy_terms(...)[0].mean()"""
     w = (m.sum(1) >= 2).float()
     log_p = F.log_softmax(logits.float().masked_fill(~m, E.NEG), 1)
-    target = torch.softmax(q.masked_fill(~m, E.NEG) / TEMPERATURE, 1)
+    if POLICY_CLAMP:    # --policy-clamp: scores clamped before the training target (validation unchanged)
+        q = q.clamp(-POLICY_CLAMP, POLICY_CLAMP)
+    target = torch.softmax(q.masked_fill(~m, E.NEG) / LABEL_TEMP, 1)
     return -(target * log_p).sum(1) * w, w
 
 
@@ -448,6 +761,19 @@ def value_ce(vlogit, ev, clamp=500):
     """cross-entropy of the same two win probabilities (training only, --value-loss ce); its gradient at the
     logit is p - target, the mse's is 2 (p - target) p (1 - p)"""
     return F.binary_cross_entropy_with_logits(vlogit.float(), value_target(ev, clamp), reduction="none")
+
+
+def hl_gauss_ce(z, ev, clamp, sigma):
+    """categorical value loss (HL-Gauss, Imani & White 2018; Farebrother et al. 2024): the target is a Gaussian of
+    standard deviation sigma bucket widths around the label's win probability, integrated over the N buckets of
+    [0, 1] (renormalised to the mass inside); cross-entropy against the bucket logits z [B, N]"""
+    n = z.shape[-1]
+    mu = value_target(ev, clamp).float()[:, None]
+    edges = torch.arange(n + 1, device=z.device, dtype=torch.float32) / n
+    cdf = torch.special.ndtr((edges[None, :] - mu) / (sigma / n))
+    t = cdf[:, 1:] - cdf[:, :-1]
+    t = t / t.sum(-1, keepdim=True).clamp(min=1e-12)
+    return -(t * F.log_softmax(z.float(), -1)).sum(-1)
 
 
 MV_PRIOR = EVAL_SCALE / TEMPERATURE   # score logits (score / 127) -> policy logits (score / 20, the soft label's scale)
@@ -725,7 +1051,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--run", "--run-name", dest="run", required=True,
                     help="run name (--run-name under torch.distributed.run, whose parser takes --run for its own)")
-    ap.add_argument("--train", default="/mnt/c/TrainingData/train.children.samples")
+    ap.add_argument("--train", default="/home/leaguerobin/DarkHorse/TrainingData/train.children.samples")
     ap.add_argument("--val", default=os.path.join(HERE, "../TrainingData/new.val.children.samples"))
     ap.add_argument("--positions", type=int, default=None, help="training positions per epoch (first N of the shuffled "
                     "file; default 300,000,000, with --train-chunks: all chunks)")
@@ -735,6 +1061,8 @@ def main():
     ap.add_argument("--chunk-count", type=int, default=0, help="chunks per pass (0: all present at the start)")
     ap.add_argument("--chunk-wait", action="store_true", help="wait for chunks that are not there yet")
     ap.add_argument("--chunk-scratch", default="", help="folder for the unpacked copy of the chunk being read")
+    ap.add_argument("--chunk-reshuffle", action="store_true", help="every pass after the first reads the chunks in "
+                    "its own random order (fixed per pass; the first pass stays in file order)")
     ap.add_argument("--movegen", default="", help="movegen binary for unpacking .dhz chunks")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--layers", type=int, default=8)
@@ -758,9 +1086,25 @@ def main():
     ap.add_argument("--accum", type=int, default=1, help="micro-batches per step (gradient accumulation, same update, less GPU memory)")
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=0.01)
-    ap.add_argument("--optimizer", choices=["adamw", "muon"], default="adamw",
-                    help="muon: Muon (Moonshot RMS matching, same lr) for the block matrices, AdamW for the rest")
+    ap.add_argument("--optimizer", choices=["adamw", "muon", "soap", "soap_muon"], default="soap",
+                    help="soap (default since 2026-12-18, owner): SOAP (class SoapMuon) for the block matrices, AdamW "
+                         "for the rest; muon: Muon (Moonshot RMS matching, same lr) for the block matrices, AdamW for "
+                         "the rest; soap_muon: SOAP-Muon; adamw: AdamW for everything (the default before 2026-12-17)")
     ap.add_argument("--warmup", type=float, default=0.02)
+    ap.add_argument("--schedule", choices=["cosine", "wsd"], default="cosine",
+                    help="cosine: from the peak down to 1 %% over the run; wsd (warmup-stable-decay): the peak until the "
+                         "decay, then down to 1 %% over --decay-frac of the run (shape --decay-shape)")
+    ap.add_argument("--decay-frac", type=float, default=0.2, help="wsd: share of the run used for the decay")
+    ap.add_argument("--decay-shape", choices=["sqrt", "linear"], default="sqrt",
+                    help="wsd decay: sqrt = 1 - sqrt(x) (fast at first, then slow), linear = 1 - x")
+    ap.add_argument("--decay-start", type=int, default=0,
+                    help="wsd: the decay starts at this step and takes --decay-steps steps (overrides --decay-frac); "
+                         "for a decay branch off a checkpoint of a running wsd run: copy its last.pt into a new run, "
+                         "--resume --decay-start STEP --decay-steps N --stop-after STEP+N")
+    ap.add_argument("--decay-steps", type=int, default=0, help="wsd: length of the decay with --decay-start")
+    ap.add_argument("--fp8", default="", choices=["", "rowwise", "tensorwise"],
+                    help="FP8 training of the large block products (torchao recipe; needs an RTX 40 / 50 GPU and "
+                         "pip install torchao)")
     ap.add_argument("--value-weight", type=float, default=50.0, help="policy CE + this x value loss (Lc0's balance: "
                     "4 for mse, 1 for ce; 50 makes the value gradient ~13x the policy's)")
     ap.add_argument("--value-clamp", type=int, default=0,
@@ -794,9 +1138,37 @@ def main():
     ap.add_argument("--policy-weight", type=float, default=1.0,
                     help="weight of the policy CE (0 with --move-value: the scores replace the policy target)")
     ap.add_argument("--smolgen", action="store_true", help="Lc0's smolgen: position-dependent attention biases")
-    ap.add_argument("--ffn", choices=["gelu", "swiglu", "glu"], default="gelu",
+    ap.add_argument("--soap-freq", type=int, default=20,
+                    help="soap / soap_muon: eigenbasis refresh every N steps (default 20 since 2026-12-18: as good as "
+                         "10 after 18,000 steps, 10 %% faster)")
+    ap.add_argument("--label-temp", type=float, default=20.0,
+                    help="temperature of the soft policy label in the TRAINING loss only (validation CE stays at 20)")
+    ap.add_argument("--qk-norm", action="store_true", help="RMS-normalise queries and keys per head (QK-Norm)")
+    ap.add_argument("--canon", choices=["", "a", "c", "ac"], default="",
+                    help="board neighbour mixing (Canon layers on the board): before the attention (a) and / or the "
+                         "feed-forward layer (c)")
+    ap.add_argument("--policy-clamp", type=float, default=500.0,
+                    help="clamp the move scores to +-C before the policy training target is formed (default 500, "
+                         "2026-12-19; 0 = off; the relabelled data scores proven database results as +-10,2xx); "
+                         "validation unchanged")
+    ap.add_argument("--no-fused-mix", action="store_true",
+                    help="--canon: the plain PyTorch LayerNorm + mixing instead of the fused Triton op (fused_mix.py)")
+    ap.add_argument("--softpick", action="store_true", help="softpick instead of the softmax in the attention")
+    ap.add_argument("--value-residual", action="store_true",
+                    help="value residual: every block's attention values mixed with the first block's (learned share)")
+    ap.add_argument("--ffn", choices=["gelu", "swiglu", "glu", "relu2"], default="gelu",
                     help="feed-forward layer: gelu (dim -> 4 dim -> dim), or gated with about the same weights: "
                          "swiglu = silu(a) * b, glu = a * sigmoid(b), [a | b] = the first layer's two halves")
+    ap.add_argument("--move-graph", action="store_true",
+                    help="attention bias from the board's move graph: per layer and head a learned weight for each of "
+                         "14 relation channels (step / jump / capture possible i -> j for both sides, transposed, and "
+                         "the fixed diagonal geometry); off = the net as before")
+    ap.add_argument("--attn-gate", choices=["off", "head", "elem"], default="off",
+                    help="gated attention: attention output x sigmoid(linear(normed input)), one gate per channel "
+                         "(elem, dim x dim weights per layer) or per head (head); off = the net as before")
+    ap.add_argument("--value-bins", type=int, default=0, help="categorical value head: N win-probability buckets, "
+                    "HL-Gauss loss (replaces --value-loss; 0 = the plain head)")
+    ap.add_argument("--value-sigma", type=float, default=0.75, help="HL-Gauss target width in bucket widths")
     ap.add_argument("--ff-hidden", type=int, default=0, help="hidden width of the feed-forward layer (0: 4 dim for "
                     "gelu, 2/3 of that rounded down to a multiple of 32 for the gated kinds)")
     ap.add_argument("--board-embed", type=int, default=0, help="Lc0's board-wide input embedding: numbers per square "
@@ -810,6 +1182,10 @@ def main():
                     "activation per square before the query / key projections (0 = none)")
     ap.add_argument("--captures", default="", help="CAP1 training file (scripts/capture_data.py), mixed into every batch")
     ap.add_argument("--captures-val", default="", help="CAP1 validation file (capture metrics at every validation)")
+    ap.add_argument("--mix", default="", help="a second quiet POL1 file (e.g. the full-board 19+ positions) mixed into "
+                                          "every batch as extra rows, shuffled, repeated when used up")
+    ap.add_argument("--mix-frac", type=float, default=0.01,
+                    help="--mix rows per quiet row in a batch (0.01: 10M positions over a 1B pass = one use each)")
     ap.add_argument("--capture-frac", type=float, default=0.072,
                     help="capture rows per quiet row in a batch (0.072 = the share measured in self-play: positions "
                          "with >= 2 legal captures per quiet sampled position)")
@@ -838,6 +1214,11 @@ def main():
                     "that much; 0 = only at the validations). SIGTERM always writes one and ends the run")
     ap.add_argument("--no-tb", action="store_true", help="no TensorBoard log (default: lightning_logs/<run>_tf/version_N)")
     a = ap.parse_args()
+    if a.no_fused_mix:
+        global FUSED_MIX
+        FUSED_MIX = False
+    globals()["LABEL_TEMP"] = a.label_temp   # read by policy_ce_masked (the training loss)
+    globals()["POLICY_CLAMP"] = a.policy_clamp
 
     dev = a.device
     # Several GPUs: started as  python -m torch.distributed.run --nproc_per_node N train_transformer.py ...
@@ -870,7 +1251,10 @@ def main():
                                 smolgen=(a.smolgen_channels, a.smolgen_hidden, a.smolgen_gen) if a.smolgen else None,
                                 ffn=a.ffn, ff_hidden=a.ff_hidden, board_embed=a.board_embed,
                                 board_embed_ff=a.board_embed_ff,
-                                move_value=a.move_value_dim if a.move_value != "off" else 0).to(dev)
+                                move_value=a.move_value_dim if a.move_value != "off" else 0,
+                                attn_gate=a.attn_gate, value_bins=a.value_bins, move_graph=a.move_graph,
+                                value_residual=a.value_residual, qk_norm=a.qk_norm, canon=a.canon,
+                                softpick=a.softpick).to(dev)
     nparams = sum(p.numel() for p in model.parameters())
     if a.init_from:
         src = torch.load(a.init_from, map_location=dev, weights_only=False)["model"]
@@ -898,6 +1282,21 @@ def main():
             print(f"int8 QAT: scales fitted to the starting net ({time.time() - t_q:.0f} s)", flush=True)
         int8_qat_apply(model, int8_q)
         print(f"int8 QAT: {len(int8_q)} products with rounded operands ({a.int8_qat})", flush=True)
+    if a.fp8:
+        # FP8 training (torchao, rowwise scaling) for the large products inside the blocks: attention qkv / proj
+        # and the feed-forward layers; everything else stays bf16. Needs an FP8 GPU (RTX 40 / 50, compute >= 8.9).
+        from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+        n_fp8 = []
+
+        def fp8_filter(mod, fqn):
+            ok = (fqn.startswith("blocks.") and isinstance(mod, nn.Linear) and ".smol." not in fqn
+                  and mod.in_features % 16 == 0 and mod.out_features % 16 == 0 and min(mod.in_features, mod.out_features) >= 256)
+            if ok:
+                n_fp8.append(fqn)
+            return ok
+        convert_to_float8_training(model, config=Float8LinearConfig.from_recipe_name(a.fp8),
+                                   module_filter_fn=fp8_filter)
+        print(f"FP8 training ({a.fp8}): {len(n_fp8)} products, e.g. {n_fp8[:3]}", flush=True)
     if a.freeze_trunk:
         for n, p in model.named_parameters():
             p.requires_grad_(n.startswith("val."))
@@ -907,7 +1306,7 @@ def main():
                                 lr=a.lr, betas=(0.9, 0.95), fused=dev != "cpu")
         print(f"trunk and policy head frozen: training the value head alone ({sum(p.numel() for p in head_p):,} "
               f"parameters, AdamW)", flush=True)
-    elif a.optimizer == "muon":
+    elif a.optimizer in ("muon", "soap", "soap_muon"):
         # Muon for the 2-D weight matrices inside the blocks (attention qkv / proj, MLP); AdamW for the rest
         # (embeddings, square vectors, norms, biases, policy / value heads), as in Keller Jordan's recipe.
         # adjust_lr_fn "match_rms_adamw" (Moonshot): Muon's update scaled to AdamW's RMS, so the same lr / decay apply.
@@ -918,10 +1317,11 @@ def main():
         no_decay = [p for n, p in rest if not (p.dim() >= 2 and "sq" not in n and "be_mult" not in n)]
         opt = MultiOpt([
             torch.optim.Muon(muon_p, lr=a.lr, weight_decay=a.weight_decay, momentum=0.95, nesterov=True,
-                             adjust_lr_fn="match_rms_adamw"),
+                             adjust_lr_fn="match_rms_adamw") if a.optimizer == "muon" else
+            SoapMuon(muon_p, mode=a.optimizer, lr=a.lr, weight_decay=a.weight_decay, freq=a.soap_freq),
             torch.optim.AdamW([{"params": decay, "weight_decay": a.weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
                               lr=a.lr, betas=(0.9, 0.95), fused=dev != "cpu")])
-        print(f"optimizer: Muon for {sum(p.numel() for p in muon_p) / 1e6:.2f}M parameters in {len(muon_p)} matrices, "
+        print(f"optimizer: {dict(muon='Muon', soap='SOAP', soap_muon='SOAP-Muon')[a.optimizer]} for {sum(p.numel() for p in muon_p) / 1e6:.2f}M parameters in {len(muon_p)} matrices, "
               f"AdamW for {sum(p.numel() for _, p in rest) / 1e6:.2f}M", flush=True)
     else:
         decay = [p for n, p in model.named_parameters() if p.dim() >= 2 and "sq" not in n and "be_mult" not in n]
@@ -934,7 +1334,8 @@ def main():
                                         first=a.chunk_first, count=a.chunk_count, wait=a.chunk_wait,
                                         positions=a.positions or 0, value_clamp=a.value_clamp,
                                         movegen=a.movegen or None,
-                                        scratch=a.chunk_scratch or os.path.join(a.train_chunks, ".unpacked", a.run))
+                                        scratch=a.chunk_scratch or os.path.join(a.train_chunks, ".unpacked", a.run),
+                                        reshuffle=a.chunk_reshuffle)
         how = "as given" if a.positions else "counted" if chunks.exact else "estimated from the chunks present"
         a.positions = chunks.num_samples
         print(f"chunks: {chunks.count} chunks from data.c{a.chunk_first} in {a.train_chunks} "
@@ -952,10 +1353,19 @@ def main():
         total = min(total, a.max_steps)
     warm = max(1, int(a.warmup * total))
     stop = min(total, a.stop_after) if a.stop_after else total
+    if chunks is not None:
+        chunks.limit(stop)      # no chunk is unpacked past the run's last step
+
+    if a.schedule == "wsd":
+        d_start = a.decay_start if a.decay_start else int(total * (1.0 - a.decay_frac))
+        d_len = max(1, a.decay_steps if a.decay_start else total - d_start)
 
     def lr_at(s):
         if s < warm:
             return a.lr * (s + 1) / warm
+        if a.schedule == "wsd":
+            x = min(1.0, max(0.0, (s - d_start) / d_len))
+            return a.lr * (0.01 + 0.99 * (1.0 - (math.sqrt(x) if a.decay_shape == "sqrt" else x)))
         return a.lr * (0.01 + 0.99 * 0.5 * (1 + math.cos(math.pi * min(1.0, (s - warm) / max(1, total - warm)))))
 
     ckdir = os.path.join(HERE, "Networks", f"{a.run}_tf_ckpt")
@@ -971,15 +1381,23 @@ def main():
             chunks.start_at(step)       # one batch per step: the chunk and the batch in it follow from the step
     print(f"run {a.run}: transformer {a.layers} x {a.dim} ({a.heads} heads, {a.head} policy head), "
           f"{nparams / 1e6:.2f}M parameters; "
-          f"{a.positions:,} positions x {a.epochs} epochs = {total:,} steps of {a.batch_size}; lr {a.lr} cosine, "
+          f"{a.positions:,} positions x {a.epochs} epochs = {total:,} steps of {a.batch_size}; lr {a.lr} "
+          f"{'cosine' if a.schedule == 'cosine' else f'wsd (decay {a.decay_shape} from step {d_start:,}, {d_len:,} steps)'}, "
           f"{'policy only' if a.policy_only else f'{a.value_head} value head, {a.value_loss} x {a.value_weight}'}"
           f"{f', policy embedding {a.pol_embed}' if a.pol_embed else ''}"
           f"{f', smolgen {a.smolgen_channels}/{a.smolgen_hidden}/{a.smolgen_gen}' if a.smolgen else ''}"
-          f"{f', feed-forward {a.ffn} (hidden {a.ff_hidden or gated_hidden(a.dim, 4)})' if a.ffn != 'gelu' else ''}"
+          f"{f', feed-forward {a.ffn} (hidden {a.ff_hidden or gated_hidden(a.dim, 4)})' if a.ffn not in ('gelu', 'relu2') else ''}"
+          f"{', feed-forward relu^2' if a.ffn == 'relu2' else ''}{', value residual' if a.value_residual else ''}"
+          f"{', qk-norm' if a.qk_norm else ''}{f', board mixing {a.canon}' + (' (fused)' if FUSED_MIX and str(dev).startswith('cuda') else '') if a.canon else ''}{', softpick' if a.softpick else ''}"
+          f"{f', label temperature {a.label_temp:g}' if a.label_temp != 20.0 else ''}"
+          f"{f', policy clamp {a.policy_clamp:g}' if a.policy_clamp else ', policy clamp off'}"
           f"{f', feed-forward hidden {a.ff_hidden}' if a.ffn == 'gelu' and a.ff_hidden else ''}"
           f"{f', board embedding {a.board_embed} (ff {a.board_embed_ff or a.dim})' if a.board_embed else ''}"
           f"{f', move-score head {a.move_value} x {a.move_value_weight} (width {a.move_value_dim})' if a.move_value != 'off' else ''}"
           f"{f', policy CE x {a.policy_weight}' if a.policy_weight != 1.0 else ''}"
+          f"{f', attention gate {a.attn_gate}' if a.attn_gate != 'off' else ''}"
+          f"{', move-graph attention bias' if a.move_graph else ''}"
+          f"{f', categorical value head {a.value_bins} buckets (HL-Gauss sigma {a.value_sigma})' if a.value_bins else ''}"
           f"; train {a.train}; val {a.val}",
           flush=True)
 
@@ -1004,7 +1422,10 @@ def main():
                    value_terms(vl, ee, a.value_clamp)).sum() * inv_rows
             return a.value_weight * v_t, ce_s, v_s.detach(), torch.zeros((), device=tk.device)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev != "cpu"):
-            if model.mv is None:
+            vz = None
+            if model.value_bins:
+                (pl_, vl, vz), mz = model.forward_bins(tk), None
+            elif model.mv is None:
                 (pl_, vl), mz = model(tk), None
             else:
                 pl_, vl, mz = model.forward_all(tk)
@@ -1018,8 +1439,11 @@ def main():
         v_s = torch.zeros((), device=tk.device)
         if vl is not None:
             v_s = value_terms(vl, ee).sum() * inv_rows
-            v_t = (value_ce(vl, ee, a.value_clamp) if a.value_loss == "ce" else
-                   value_terms(vl, ee, a.value_clamp)).sum() * inv_rows
+            if vz is not None:
+                v_t = hl_gauss_ce(vz, ee, a.value_clamp, a.value_sigma).sum() * inv_rows
+            else:
+                v_t = (value_ce(vl, ee, a.value_clamp) if a.value_loss == "ce" else
+                       value_terms(vl, ee, a.value_clamp)).sum() * inv_rows
             part = part + a.value_weight * v_t
         return part, ce_s.detach(), v_s.detach(), mv_s.detach()
 
@@ -1038,6 +1462,11 @@ def main():
     caps_train = CaptureBatches(a.captures, a.batch_size, True, dev) if a.captures else None
     caps_val = CaptureBatches(a.captures_val, a.batch_size, False, dev) if a.captures_val else None
     n_cap = round(a.capture_frac * a.batch_size) if caps_train else 0
+    n_mix = max(1, round(a.mix_frac * a.batch_size)) if a.mix and lead else 0
+    mix_train = make_loader(a.mix, n_mix, 0, True, dev, a.value_clamp) if n_mix else None
+    mix_iter = iter(mix_train) if n_mix else None
+    if n_mix:
+        print(f"mixed in: {a.mix}, {n_mix} rows per batch of {a.batch_size} quiet positions", flush=True)
     if caps_train and not a.no_prefetch:
         caps_train.start_prefetch(n_cap)
     if caps_train:
@@ -1183,6 +1612,12 @@ def main():
             tok, evs = tokens_from_inputs(x), ev.view(-1)
             if a.head == "ft":
                 q, m = enc_to_ft(q, 0.0), enc_to_ft(m, False)
+            if n_mix:   # rows of the --mix file appended to the batch (the loader repeats the file)
+                mev, _mbk, mx, mq, mm_ = next(mix_iter)
+                tok, evs = torch.cat([tok, tokens_from_inputs(mx)]), torch.cat([evs, mev.view(-1)])
+                if a.head == "ft":
+                    mq, mm_ = enc_to_ft(mq, 0.0), enc_to_ft(mm_, False)
+                q, m = torch.cat([q, mq]), torch.cat([m, mm_])
             if n_cap:   # capture rows appended to the batch (one forward pass)
                 croot, ctok, cq, cm, _ = caps_train.sample(n_cap)
                 tok, evs = torch.cat([tok, ctok]), torch.cat([evs, croot])
@@ -1308,7 +1743,8 @@ def main():
                 tb.add_scalar("train/positions per s", seen / (time.time() - t0), step)
             if step % 2000 == 0:
                 dt = time.time() - t0
-                print(f"step {step}/{total}  {seen / dt:,.0f} pos/s  lr {lr_at(step):.2e}  policy CE {run_pol / 20:.4f}  "
+                mem = (f"  peak {torch.cuda.max_memory_allocated() / 2**30:.1f} GB;" if dev != "cpu" else "")
+                print(f"step {step}/{total}  {seen / dt:,.0f} pos/s{mem}  lr {lr_at(step):.2e}  policy CE {run_pol / 20:.4f}  "
                       f"value loss {run_val / 20:.6f}  "
                       + (f"move-score loss {run_mv / 20:.4f}  " if a.move_value != "off" else "")
                       + f"(eta {(total - step) * a.batch_size / max(seen / dt, 1) / 3600:.1f} h)", flush=True)
