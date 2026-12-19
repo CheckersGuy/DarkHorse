@@ -4,7 +4,7 @@ Source: https://github.com/eygilbert/egdb_8x8 (commit 612beed3cd88, 2026-11-18),
 Copyright (C) 2007-2026 Ed Gilbert, Boost Software License 1.0 (LICENSE_1_0.txt).
 
 Only the files needed for the Kingsrow English WLD databases version 1 (.cpr/.idx) and
-version 2 (.cpr1/.idx1, e.g. C:\kr_english_wld) are here. Cake, Chinook, MTC, DTW and the
+version 2 (.cpr1/.idx1, e.g. C:\kr_english_wld) are here. Kingsrow DTW is built too (see below); Cake, Chinook, MTC and the
 12-piece WLD version 3 are stubbed out in `linux_glue.cpp`.
 
 Changes against the original (everything else is unmodified):
@@ -18,6 +18,16 @@ Changes against the original (everything else is unmodified):
 - `egdb/egdb_common.h`: `get_file_size` used `unsigned long` as 32 bits (64 on Linux).
 - path separator `\` -> `/` in `egdb_identify.cpp`, `egdb_tunstall.h`,
   `egdb_slice32_4ki.cpp`; backslashes in `#include` paths.
+- DTW (2026-12-16/17): `egdb/egdb_dtw.cpp`, `egdb/dtw_crcs.h` and the helpers `huffman/` (upstream `Huffman/`),
+  `repair/` (upstream `Re-pair/`), `packed_array/` copied unchanged from upstream except the path separator `\` -> `/`
+  in `egdb_dtw.cpp`; `shim/Huffman.h` and `shim/Repair.h` map the upstream include names to the lower-case files;
+  `<cstdarg>` added to `shim/compat.h`. MTC and the 12-piece WLD v3 stay stubbed out.
+  Check (2026-12-17, `dtw_check`, files in `Training/TableBases/kr_dtw8`, 39.9 GB): the driver's CRC test of all
+  236 files passes; on the 705,073 positions with <= 8 pieces of new.val, 204,596 of 204,596 stored distances equal
+  1 + the best distance one move later. The DTW files hold one side to move per material subset and no capture
+  positions (Gilbert's README); `Checks/DtwProbe.h` gets the rest by a small search (as upstream dtw_search):
+  418,419 of the 420,033 won / lost positions get a distance, the rest are 6-vs-2 positions (not in the database).
+  The WLD files are invalid when EITHER side could capture: DtwProbe resolves those positions by search too.
 - `builddb/bicoef.c` renamed to `bicoef.cpp` (it is compiled as C++).
 
 API: include `egdb_api.h` (same API as the Windows `egdb64.dll`): `egdb_open(EGDB_NORMAL,

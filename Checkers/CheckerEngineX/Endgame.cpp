@@ -5,6 +5,24 @@
 #include <optional>
 
 TableBase::~TableBase() {}
+
+namespace {
+// the kind of a database (EGDB_TYPE values; 13 / 14 = the 12-piece WLD / MTC formats of the Linux driver): a
+// loader refuses a database of the wrong kind, else a DTW database opened as WLD would read distances as results
+enum class DbKind { WLD, MTC, DTW, OTHER };
+DbKind db_kind(EGDB_TYPE t) {
+  switch (static_cast<int>(t)) {
+  case 0: case 2: case 3: case 4: case 6: case 7: case 9: case 10: case 13:
+    return DbKind::WLD;
+  case 1: case 5: case 8: case 14:
+    return DbKind::MTC;
+  case 11: case 12:
+    return DbKind::DTW;
+  default:
+    return DbKind::OTHER;
+  }
+}
+} // namespace
 // change how loading works when num_pieces > max_pieces
 // just default to max_pieces in that case !
 //
@@ -21,6 +39,10 @@ bool TableBase::load_table_base(std::string path, int num_pieces) {
   /* Check that db files are present, get db type and size. */
   if (egdb_identify(path.c_str(), &egdb_type, &max_pieces)) {
     printf("No database found at %s\n", path.c_str());
+    return false;
+  }
+  if (db_kind(egdb_type) != DbKind::WLD) {
+    printf("The database at %s is not a WLD database (type %d)\n", path.c_str(), static_cast<int>(egdb_type));
     return false;
   }
   num_pieces = std::min(num_pieces, max_pieces);
@@ -60,6 +82,10 @@ void TableBase::load_dtw_base(std::string path, int num_pieces) {
     printf("No database found at %s\n", path.c_str());
     std::exit(-1);
   }
+  if (db_kind(egdb_type) != DbKind::DTW) {
+    printf("The database at %s is not a DTW database (type %d)\n", path.c_str(), static_cast<int>(egdb_type));
+    std::exit(-1);
+  }
 
   dtw_handle = egdb_open(EGDB_NORMAL, num_pieces, cache_size, path.c_str(),
                          egdb_message_callback);
@@ -83,6 +109,10 @@ void TableBase::load_mtc_base(std::string path, int num_pieces) {
 
   if (status) {
     printf("No database found at %s\n", path.c_str());
+    std::exit(-1);
+  }
+  if (db_kind(egdb_type) != DbKind::MTC) {
+    printf("The database at %s is not an MTC database (type %d)\n", path.c_str(), static_cast<int>(egdb_type));
     std::exit(-1);
   }
 

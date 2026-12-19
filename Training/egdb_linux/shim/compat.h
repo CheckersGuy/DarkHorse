@@ -11,6 +11,7 @@
 #define _strnicmp strncasecmp
 #define _snprintf snprintf
 #define sprintf_s snprintf
+#include <cstdarg>
 #include <cerrno>
 #include <strings.h>
 #include <algorithm>

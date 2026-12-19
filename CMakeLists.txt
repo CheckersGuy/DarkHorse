@@ -40,9 +40,11 @@ endif()
 # --tb_path) and tablebase adjudication in Train --match. Linked into every target.
 if (UNIX)
   set(EGDB_LINUX ${CMAKE_CURRENT_SOURCE_DIR}/Training/egdb_linux)
-  file(GLOB EGDB_LINUX_SRC ${EGDB_LINUX}/egdb/*.cpp ${EGDB_LINUX}/engine/*.cpp ${EGDB_LINUX}/builddb/*.cpp)
+  file(GLOB EGDB_LINUX_SRC ${EGDB_LINUX}/egdb/*.cpp ${EGDB_LINUX}/engine/*.cpp ${EGDB_LINUX}/builddb/*.cpp
+       ${EGDB_LINUX}/huffman/*.cpp ${EGDB_LINUX}/repair/*.cpp)   # huffman / repair: the DTW driver
   add_library(egdb_linux STATIC ${EGDB_LINUX_SRC} ${EGDB_LINUX}/linux_glue.cpp)
-  target_include_directories(egdb_linux BEFORE PRIVATE ${EGDB_LINUX}/shim ${EGDB_LINUX}/egdb ${EGDB_LINUX}/engine ${EGDB_LINUX}/builddb)
+  target_include_directories(egdb_linux BEFORE PRIVATE ${EGDB_LINUX}/shim ${EGDB_LINUX}/egdb ${EGDB_LINUX}/engine ${EGDB_LINUX}/builddb
+                             ${EGDB_LINUX}/huffman ${EGDB_LINUX}/repair ${EGDB_LINUX}/packed_array)
   target_compile_options(egdb_linux PRIVATE -fpermissive -w -include ${EGDB_LINUX}/shim/compat.h)
   target_compile_definitions(egdb_linux PRIVATE EGDB_EXPORTS)
   set_target_properties(egdb_linux PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -225,7 +227,10 @@ dh_pgo_net(MainEngine-avx512-dual avx512 value_file "")
 dh_pgo_net(MainEngine-avx512-plain avx512 value_file value2048_1B40_998.5M_39.quant)
 dh_pgo_net(MainEngine-avx512-res avx512 value_file "")
 dh_pgo_net(MainEngine-avx512-pres8 avx512 policy_file policy_res8_1B_998.5M-ema_39.quant)
-dh_pgo_net(MainEngine-avx512-pft avx512 policy_file "")
+# -pft: the profile run with a from-to net (pft_profile.quant: a link to the current one; any such net gives the
+# profile, it only steers the speed) and captures ordered by the policy, the setting it is tested and used with
+dh_pgo(MainEngine-avx512-pft ISA avx512 NEEDS "${DH_NETS}/pft_profile.quant"
+       RUN "@BIN@" --bench --policy_file "${DH_NETS}/pft_profile.quant" --POLICY_CAPTURES 1)
 set(vb_nets 1 "" 12 buckets_12_Test_C_998.5M_2.quant 32 buckets_32_Test_D_998.5M_2.quant
     36 buckets_36_Test_E_998.5M_2.quant 2561 buckets_256_Test_F_998.5M_2.quant
     2562 buckets_256_Test_G_998.5M_2.quant 512 buckets_512_Test_I_998.5M_2.quant)
@@ -244,6 +249,10 @@ if (UNIX)
 target_compile_definitions(MainEngine PUBLIC "USEDB")
 #add_executable(Simd ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Simd.cpp)
 add_executable(perft_check ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/perft_check.cpp ${CHeaders} ${CSources})
+# DTW database check (Linux driver: CRCs, distances consistent with the WLD database one move later)
+add_executable(dtw_check ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/dtw_check.cpp ${CHeaders} ${CSources})
+# moves-left labels from the DTW database (positions <= 8 pieces + the positions after their moves)
+add_executable(dtw_label ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/dtw_label.cpp ${CHeaders} ${CSources})
 endif()
 
 if(WIN32)

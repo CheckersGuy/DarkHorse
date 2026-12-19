@@ -11,6 +11,7 @@
 #include "Transposition.h"
 #include <cstring>
 #include <fstream>
+#include <deque>
 #include <functional>
 #ifdef _WIN32
 #include "egdb.h"
@@ -240,7 +241,9 @@ MODES
                             expanded), --expand_max_positions 20000000,
                             --expand_max_ply 80 (from the input position),
                             --expand_kings 0 (positions with a king are printed,
-                            not expanded)
+                            not expanded), --expand_root_max N (new positions per
+                            input, breadth first), --expand_seen_max M (clear the
+                            set of expanded positions before an input above M)
   --eval-loop               rescoring: reads one FEN per line from stdin,
                             prints the root value (see RESCORING)
   --perft D                 move-generator check: leaf count at depth D (start
@@ -1135,6 +1138,12 @@ int main(int argl, const char **argc) {
     const int min_pieces = static_cast<int>(opt("expand_min_pieces", 17));
     const Value max_abs = static_cast<Value>(opt("expand_max_abs", 400));
     const size_t max_positions = static_cast<size_t>(opt("expand_max_positions", 20000000));
+    // per input position: at most this many new positions (0 = no limit); breadth first, so a capped root
+    // keeps its shallow positions
+    const size_t root_max = static_cast<size_t>(opt("expand_root_max", 0));
+    // the set of expanded positions is cleared before a root when it holds more than this (memory; the
+    // driver removes duplicates across roots anyway)
+    const size_t seen_max = static_cast<size_t>(opt("expand_seen_max", 0));
     TT.resize_in_mb(static_cast<int>(opt("expand_hash", 16)));
     const int max_ply = static_cast<int>(opt("expand_max_ply", 80));
     // positions with a king are printed but not expanded (default): king moves are reversible, so
@@ -1144,14 +1153,21 @@ int main(int argl, const char **argc) {
     bool capped = false;
     // a work list instead of recursion: lines can run hundreds of plies (quiet king moves), and every
     // level runs a search on top
-    std::vector<std::pair<Position, int>> work;
+    std::deque<std::pair<Position, int>> work;
     const auto expand = [&](const Position &root) {
+      if (seen_max && seen.size() > seen_max) {
+        seen.clear();
+        refut.clear();
+        capped = false; // the set has room again
+      }
       work.assign(1, {root, 0});
-      while (!work.empty() && !capped) {
-        const auto [pos, ply] = work.back();
-        work.pop_back();
+      size_t root_new = 0;
+      while (!work.empty() && !capped && (!root_max || root_new < root_max)) {
+        const auto [pos, ply] = work.front();
+        work.pop_front();
         if (pos.piece_count() < min_pieces || !seen.insert(pos).second)
           continue;
+        ++root_new;
         if (seen.size() >= max_positions)
           capped = true;
         const bool quiet = !pos.has_jumps(pos.get_color());
@@ -1178,8 +1194,10 @@ int main(int argl, const char **argc) {
         if (std::abs(best) > max_abs)
           continue;
         for (size_t i = 0; i < kids.size(); ++i) {
-          if (score[i] >= best - window)
-            work.push_back({kids[i], ply + 1});
+          if (score[i] >= best - window) {
+            if (!seen.count(kids[i])) // (checked again when taken: transpositions within the queue)
+              work.push_back({kids[i], ply + 1});
+          }
           else if (quiet && kids[i].piece_count() >= min_pieces && !kids[i].has_jumps(kids[i].get_color()) &&
                    !seen.count(kids[i]) && refut.insert(kids[i]).second)
             std::cout << "r " << kids[i].get_fen_string() << "\n";
