@@ -127,7 +127,7 @@ fn rescoring_pol1(
     children: bool,
 ) -> std::io::Result<()> {
     const AVG_CHILDREN: f64 = 8.0;
-    let to_rescore = count_positions_to_rescore(&paths, rescore_value_threshold())?;
+    let (to_rescore, inserted) = count_positions_to_rescore(&paths, rescore_value_threshold())?;
     let paths = expand_game_paths(&paths)?;
 
     // rough estimate: ~1 ms per search (time mode, or ~1500 nodes)
@@ -262,7 +262,10 @@ fn rescoring_pol1(
     }
 
     // --- producer: same filters as rescoring_data ---
-    let mut filter = Bloom::new_for_fp_rate(4_000_000_000, 0.01);
+    // the duplicate filter is sized for this input (rescore_filter: every position that can be inserted, not only
+    // the searched ones; ~21 MB for a 2.5M part); it was fixed at 4e9 entries (4.8 GB, all of it touched by a few
+    // million inserts), which made the relabelling swap beside 16 engines in WSL's 12 GB (2026-12-16)
+    let mut filter = rescore_filter(inserted);
     for path in paths.iter() {
         let mut reader = BufReader::new(File::open(path)?);
         for sample in reader.iter_samples() {
@@ -391,9 +394,12 @@ pub fn expand_game_paths(paths: &[&str]) -> std::io::Result<Vec<String>> {
     Ok(result)
 }
 
-fn count_positions_to_rescore(paths: &[&str], threshold: i16) -> std::io::Result<u64> {
+/// (positions below the threshold = searched, all positions that pass the filters = inserted into the
+/// duplicate filter); duplicates are counted too
+fn count_positions_to_rescore(paths: &[&str], threshold: i16) -> std::io::Result<(u64, u64)> {
     let hll = HyperLogLog::<Precision14, 5>::default();
     let mut exact: u64 = 0;
+    let mut all: u64 = 0;
     let paths = expand_game_paths(&paths)?;
     for path in paths.iter() {
         let mut reader = BufReader::new(File::open(path)?);
@@ -407,6 +413,7 @@ fn count_positions_to_rescore(paths: &[&str], threshold: i16) -> std::io::Result
             if sample.value.abs() >= 15000 {
                 continue;
             }
+            all += 1;
 
             // only positions below the threshold actually get rescored.
             // Exact count (the HyperLogLog estimate was badly off, e.g. 164 for
@@ -419,7 +426,21 @@ fn count_positions_to_rescore(paths: &[&str], threshold: i16) -> std::io::Result
     }
 
     let _ = &hll;
-    Ok(exact)
+    Ok((exact, all))
+}
+
+/// The duplicate filter of the rescoring: room for 2x the positions that can be inserted at false positives 1e-7,
+/// but at most 4.8 GB (the old fixed filter's size: 4e9 entries at 1 %); above that the false-positive rate of a
+/// full filter rises instead (still below 1 % up to 4e9 positions)
+fn rescore_filter(inserted: u64) -> Bloom<Position> {
+    const MAX_BYTES: usize = 4_800_000_000;
+    let items = ((inserted as usize) * 2).max(10_000_000);
+    let bytes = Bloom::<Position>::compute_bitmap_size(items, 1e-7);
+    if bytes <= MAX_BYTES {
+        Bloom::new_for_fp_rate(items, 1e-7)
+    } else {
+        Bloom::new(MAX_BYTES, items)
+    }
 }
 
 pub fn rescoring_data(
@@ -435,7 +456,7 @@ pub fn rescoring_data(
         rescore_value_threshold()
     );
     let count_start = Instant::now();
-    let to_rescore = count_positions_to_rescore(&paths, rescore_value_threshold())?;
+    let (to_rescore, _) = count_positions_to_rescore(&paths, rescore_value_threshold())?;
 
     let paths = expand_game_paths(&paths)?;
     println!(

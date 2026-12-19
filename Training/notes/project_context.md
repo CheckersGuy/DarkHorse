@@ -607,7 +607,11 @@ with the residual build) and compare.
   (several passes too expensive), on interruptible (spot) machines at about half the price** (estimate ~10-11
   days of a 5090 per pass; memory and speed on a 5090 still to be checked). Training reads the chunks in order
   (`--train-chunks`); a 16 x 768 pass (~380M positions/day) is faster than the labelling (~180M/day), so it should
-  start when ~2.1B are labelled, else the GPU waits for chunks. Tools:
+  start when ~2.1B are labelled, else the GPU waits for chunks. **Changed (owner, 2026-12-15, ~00:00): the net
+  stays the current architecture, 8 x 512** (feed-forward 4x, smolgen, flat value head; "going bigger was a stupid
+  idea"), after the 16 x 768 ran out of memory on a rented 5090 (32 GB) at batch 2048 at the first step (would have
+  needed gradient accumulation). Tests on that 5090 for the 8 x 512 (speed, FP8, learning rate, WSD vs cosine):
+  `scripts/tf_5090_tests.sh`. Tools:
   (`scripts/spot_train.sh`, `spot_pull.sh`, `train_transformer.py --ckpt-minutes`; tested with kills).
   **int8 in the MCTS engine's own kernels** (`--q8 1`, NAME.q8 from `scripts/export_q8.py`; the four big products
   per block + smolgen's compress projection): 1,219 -> 1,023 us per batch of 16 (1.19x; 1.34x at batch 64); at
@@ -1092,3 +1096,27 @@ resumes correctly, no duplicates, no train/val overlap, block is a subset of tra
    available): 7.5x the 200M set, ~1.6 uses per opening with tiny_plus4.book, final
    file ~73 GB (~40 GB zstd), cloud disk ~300 GB. Generate new data on a cloud machine with the reworked generator (settings from
    step 2), rescore with the new engine and node budget.
+
+## From-to NNUE policy net (2026-12-19, owner)
+
+Run `pft_r740f19` (local 3060 Ti, started 10:20, 40 epochs ~25 min each, end ~04:00 on 2026-12-20): the embedded
+net's recipe (1024 wide, --ft8, soft T=20, cosine 5e-3, --avg --swa-start 0.8) + `--ft-head` (1024 from-to outputs)
++ the capture set at 5.9 % (`cap.train.cap1`), on the relabelled chunks 1-74 (749.4M positions incl. the 19+ set
+spread through at 1.3 %: `TrainingData/pft/train_c1-74_f19.children.samples`, `make_train.sh`); validation = the
+relabelled 4B validation set + cap.val.cap1. Capture rows are read as one random window per batch of the shuffled
+capture file (scattered memory-mapped reads cut the speed to 1/6). **Decision (owner): the net is adopted even if it
+only passes a non-regression test** (completeness: the embedded net cannot judge captures; no Elo gain expected).
+Comparison sets: `TrainingData/polcheck/deep40k.pol1` (40,000 new.val positions with 50k-node labels, neither net
+trained on such labels; embedded: regret 25.09, top1 tie10 91.6 %, blunder 6.3 %, CE 1.662), new.val (favours the
+embedded net), the tactics set, captures vs the engine's rule (most material, king 14 / man 10: regret 56.9, top1
+72.0 %, blunder 21.7 % on cap.val; epoch 1 EMA 15.9 / 92.9 % / 4.7 %).
+**Score clamp (2026-12-19):** the first run was clearly worse in its first choice than the old run at the same epoch
+(deep40k regret 32.0 vs 27.2 after epoch 1, CE better); not the from-to head or the captures (128-output control
+without captures alike, 32.5) and not the position distribution (deep labels on the relabelling's own validation
+positions, `deep40k_rv.pol1`: same gap). Cause: proven database results (+-10,2xx; 33 % of the relabelled positions
+have one as their best move, 1B set 1.5 %), which the soft target separates from search scores the net cannot tell
+apart. `train_policy.py --score-clamp C` (scores clamped before the target; NNUE trainer only) and `--skip-decided S`.
+Control epochs (128 outputs, no captures), deep40k / deep40k_rv regret after epoch 1: none 32.50 / 29.50, clamp 250
+29.82 / 27.39, **clamp 500 29.71 / 27.24**, clamp 1000 32.11 / 29.50, clamp 500 + decided positions skipped 32.26 /
+28.70; old run 27.24 / 25.96. Main run restarted with `--score-clamp 500` as `pft_r740f19c` (13:10, ~40 x 26 min);
+the first run (`pft_r740f19`, 4 epochs) is kept.

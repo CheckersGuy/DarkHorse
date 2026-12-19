@@ -86,24 +86,39 @@ class CaptureRows:
         out = (torch.from_numpy(r["root"].astype(np.float32)), pos, q, m)
         return tuple(t.pin_memory() for t in out) if pin else out
 
-    def start(self, B, depth=4, pin=True):
-        """background thread: the next random batches of B rows, in the generator's order"""
+    def start(self, B, depth=4, pin=True, window=True):
+        """background thread: the next random batches of B rows, in the generator's order. window (default): each
+        batch = B consecutive rows from a random offset; the CAP1 file is shuffled (capture_data.py), so that is a
+        random sample too, read in one go (B rows scattered over the 3.8 GB file made the memory-mapped reads, with
+        the kernel's read-ahead, ~170 MB/s of disk traffic and cut the training to 1/6 of its speed, 2026-12-19);
+        window=False: B rows drawn independently"""
         self.B, self.q, self.stop = B, queue.Queue(maxsize=depth), threading.Event()
 
         def work():
-            while not self.stop.is_set():
-                b = self.cpu_batch(torch.randint(0, self.n_pos, (B,), generator=self.gen).numpy(), pin=pin)
+            try:
                 while not self.stop.is_set():
-                    try:
-                        self.q.put(b, timeout=0.2)
-                        break
-                    except queue.Full:
-                        pass
+                    if window and self.n_pos >= B:   # (a file smaller than a batch: independent rows)
+                        o = int(torch.randint(0, self.n_pos - B + 1, (1,), generator=self.gen))
+                        sel = np.arange(o, o + B)
+                    else:
+                        sel = torch.randint(0, self.n_pos, (B,), generator=self.gen).numpy()
+                    b = self.cpu_batch(sel, pin=pin)
+                    while not self.stop.is_set():
+                        try:
+                            self.q.put(b, timeout=0.2)
+                            break
+                        except queue.Full:
+                            pass
+            except BaseException as e:   # hand the error to next() (else the consumer would wait for ever)
+                self.q.put(e)
         self.thread = threading.Thread(target=work, daemon=True)
         self.thread.start()
 
     def next(self):
-        return self.q.get()
+        b = self.q.get()
+        if isinstance(b, BaseException):
+            raise RuntimeError("capture loader thread failed") from b
+        return b
 
     def close(self):
         if self.thread is not None:
@@ -122,7 +137,8 @@ def capture_tensors(b, dev, num_buckets):
 
 
 class FtPolicyLoader:
-    """quiet batches widened to 1024 outputs, plus n_cap capture rows per batch (random, with replacement)"""
+    """quiet batches widened to 1024 outputs, plus n_cap capture rows per batch (a random window of the shuffled
+    capture file, see CaptureRows.start)"""
 
     def __init__(self, base, captures=None, n_cap=0, num_buckets=128, device="cuda", seed=1):
         self.base, self.n_cap, self.num_buckets, self.dev = base, n_cap, num_buckets, device

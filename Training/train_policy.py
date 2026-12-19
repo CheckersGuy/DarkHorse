@@ -80,6 +80,12 @@ if __name__ == "__main__":
                     help="continue from the last checkpoint")
     ap.add_argument("--label-mode", choices=("soft", "hard"), default="hard",
                     help="soft: softmax(score/T) targets; hard: best move only")
+    ap.add_argument("--score-clamp", type=float, default=500.0,
+                    help="clamp the move scores to +-C before the training target is formed (default 500 = as the "
+                         "metrics, 2026-12-19; 0 = off; proven database results are scored +-10,2xx)")
+    ap.add_argument("--skip-decided", type=float, default=0.0,
+                    help="training loss only: leave out positions whose best move scores >= S in absolute value "
+                         "(proven database results, ~10,2xx; 0 = off); validation keeps them")
     ap.add_argument("--temperature", type=float, default=20.0,
                     help="soft-label temperature in eval units (softmax(score/T))")
     ap.add_argument("--precision", choices=("fp32", "tf32", "bf16"), default="tf32",
@@ -123,6 +129,13 @@ if __name__ == "__main__":
     # the bucket scheme next to the nets: the tools tell F and G (both 256 buckets) apart by it
     open(os.path.join("Networks", run + ".scheme"), "w").write(f"{args.buckets}\n")
     ckpt_dir = os.path.join("Networks", run + "_ckpt")
+    last = os.path.join(ckpt_dir, "last.ckpt")
+    if args.resume and os.path.exists(last):
+        # the run's own clamp (runs from before --score-clamp have none = 0): a resume must not switch it
+        hp = torch.load(last, map_location="cpu", weights_only=False).get("hyper_parameters", {})
+        if float(hp.get("score_clamp", 0) or 0) != float(args.score_clamp):
+            raise SystemExit(f"{last} was trained with --score-clamp {hp.get('score_clamp', 0) or 0:g}, this command "
+                             f"line has {args.score_clamp:g}: pass the run's value")
     print(f"run {run}: {positions:,} training positions from {args.train}"
           + (f", {args.buckets} buckets" if args.buckets != 128 else ""))
 
@@ -131,8 +144,9 @@ if __name__ == "__main__":
                                        l1=args.l1, label_mode=args.label_mode,
                                        temperature=args.temperature, num_buckets=args.buckets,
                                        residual=args.residual, res_buckets=args.res_buckets, res_depth=args.res_depth,
-                                       ft_head=args.ft_head)
+                                       ft_head=args.ft_head, score_clamp=args.score_clamp)
     model.opt_name = args.optimizer
+    model.skip_decided = args.skip_decided
     model.ft8 = args.ft8
     model.base_lr = args.lr
     model.schedule = args.schedule

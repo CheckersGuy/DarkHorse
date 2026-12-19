@@ -793,6 +793,9 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
 
         n_moves = q_mask.sum(dim=1)
         keep = n_moves >= 2          # one-move rows carry no policy signal
+        if stage == "train" and getattr(self, "skip_decided", 0):   # as _train_loss (this is its logging step)
+            best_abs = q_score.masked_fill(~q_mask, NEG).max(dim=1).values.abs()
+            keep = keep & (best_abs < self.skip_decided)
         self.log(f"{stage}/labeled_frac", keep.float().mean(),
                  on_step=(stage == "train"), on_epoch=(stage != "train"), batch_size=bs)
         if not keep.any():
@@ -803,12 +806,14 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         logits = logits.masked_fill(~m, NEG)
         # metrics only: clamp so mate scores (~±13000) don't dominate the regret means
         q_metric = q.clamp(-500, 500).masked_fill(~m, NEG)
+        # the hard label and the top-k / p_best metrics from the raw scores (a clamp would make all moves at the
+        # clamp tie, argmax would then take the lowest move code); the clamp only shapes the soft target
+        best = q.masked_fill(~m, NEG).argmax(dim=1)               # hard label
         if getattr(self, "score_clamp", 0):
             q = q.clamp(-self.score_clamp, self.score_clamp)
         q = q.masked_fill(~m, NEG)
 
         log_p = F.log_softmax(logits, dim=1)
-        best = q.argmax(dim=1)                                    # hard label
         target = torch.softmax(q / self.temperature, dim=1)       # soft label
 
         ce_hard = F.nll_loss(log_p, best)
@@ -892,13 +897,14 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
             best_abs = q_score.masked_fill(~q_mask, NEG).max(dim=1).values.abs()
             keep = keep * (best_abs < self.skip_decided).float()
         logits = logits.masked_fill(~q_mask, NEG)
-        if getattr(self, "score_clamp", 0):
-            q_score = q_score.clamp(-self.score_clamp, self.score_clamp)
-        q = q_score.masked_fill(~q_mask, NEG)
         log_p = F.log_softmax(logits, dim=1)
         if self.label_mode == "soft":
+            if getattr(self, "score_clamp", 0):   # the clamp shapes the soft target only
+                q_score = q_score.clamp(-self.score_clamp, self.score_clamp)
+            q = q_score.masked_fill(~q_mask, NEG)
             ce = -(torch.softmax(q / self.temperature, dim=1) * log_p).sum(dim=1)
-        else:
+        else:   # hard label from the raw scores (clamped scores would tie)
+            q = q_score.masked_fill(~q_mask, NEG)
             ce = -log_p.gather(1, q.argmax(dim=1, keepdim=True)).squeeze(1)
         return (ce * keep).sum() / keep.sum().clamp_min(1.0)
 
