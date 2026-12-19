@@ -18,14 +18,26 @@ struct TfConfig {
   int head_dim = 0;                           // policy head: query / key size
   int smol_channels = 0, smol_hidden = 0, smol_gen = 0; // smolgen (channels 0 = none)
   int value_head = 0;                         // 0 none, 1 mean, 2 flat
+  int value_bins = 0;                         // categorical value head (train_transformer.py --value-bins N): the
+                                              // last layer gives N bucket logits over win probability [0, 1], the
+                                              // value is the logit of their softmax-weighted mean; 0 = one logit
+                                              // (2..128 buckets)
   int pol_embed = 0;
+  bool mix_ffn = false;                       // board mixing before the feed-forward layer (train_transformer.py
+                                              // --canon c): y + w0 y + sum_d w_d y[diagonal neighbour d] after the
+                                              // second layer norm (header version 1 + 256)
   int file_dtype = 0;                         // 0 fp32, 1 fp16 (what the file holds; in memory everything is float)
+  bool slim = false;                          // the file leaves out the four big products of every block (q / k / v,
+                                              // projection, both feed-forward layers): their weights exist only as
+                                              // int8 operands (NAME.q8), which must then be loaded and used
+                                              // (header field 12 + 256; Training/scripts/slim_dht.py)
   int value_slot = 12;
   static constexpr int TOKENS = 32, KINDS = 5, OUTPUTS = 1024;
 };
 
 struct TfLayer {
   std::vector<float> n1w, n1b, qkvw, qkvb, projw, projb, n2w, n2b, ff1w, ff1b, ff2w, ff2b;
+  std::vector<float> mixw; // board mixing [5, dim] (TfConfig::mix_ffn): self, then the 4 diagonal directions
   // smolgen: compress [channels, dim], hidden [hidden, 32 * channels], gen_from [heads * gen, hidden]
   std::vector<float> sm_compress, sm_hidden_w, sm_hidden_b, sm_ln1w, sm_ln1b, sm_gen_w, sm_gen_b, sm_ln2w, sm_ln2b;
 };
@@ -47,7 +59,7 @@ struct TfWeights {
   std::vector<float> smol_gen; // [1024, gen], shared by all layers
   std::vector<float> normw, normb;
   std::vector<float> pqw, pqb, pkw, pkb; // [head_dim, dim]
-  // value head, flat: v0 [32, dim] per token, v1 [128, 32 * 32], v2 [1, 128]
+  // value head, flat: v0 [32, dim] per token, v1 [128, 32 * 32], v2 [1, 128] (categorical: [N, 128], N biases)
   std::vector<float> v0w, v0b, v1w, v1b, v2w, v2b;
   std::string file;
   // int8 operands of the products qkv, proj, ff1, ff2 of every layer ([4 * layer + TF_Q_...]); empty: none
@@ -71,6 +83,9 @@ struct TfWeights {
 
 // IEEE half <-> float (round to nearest even), for the fp16 file format and the GPU's fp16 weights
 float tf_half_to_float(uint16_t h);
+// the diagonal neighbour of square token t (mover's view, as train_transformer._move_graph_tables) in direction d
+// (0 up-left, 1 up-right, 2 down-left, 3 down-right); -1 = off the board
+int tf_neighbour(int t, int d);
 uint16_t tf_float_to_half(float f);
 
 #endif

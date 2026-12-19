@@ -44,6 +44,18 @@
 #ifndef DH_MCTS_VERSION
 #define DH_MCTS_VERSION "0.1"
 #endif
+// DH_MCTS_POLICY_PLAYER (CMake -DDH_MCTS_POLICY_PLAYER=ON, DLL DarkHorse-Policy-<version>.dll): the pure policy
+// player = one net evaluation per move and the move with the highest prior, no search (as the CLI engine with
+// --evals 1 --policy_cache 0); its own registry key
+#ifdef DH_MCTS_POLICY_PLAYER
+#define DH_ENGINE_NAME "DarkHorse-Policy"
+#define DH_ENGINE_KIND "pure policy player: one transformer evaluation per move, no search (NVIDIA GPU)"
+constexpr uint64_t SEARCH_EVALS = 1;
+#else
+#define DH_ENGINE_NAME "DarkHorse-MCTS"
+#define DH_ENGINE_KIND "MCTS with a transformer net on an NVIDIA GPU"
+constexpr uint64_t SEARCH_EVALS = 0; // time only
+#endif
 #ifndef DH_MCTS_EMBED_NAME
 #define DH_MCTS_EMBED_NAME "net"
 #endif
@@ -97,7 +109,11 @@ extern "C" DH_EXPORT int enginecommand(char command[256], char reply[1024]);
 namespace {
 
 // --- registry ---------------------------------------------------------------------------------------------
+#ifdef DH_MCTS_POLICY_PLAYER
+constexpr const char *OWN_KEY = "Software\\DarkHorsePolicy";
+#else
 constexpr const char *OWN_KEY = "Software\\DarkHorseMCTS";
+#endif
 constexpr const char *AB_KEY = "Software\\DarkHorse"; // the alpha-beta DLL's settings: read only
 
 #ifdef DH_TEST_REGISTRY
@@ -300,7 +316,8 @@ void apply_config() {
   }
   if (engine->mcts && (first || c.hash_mb != active.hash_mb)) {
     const int cache_mb = std::max(8, c.hash_mb / 8);
-    engine->mcts->set_policy_cache(cache_mb);
+    // the policy player keeps no cache: a cached root would let its one evaluation go to a child
+    engine->mcts->set_policy_cache(SEARCH_EVALS == 1 ? 0 : cache_mb);
     // ~400 bytes per node: the node, its moves, its slot in the position table, and room for the storage
     // to grow
     engine->mcts->params.max_nodes = static_cast<uint64_t>(c.hash_mb - cache_mb) * 1024 * 1024 / 400;
@@ -438,13 +455,13 @@ int getmove_locked(int board[8][8], int color, double maxtime, char str[1024], i
     Position tmp = now;
     get_moves(tmp, liste);
     if (liste.length() == 0) {
-      std::snprintf(str, 1024, "DarkHorse-MCTS: no legal move");
+      std::snprintf(str, 1024, DH_ENGINE_NAME ": no legal move");
       return CB_LOSS;
     }
     Position after = now;
     after.make_move(liste[0]);
     board_from_position(after, board);
-    std::snprintf(str, 1024, "DarkHorse-MCTS %s (first legal move played)", engine->net_text.c_str());
+    std::snprintf(str, 1024, DH_ENGINE_NAME " %s (first legal move played)", engine->net_text.c_str());
     return CB_UNKNOWN;
   }
 
@@ -472,7 +489,7 @@ int getmove_locked(int board[8][8], int color, double maxtime, char str[1024], i
   mcts.params.stop = playnow;
   MctsResult r;
   try {
-    r = mcts.search(time_ms, 0, [&](const MctsResult &p) { status_line(str, p, note); });
+    r = mcts.search(time_ms, SEARCH_EVALS, [&](const MctsResult &p) { status_line(str, p, note); });
   } catch (const std::exception &e) {
     // the GPU failed during the search (driver reset, device lost): no search from now on
     engine->net_text = std::string("NO GPU SEARCH: ") + e.what();
@@ -485,18 +502,18 @@ int getmove_locked(int board[8][8], int color, double maxtime, char str[1024], i
     Position tmp = now;
     get_moves(tmp, liste);
     if (liste.length() == 0) {
-      std::snprintf(str, 1024, "DarkHorse-MCTS: no legal move");
+      std::snprintf(str, 1024, DH_ENGINE_NAME ": no legal move");
       return CB_LOSS;
     }
     Position after = now;
     after.make_move(liste[0]);
     board_from_position(after, board);
-    std::snprintf(str, 1024, "DarkHorse-MCTS %s (first legal move played)", engine->net_text.c_str());
+    std::snprintf(str, 1024, DH_ENGINE_NAME " %s (first legal move played)", engine->net_text.c_str());
     return CB_UNKNOWN;
   }
   mcts.params.stop = nullptr;
   if (r.best.is_empty()) { // no legal move (CheckerBoard does not ask then)
-    std::snprintf(str, 1024, "DarkHorse-MCTS: no legal move");
+    std::snprintf(str, 1024, DH_ENGINE_NAME ": no legal move");
     return CB_LOSS;
   }
   // a search that ended because the search memory (hashsize) was full, e.g. a long analysis: said in the
@@ -534,14 +551,14 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime, cha
   // the set-up (first call: GPU, the net's self-check, database) holds engine_mutex for a few seconds: say so,
   // CheckerBoard shows this buffer while getmove runs
   if (!setup_done)
-    std::snprintf(str, 1024, "DarkHorse-MCTS: setting up (GPU, net check, database) ...");
+    std::snprintf(str, 1024, DH_ENGINE_NAME ": setting up (GPU, net check, database) ...");
   std::lock_guard<std::mutex> lock(engine_mutex);
   try {
     return getmove_locked(board, color, maxtime, str, playnow, info, entry_time);
   } catch (const std::exception &e) {
-    std::snprintf(str, 1024, "DarkHorse-MCTS: %s", e.what());
+    std::snprintf(str, 1024, DH_ENGINE_NAME ": %s", e.what());
   } catch (...) {
-    std::snprintf(str, 1024, "DarkHorse-MCTS: unknown error");
+    std::snprintf(str, 1024, DH_ENGINE_NAME ": unknown error");
   }
   return CB_UNKNOWN;
 }
@@ -556,13 +573,13 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
     start_setup();
 
   if (std::strcmp(command, "name") == 0) {
-    std::snprintf(reply, REPLY_MAX, "DarkHorse-MCTS v" DH_MCTS_VERSION);
+    std::snprintf(reply, REPLY_MAX, DH_ENGINE_NAME " v" DH_MCTS_VERSION);
     return 1;
   }
   if (std::strcmp(command, "about") == 0) {
     std::lock_guard<std::mutex> lock(text_mutex);
     std::snprintf(reply, REPLY_MAX,
-                  "DarkHorse-MCTS v" DH_MCTS_VERSION " (research engine)\nMCTS with a transformer net on an NVIDIA GPU\n"
+                  DH_ENGINE_NAME " v" DH_MCTS_VERSION " (research engine)\n" DH_ENGINE_KIND "\n"
                   "Created by Robin Messemer\n%s",
                   about_text.c_str());
     return 1;

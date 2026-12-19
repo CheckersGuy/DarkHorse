@@ -25,7 +25,7 @@ using cuda::DevicePtr;
 namespace {
 
 // ---- shared with tf_kernels.cu ------------------------------------------------------------------------
-enum { OP_EMBED = 1, OP_LN = 2, OP_GEMM = 3, OP_ATTN = 4, OP_POLICY = 5, OP_QGEMM = 6 };
+enum { OP_EMBED = 1, OP_LN = 2, OP_GEMM = 3, OP_ATTN = 4, OP_POLICY = 5, OP_QGEMM = 6, OP_LN_MIX = 7 };
 enum { EP_H16 = 0, EP_GELU = 1, EP_F32 = 2, EP_ADD = 3 };
 enum { NTMAX = 8, MAX_ROUNDS = 16, BK = 64, SLOTS = 392 };
 
@@ -419,13 +419,16 @@ struct TfCuda::Impl {
 
   // (use != 0: on the first `use` blocks only; codes != 0: the result also (y == 0: only) as 8-bit codes with
   // {m, r} per column at qo and the range lo .. hi)
+  // mix = 1: board mixing after the norm (b then holds the bias and the mixing weights [5, n] after it)
   Phase ln(const std::string &name, DevicePtr in, DevicePtr w, DevicePtr b, DevicePtr y, int rows, int n, int act,
-           int use = 0, DevicePtr codes = 0, DevicePtr qo = 0, int lo = 0, int hi = 0) {
+           int use = 0, DevicePtr codes = 0, DevicePtr qo = 0, int lo = 0, int hi = 0, int mix = 0) {
     Op op;
-    op.type = OP_LN;
+    // (the shared-memory path holds a position's 32 norms in fp32: n <= 768 with the kernel's 100 KB buffer)
+    op.type = mix && n * 32 * 4 <= static_cast<int>(2 * SLOTS * BK * 2) ? OP_LN_MIX : OP_LN;
     op.rows = rows;
     op.n = n;
     op.i0 = act;
+    op.i1 = mix;
     op.p0 = in;
     op.p1 = w;
     op.p2 = b;
@@ -702,7 +705,8 @@ struct TfCuda::Impl {
       if (Q) {
         ph.push_back(gemm(L + "hmid", {qproduct(EP_ADD, aq, l, TF_Q_PROJ, h, rows, D, D)}));
         ph.back().trace.push_back(item(L + "hmid", h, false, R * D));
-        ph.push_back(ln(L + "y", h, l.n2w, l.n2b, 0, rows, D, 0, 0, xq, l.qo[TF_Q_FF1], l.lo[TF_Q_FF1], l.hi[TF_Q_FF1]));
+        ph.push_back(ln(L + "y", h, l.n2w, l.n2b, 0, rows, D, 0, 0, xq, l.qo[TF_Q_FF1], l.lo[TF_Q_FF1], l.hi[TF_Q_FF1],
+                        cfg.mix_ffn ? 1 : 0));
         ph.push_back(gemm(L + "f", {qproduct(EP_GELU, xq, l, TF_Q_FF1, fq, rows, F, D, TF_Q_FF2)}));
         ph.back().trace.push_back(coded(L + "fq", fq, R * F, l.lo[TF_Q_FF2]));
         ph.push_back(gemm(L + "h", {qproduct(EP_ADD, fq, l, TF_Q_FF2, h, rows, D, F)}));
@@ -711,7 +715,7 @@ struct TfCuda::Impl {
       }
       ph.push_back(gemm(L + "hmid", {product(EP_ADD, a, l.projw, l.projb, h, rows, D, D)}));
       ph.back().trace.push_back(item(L + "hmid", h, false, R * D));
-      ph.push_back(ln(L + "y", h, l.n2w, l.n2b, x, rows, D, 0));
+      ph.push_back(ln(L + "y", h, l.n2w, l.n2b, x, rows, D, 0, 0, 0, 0, 0, 0, cfg.mix_ffn ? 1 : 0));
       ph.push_back(gemm(L + "f", {product(EP_GELU, x, l.ff1w, l.ff1b, f, rows, F, D)}));
       ph.back().trace.push_back(item(L + "f", f, true, R * F));
       ph.push_back(gemm(L + "h", {product(EP_ADD, f, l.ff2w, l.ff2b, h, rows, D, F)}));
@@ -739,6 +743,7 @@ struct TfCuda::Impl {
       op.i1 = cfg.value_slot;
       op.p0 = pqk;
       op.p1 = cfg.value_head == 2 ? vw : 0;
+      op.n = cfg.value_bins; // categorical value head: buckets (0: one logit)
       op.p2 = v2w;
       op.p3 = v2b;
       op.p4 = out;
@@ -1110,6 +1115,18 @@ bool TfCuda::load(const TfWeights &w, const TfCudaOptions &options, std::string 
   if (!shapes_ok)
     return m.fail(error, "this net's sizes are not supported by the CUDA back end");
   m.max_batch = options.max_batch;
+  if (c.slim && !(options.q8 && !w.q8.empty()))
+    return m.fail(error, "this weights file has the big products only as int8 operands: load NAME.q8 and use them (q8)");
+  // a slim file has no fp16 values of the four big products: the int8 path never reads them, so the device
+  // buffers are filled with zeros (same layout as with a full file; smolgen's compress rows stay real)
+  // the second norm's bias, with board mixing followed by the mixing weights [5, D] (the kernel reads them there)
+  auto n2b_mix = [&](const TfLayer &s) {
+    std::vector<float> v(s.n2b);
+    v.insert(v.end(), s.mixw.begin(), s.mixw.end());
+    return v;
+  };
+  const std::vector<float> zero_qkv(c.slim ? static_cast<size_t>(3 * D) * D : 0),
+      zero_proj(c.slim ? static_cast<size_t>(D) * D : 0), zero_ff(c.slim ? static_cast<size_t>(F) * D : 0);
   bool ok = m.upload_f32(m.tok, w.tok, error) && m.upload_f32(m.sq, w.sq, error) &&
             m.upload_f32(m.normw, w.normw, error) && m.upload_f32(m.normb, w.normb, error);
   m.layers.assign(static_cast<size_t>(c.layers), LayerDev());
@@ -1117,12 +1134,12 @@ bool TfCuda::load(const TfWeights &w, const TfCudaOptions &options, std::string 
     const TfLayer &s = w.layers[static_cast<size_t>(i)];
     LayerDev &l = m.layers[static_cast<size_t>(i)];
     ok = m.upload_f32(l.n1w, s.n1w, error) && m.upload_f32(l.n1b, s.n1b, error) &&
-         m.upload_h16(l.projw, s.projw, error) && m.upload_f32(l.projb, s.projb, error) &&
-         m.upload_f32(l.n2w, s.n2w, error) && m.upload_f32(l.n2b, s.n2b, error) &&
-         m.upload_h16(l.ff1w, s.ff1w, error) && m.upload_f32(l.ff1b, s.ff1b, error) &&
-         m.upload_h16(l.ff2w, s.ff2w, error) && m.upload_f32(l.ff2b, s.ff2b, error);
+         m.upload_h16(l.projw, c.slim ? zero_proj : s.projw, error) && m.upload_f32(l.projb, s.projb, error) &&
+         m.upload_f32(l.n2w, s.n2w, error) && m.upload_f32(l.n2b, n2b_mix(s), error) &&
+         m.upload_h16(l.ff1w, c.slim ? zero_ff : s.ff1w, error) && m.upload_f32(l.ff1b, s.ff1b, error) &&
+         m.upload_h16(l.ff2w, c.slim ? zero_ff : s.ff2w, error) && m.upload_f32(l.ff2b, s.ff2b, error);
     if (ok) { // q / k / v and smolgen's compress projection as one: [3 D + channels, D]
-      std::vector<float> qw(s.qkvw), qb(s.qkvb);
+      std::vector<float> qw(c.slim ? zero_qkv : s.qkvw), qb(s.qkvb);
       if (c.smol_channels) {
         qw.insert(qw.end(), s.sm_compress.begin(), s.sm_compress.end());
         qb.resize(qb.size() + static_cast<size_t>(c.smol_channels), 0.0f);

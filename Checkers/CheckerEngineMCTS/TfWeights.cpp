@@ -59,6 +59,12 @@ uint16_t tf_float_to_half(float f) {
   return static_cast<uint16_t>(sign | half);
 }
 
+int tf_neighbour(int t, int d) {
+  const int r = t / 4, c = 2 * (t % 4) + (r % 2 == 0 ? 1 : 0);
+  const int nr = r + (d < 2 ? -1 : 1), nc = c + ((d & 1) ? 1 : -1);
+  return nr < 0 || nr > 7 || nc < 0 || nc > 7 ? -1 : nr * 4 + nc / 2;
+}
+
 namespace {
 
 uint64_t checksum(const unsigned char *data, size_t length) {
@@ -206,16 +212,20 @@ size_t TfWeights::count() const {
              pkw.size() + pkb.size() + v0w.size() + v0b.size() + v1w.size() + v1b.size() + v2w.size() + v2b.size();
   for (const TfLayer &l : layers)
     n += l.n1w.size() + l.n1b.size() + l.qkvw.size() + l.qkvb.size() + l.projw.size() + l.projb.size() +
-         l.n2w.size() + l.n2b.size() + l.ff1w.size() + l.ff1b.size() + l.ff2w.size() + l.ff2b.size() +
+         l.n2w.size() + l.n2b.size() + l.mixw.size() + l.ff1w.size() + l.ff1b.size() + l.ff2w.size() + l.ff2b.size() +
          l.sm_compress.size() + l.sm_hidden_w.size() + l.sm_hidden_b.size() + l.sm_ln1w.size() + l.sm_ln1b.size() +
          l.sm_gen_w.size() + l.sm_gen_b.size() + l.sm_ln2w.size() + l.sm_ln2b.size();
+  if (cfg.slim) // the big products' weights are the int8 operands
+    for (const TfQSite &s : q8)
+      n += s.w.size();
   return n;
 }
 
 std::string TfWeights::description() const {
   char buffer[200];
-  std::snprintf(buffer, sizeof(buffer), "%d x %d, %d heads%s%s, %.1fM weights", cfg.layers, cfg.dim, cfg.heads,
-                cfg.smol_channels ? ", smolgen" : "", cfg.value_head ? ", value head" : "", count() / 1e6);
+  std::snprintf(buffer, sizeof(buffer), "%d x %d, %d heads%s%s%s, %.1fM weights", cfg.layers, cfg.dim, cfg.heads,
+                cfg.smol_channels ? ", smolgen" : "", cfg.mix_ffn ? ", board mixing" : "",
+                cfg.value_head ? (cfg.value_bins ? ", categorical value head" : ", value head") : "", count() / 1e6);
   return buffer;
 }
 
@@ -249,7 +259,7 @@ bool TfWeights::load(const unsigned char *data, size_t size, const std::string &
   }
   uint32_t head[16];
   std::memcpy(head, data, sizeof(head));
-  if (head[0] != 0x46544844u || head[1] != 1) {
+  if (head[0] != 0x46544844u || (head[1] != 1 && head[1] != 1 + 256)) {
     *error = path + " is not a weights file of this engine (magic / version)";
     return false;
   }
@@ -261,15 +271,19 @@ bool TfWeights::load(const unsigned char *data, size_t size, const std::string &
   cfg.smol_channels = static_cast<int>(head[7]);
   cfg.smol_hidden = static_cast<int>(head[8]);
   cfg.smol_gen = static_cast<int>(head[9]);
-  cfg.value_head = static_cast<int>(head[10]);
+  cfg.value_head = static_cast<int>(head[10] & 0xffu);
+  cfg.value_bins = static_cast<int>(head[10] >> 8); // export_transformer.py: value head + 256 x buckets
   cfg.pol_embed = static_cast<int>(head[11]);
-  cfg.file_dtype = static_cast<int>(head[12]);
+  cfg.mix_ffn = head[1] == 1 + 256;
+  cfg.file_dtype = static_cast<int>(head[12] & 0xffu);
+  cfg.slim = (head[12] >> 8) == 1;
   cfg.value_slot = static_cast<int>(head[13]);
   const bool sane = cfg.layers >= 1 && cfg.layers <= 64 && cfg.dim >= 32 && cfg.dim <= 4096 && cfg.heads >= 1 &&
                     cfg.dim % cfg.heads == 0 && cfg.ff >= 1 && (cfg.ff <= 16 || (cfg.ff % 64 == 0 && cfg.ff <= 16384)) && cfg.head_dim >= 1 &&
                     cfg.head_dim <= 1024 && cfg.smol_channels >= 0 && cfg.smol_channels <= 256 &&
-                    cfg.smol_hidden <= 4096 && cfg.smol_gen <= 4096 && cfg.file_dtype <= 1 && cfg.value_slot >= 0 &&
-                    cfg.value_slot < TfConfig::OUTPUTS && head[14] == 32 && head[15] == 5;
+                    cfg.smol_hidden <= 4096 && cfg.smol_gen <= 4096 && cfg.file_dtype <= 1 && (head[12] >> 8) <= 1 && cfg.value_slot >= 0 &&
+                    cfg.value_slot < TfConfig::OUTPUTS && head[14] == 32 && head[15] == 5 &&
+                    (cfg.value_bins == 0 || (cfg.value_head == 2 && cfg.value_bins >= 2 && cfg.value_bins <= 128));
   if (!sane) {
     *error = path + ": unexpected net sizes in the header";
     return false;
@@ -308,15 +322,21 @@ bool TfWeights::load(const unsigned char *data, size_t size, const std::string &
   for (TfLayer &l : layers) {
     take(l.n1w, d);
     take(l.n1b, d);
-    take(l.qkvw, 3 * d * d);
+    if (!cfg.slim) // a slim file has the four big products only as int8 operands (NAME.q8)
+      take(l.qkvw, 3 * d * d);
     take(l.qkvb, 3 * d);
-    take(l.projw, d * d);
+    if (!cfg.slim)
+      take(l.projw, d * d);
     take(l.projb, d);
     take(l.n2w, d);
     take(l.n2b, d);
-    take(l.ff1w, f * d);
+    if (cfg.mix_ffn)
+      take(l.mixw, 5 * d);
+    if (!cfg.slim)
+      take(l.ff1w, f * d);
     take(l.ff1b, f);
-    take(l.ff2w, d * f);
+    if (!cfg.slim)
+      take(l.ff2w, d * f);
     take(l.ff2b, d);
     if (sc) {
       take(l.sm_compress, sc * d);
@@ -344,8 +364,9 @@ bool TfWeights::load(const unsigned char *data, size_t size, const std::string &
     take(v0b, 32);
     take(v1w, 128 * 32 * TfConfig::TOKENS);
     take(v1b, 128);
-    take(v2w, 128);
-    take(v2b, 1);
+    const size_t nb = cfg.value_bins ? static_cast<size_t>(cfg.value_bins) : 1;
+    take(v2w, nb * 128);
+    take(v2b, nb);
   }
   if (short_file || pos != end) {
     *error = path + ": the file size does not match the net sizes in its header";

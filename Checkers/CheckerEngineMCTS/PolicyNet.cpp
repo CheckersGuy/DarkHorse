@@ -49,6 +49,10 @@ struct OwnNet {
     if (!(o.weights ? weights.load(o.weights, o.weights_size, dht, problem) : weights.load(dht, problem)))
       return false;
     value_head = weights.cfg.value_head != 0;
+    if (weights.cfg.slim && !o.q8) {
+      *problem = dht + " has the big products only as int8 operands (slim file): it needs NAME.q8 and --q8 1";
+      return false;
+    }
     if (o.q8) {
       if (o.weights && !o.q8_data) {
         *problem = "int8 operands (--q8): weights from memory need theirs from memory too";

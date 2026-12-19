@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <mutex>
 #include <thread>
@@ -66,7 +67,7 @@ inline real gelu(real x) { return 0.5 * x * (1.0 + std::erf(x * 0.70710678118654
 inline real silu(real x) { return x / (1.0 + std::exp(-x)); }
 
 struct Scratch {
-  std::vector<real> h, x, qkv, bias, a, f, y, c, g1, g2, hn, pq, pk, u, w, score, codes, fcodes, xraw;
+  std::vector<real> h, x, qkv, bias, a, f, y, c, g1, g2, hn, pq, pk, u, w, score, codes, fcodes, xraw, ymix;
 };
 
 struct Run {
@@ -218,6 +219,21 @@ void forward(const TfWeights &w, const unsigned char *tokens, float *out, Scratc
     done(run, name, "hmid", s.h, position, false);
     for (int t = 0; t < T; ++t)
       layer_norm(&s.h[static_cast<size_t>(t) * D], l.n2w, l.n2b, D, &s.y[static_cast<size_t>(t) * D]);
+    if (c.mix_ffn) { // board mixing: y[t] (1 + w0) + sum_d w_d y[neighbour d of t]
+      std::vector<real> &m = s.ymix;
+      m.assign(s.y.size(), 0.0);
+      for (int t = 0; t < T; ++t)
+        for (int d = 0; d < D; ++d) {
+          real v = s.y[static_cast<size_t>(t) * D + d] * (1.0 + static_cast<real>(l.mixw[static_cast<size_t>(d)]));
+          for (int k = 0; k < 4; ++k) {
+            const int u = tf_neighbour(t, k);
+            if (u >= 0)
+              v += static_cast<real>(l.mixw[static_cast<size_t>(k + 1) * D + d]) * s.y[static_cast<size_t>(u) * D + d];
+          }
+          m[static_cast<size_t>(t) * D + d] = v;
+        }
+      s.y.swap(m);
+    }
     done(run, name, "y", s.y, position, !q8);
     for (int t = 0; t < T; ++t) {
       real *f = &s.f[static_cast<size_t>(t) * F];
@@ -279,15 +295,36 @@ void forward(const TfWeights &w, const unsigned char *tokens, float *out, Scratc
     for (int i = 0; i < 128; ++i)
       s.w[static_cast<size_t>(i)] = gelu(s.w[static_cast<size_t>(i)]);
     done(run, "", "value_w", s.w, position, true);
-    real v;
-    linear(w.v2w, w.v2b, s.w.data(), 128, 1, &v);
-    out[c.value_slot] = static_cast<float>(v);
+    if (c.value_bins == 0) {
+      real v;
+      linear(w.v2w, w.v2b, s.w.data(), 128, 1, &v);
+      out[c.value_slot] = static_cast<float>(v);
+    } else { // categorical: softmax over the buckets, the mean win probability, its logit
+      const int nb = c.value_bins;
+      std::vector<real> z(static_cast<size_t>(nb));
+      linear(w.v2w, w.v2b, s.w.data(), 128, nb, z.data());
+      real mx = z[0];
+      for (int i = 1; i < nb; ++i)
+        mx = std::max(mx, z[static_cast<size_t>(i)]);
+      real sum = 0, mean = 0;
+      for (int i = 0; i < nb; ++i) {
+        const real e = std::exp(z[static_cast<size_t>(i)] - mx);
+        sum += e;
+        mean += e * ((i + real(0.5)) / nb);
+      }
+      const real p = std::min(std::max(mean / sum, real(1e-6)), real(1 - 1e-6));
+      out[c.value_slot] = static_cast<float>(std::log(p) - std::log1p(-p));
+    }
   }
 }
 
 } // namespace
 
 void tf_reference(const TfWeights &w, const unsigned char *tokens, int n, float *out, const TfRefOptions &options) {
+  if (w.cfg.slim && w.q8.empty()) { // no float values of the big products: nothing to compute with (NaN = fails any check)
+    std::fill(out, out + static_cast<size_t>(n) * TfConfig::OUTPUTS, std::numeric_limits<float>::quiet_NaN());
+    return;
+  }
   int threads = options.threads;
   Run run{options, {}, n};
   if (threads <= 0)

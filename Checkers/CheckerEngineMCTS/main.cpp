@@ -367,7 +367,8 @@ int main(int argl, const char **argc) {
   }
 
   if (parser.has_option("policy_dump")) {
-    // FEN -> "n" then per legal move "from to captures logit" (bit squares, captures as a mask)
+    // FEN -> "n" then per legal move "from to captures logit" (bit squares, captures as a mask), then
+    // "v LOGIT" = the value head's output (mover's view; a categorical head: the logit of its mean)
     std::ifstream in(parser.as<std::string>("policy_dump"));
     if (!in) {
       std::cerr << "cannot open " << parser.as<std::string>("policy_dump") << std::endl;
@@ -385,7 +386,7 @@ int main(int argl, const char **argc) {
       for (int k = 0; k < liste.length(); ++k)
         std::printf(" %u %u %u %.5f", liste[k].get_from_index(), liste[k].get_to_index(), liste[k].captures,
                     logits[liste[k].policy_index_ft(pos.color == BLACK)]);
-      std::printf("\n");
+      std::printf(" v %.5f\n", logits[Mcts::VALUE_SLOT]);
     }
     return 0;
   }

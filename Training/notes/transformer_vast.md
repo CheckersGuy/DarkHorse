@@ -378,7 +378,9 @@ tablebases) and speaks MainEngine's match protocol, so `Train --match` plays it 
   plays just below a depth-2 search, as its regret says (7.3; depth 2: 7.6, depth 3: 6.6).
   Depth 4 (2026-12-14, owner; same set-up, net in fp16 `q8=0`, relabelling paused for the 2 minutes): **-124.1 +- 6.9**
   (4,001 games, W-L-D 443-1814-1744, penta [297 903 681 112 7], log `exp_logs/mcts_policy1eval_final_vs_ab_depth4_4000.log`).
-  Ladder steps: depth 1 -> 2 -63, 2 -> 3 -69, 3 -> 4 -44 (odd depths gain more). Yardstick for the net of the 4B
+  Depth 5 (2026-12-17, owner; same set-up): **-162.1 +- 7.2** (4,001 games, W-L-D 280-2023-1698, penta [393 1032 502
+  70 3], log `exp_logs/mcts_policy1eval_final_vs_ab_depth5_4000.log`).
+  Ladder steps: depth 1 -> 2 -63, 2 -> 3 -69, 3 -> 4 -44, 4 -> 5 -38 (my guess before the match: -60..-70). Yardstick for the net of the 4B
   relabelled data (owner's expectation: about depth 4 or slightly below): the same match.
 - **Tactics test set (2026-12-14, owner)**: `scripts/tactics_eval.py` (build / engine / nets / report), files
   `TrainingData/tactics/t100.*`. 20,000 of new.val's 351,548 "only move" positions (best label >= 100 above every other
@@ -417,7 +419,10 @@ tablebases) and speaks MainEngine's match protocol, so `Train --match` plays it 
   positions): Nov. 14.1, 2.5k 8.6, 10k 5.3, 50k 3.0. The relabelling alone halves the full-board label regret; 10k adds
   little, 50k is the real step. 50k per move: ~0.36 s per position per process (~3.8M positions a day with 16).
   Band expansion (`MainEngine --expand`, moves within W of the best by a 1,000-node search, kings not expanded, >= 19
-  pieces): from the start position alone > 0.5M (W 50) / > 0.7M (W 100) quiet positions after 25 min and not finished.
+  pieces): from the start position alone, stopped unfinished after 93 min (one process each): W 50 1.80M quiet + 3.15M
+  refutation positions, W 100 2.56M quiet + 2.53M refutation; the plausible 19+ set is millions from the start
+  position alone (with the ~2,400 ballots as roots: tens of millions). For the real run: a cheaper scoring search
+  than 1,000 nodes per move, all roots in parallel.
   Labels and nets per band against 200k nodes per move (1,000 quiet positions of new.val per band, relabelling budgets
   scaled, 9-piece database; regret / top1): 9-12 pieces: November labels 2.82 / 0.981, today's 2.5k 0.68 / 0.987,
   transformer (final 8 x 512, policy alone) 4.3 / 0.977 (vs its November labels 4.7 / 0.948), NNUE policy 19.6;
@@ -440,6 +445,14 @@ tablebases) and speaks MainEngine's match protocol, so `Train --match` plays it 
   depth 2 +673.9 +- 43.9 (W-L-D 1930-10-61), depth 4 +564.9 +- 30.9 (1867-15-119), depth 6 +513.3 +- 27.3 (1827-24-150),
   depth 8 +433.9 +- 21.1 (1727-30-244), depth 10 +387.6 +- 19.0 (1657-44-300), 1 ms +328.3 +- 16.6 (1551-75-375; the
   material engine reaches depth ~9-10 and ~2,500-3,800 nodes in 1 ms). About -45 Elo per 2 plies of the opponent.
+- **Pure policy player as a CheckerBoard DLL (2026-12-14, owner; for a comparison with Cake 1.81):** CMake
+  `-DDH_MCTS=ON -DDH_MCTS_POLICY_PLAYER=ON -DDH_MCTS_INT8=OFF -DDH_MCTS_NET=.../tf8x512_final.dht` builds
+  `DarkHorse-Policy-0.1.dll` (56.9 MB): the MCTS DLL with one net evaluation per move (the move with the highest
+  prior), no policy cache, fp16 as in the Linux matches, registry key HKCU\Software\DarkHorsePolicy (database
+  settings fall back to the alpha-beta DLL's key, as the MCTS DLL). The time level does not matter. Checked with the
+  harness: on the start position + 20 mixed_40_100 openings move and score identical to `DarkHorse-MCTS --evals 1
+  --policy_cache 0 --q8 0` (21 of 21); first move 2.7 s in the harness (set-up; CheckerBoard does it at "name"),
+  then 0.6 ms per move. Copied to C:\Users\leagu\DarkHorse.
   **Against a 1 ms search (owner, 2026-12-13):** alpha-beta with a node budget of 2,300 per move (= what 1 ms does on
   the idle machine: 2.3M nodes/s in short searches, 2,075 nodes in completed iterations, depth 7.8; used 0.99 ms per
   move in the match; node budget because the owner's CheckerBoard match was running), policy evaluated on the CPU
@@ -1529,3 +1542,467 @@ SPOT_GPUS=1 PYTHON=/venv/main/bin/python scripts/spot_train.sh tf8x512_4b \
   without P2P on GeForce cards the gradient exchange goes through the host; 8 x 5090 at batch 2,048 would give
   each GPU 256 rows (estimated 40-60 % efficiency, ~2x the cost per position). The multi-GPU code stays
   (SPOT_GPUS), untested on real GPUs.
+
+## Tests on a rented 5090 for the 4B run (2026-12-15)
+
+Owner, ~00:00: the net stays 8 x 512 (16 x 768 ran out of memory at batch 2048 at its first step). Script
+`scripts/tf_5090_tests.sh` (8 x 512, smolgen, flat value head, CE x 1, Muon, batch 2048, default compile, relabelled
+chunks 1-5, validation on the relabelling's val set with 50 batches); logs `exp_logs/tf5090_tests/` (the first
+machine's logs, incl. WSD 20 % and cosine, were lost when its credits ran out; numbers below from the session).
+- Speed bf16: 22,100-22,400 positions/s steady, 10.1 GB with --avg: one pass over 4B ~50 h.
+- FP8 (torchao 0.18, rowwise, the 32 block products; `train_transformer.py --fp8`): same loss as bf16 after 2.5M
+  positions (regret 32.54 vs 32.61), but 17,100 positions/s = 24 % SLOWER; tensorwise worse (35.33). Not used.
+- Batch 4096 (half the steps, same lr): regret 40.5 vs 32.6 after the same 2.5M positions. Not used.
+- Complete short schedules, 18,000 steps (37M positions), val value loss / regret / value loss vs 50k labels:
+  cosine 1e-3 0.007346 / 13.80 / 0.008987; WSD 20 % 1e-3 0.007520 / 13.91 / 0.009063; WSD 40 % 1e-3
+  0.007437 / 13.96 / 0.009010; WSD 20 % 2e-3 0.008009 / 14.90 / 0.009564; WSD 20 % 5e-4 0.007417 / 13.97 / 0.009034.
+  Cosine best; WSD (`--schedule wsd --decay-frac --decay-shape --decay-start/--decay-steps`) ~1-2 % behind on the
+  value; 2e-3 clearly worse; 5e-4 = 1e-3 (long runs usually prefer the lower of two such rates).
+- Per band, final 8 x 512 (step 487,535) on the relabelling's val set (today's 2.5k labels; `scripts/band_eval.py`):
+  regret 2-8 1.80, 9-12 6.39, 13-16 14.00, 17-18 20.11, 19-20 25.82, 21-24 31.04 (shares 24.8 / 49.0 / 20.1 / 4.3 /
+  1.6 / 0.3 %); value loss vs the 2.5k labels 0.0032 / 0.0037 / 0.0061 / 0.0082 / 0.0105 / 0.0145, vs the 50k labels
+  0.0032 / 0.0058 / 0.0102 / 0.0135 / 0.0165 / 0.0216.
+- Full-board set (`TrainingData/fullboard/`, band expansion from the start + 2,427 ballots, window 100, 200-node
+  scoring, 19+ pieces): 38.6M quiet + 44.6M one-bad-move positions; with colour mirrors merged and the 4B set's 76.7M
+  19+ positions removed (`check_overlap.py`): 16.1M + 23.45M new (`extract_new.py` -> new_quiet / new_refut.samples).
+  Labelled like the relabelling (`label.sh`, owner's go 2026-12-15 08:54; relabelling stopped meanwhile).
+- **To do once the relabelling is finished (owner, 2026-12-15): large-batch test for 4-GPU training.** Question: can
+  the 8 x 512 train at a global batch of 8192 (4 GPUs x 2048, ~3.8x the speed: one 4B pass ~13-14 h instead of ~50 h,
+  about the same cost) without losing quality per position? Batch 4096 at the SAME learning rate was clearly worse
+  (regret 40.5 vs 32.6 after 2.5M positions). Test on ONE 5090: `--accum 4` at batch 2048 (= the exact update of 4 GPUs
+  x 2048), runs as the 18,000-step tests scaled to the same number of positions, learning rates ~1e-3 / 2e-3 / 3e-3
+  (sqrt scaling: ~2e-3), optionally a batch ramp (2048 -> 8192 after the first few %); reference = batch 2048, 1e-3.
+  Same test for 8 GPUs (owner, 2026-12-15): `--accum 8` (global 16,384), learning rate scaled with the batch (owner:
+  "we will be just fine if we scale the learning rate to the batch-size"; sqrt ~2.8e-3, linear 8e-3, Muon's best rule at
+  large batch not known: scan both, with a longer warmup), batch ramp 4096/8192 -> 16,384 as the fallback. Estimate:
+  4 x 5090 ~3.5-3.8x (3 passes ~2 days), 8 x 5090 ~5-7x (~1-1.5 days; ~7-7.5x in raw throughput, less if 16,384 is
+  above the net's critical batch size); communication is no limit at 8 either (~100 MB bf16 per step, a few ms).
+  Only if 8192 holds up: DDP version of train_transformer.py (torchrun, a chunk share per rank, rank 0 for validation /
+  EMA / SWA / checkpoints; measure Muon's share of the step time first: distributed Muon only if it matters) and a
+  host with >= x8 PCIe per GPU (`nvidia-smi topo -m`).
+- **Relabelling slowed by swapping, fixed 2026-12-16 ~10:10:** chunks 1-11 took ~4,780 s (125k positions/min), from
+  chunk 12 on 6,100-6,450 s (~95k/min). Cause: `movegen rescore` allocated its duplicate filter for 4e9 entries
+  (4.8 GB, all pages touched by a part's 2.5M inserts); beside 16 engines and the database's page cache it no longer
+  fitted into WSL's 12 GB (movegen 3.1 GB resident + 1.6 GB swapped, 10 % I/O wait, engines at ~67 % CPU). Fix in
+  Data.rs (rescoring_pol1): filter sized for 4x the positions to search at false-positive rate 1e-7 (~42 MB per part).
+  Labels unchanged (2,000 positions: 1,996 records identical, 4 = run-to-run noise). New binary in relabel4b/bin from
+  the part after chunk 26 part 1; the old one kept as bin/movegen.prev_bloom4e9.
+- **Plan after the main run (owner, 2026-12-16): moves-left head for converting won endgames.** Lc0-style single MLH
+  head, trained AFTER the main run on the frozen trunk (the 4B data has no moves-left labels: the field is -1 in every
+  record, game results 0). Labels: Ed Gilbert's distance databases (moves to conversion) where they exist (owner: "the
+  ideal solution"; the Linux driver reads only WLD so far), above them played-out games from clearly won positions
+  (the old MLH labels, plies to the end of 1 ms adjudicated games, were mostly noise). Use in the pure policy player
+  (owner's rule): only in the endgame and only when winning, evaluate the children of the moves that matter (prior
+  above ~1-2 % / top ~95 % of the mass; no need for a 0.1 % move) in ONE batched GPU call, keep the moves that stay
+  winning (database win, else value above a threshold), pick the fewest moves left; skip moves into positions already
+  seen in the game while another winning move exists. Elsewhere unchanged (one evaluation, highest prior). The MCTS
+  engine can use the head directly (Lc0 style).
+  **Test plan for the head (owner, 2026-12-17): 2 x 2 runs, both ideas in isolation and together against a baseline**,
+  same frozen trunk, same labels, same steps and seed: (A) baseline = distance in plies, Huber loss; (B) + ranking loss
+  over the positions after each winning move (pairwise logistic loss on the head outputs where the true DTW differs);
+  (C) target log(1 + DTW) instead of plies; (D) B + C. Labels: won / lost positions with <= 8 pieces (DTW database),
+  each with all its moves' resulting positions looked up too (needed for B / D and for the evaluation), held-out split
+  by position. Metrics: MAE in plies (overall and by distance band), order accuracy among the winning moves (pairwise,
+  and how often the head's pick is a DTW-optimal move or within 2 plies of it), and the conversion test (won database
+  positions played out by the policy player with the selection rule: share converted, game length / optimal DTW).
+
+## Moves-left head on the frozen 8 x 512, DTW labels (2026-12-17)
+
+- DTW database: Ed Gilbert's 2-8 piece DTW (`Training/TableBases/kr_dtw8`, 39.9 GB, 236 files); the Linux driver
+  builds it now (egdb_linux README). Checks: CRC of every file ok; 204,596 / 204,596 stored distances of the 705k
+  <= 8-piece new.val positions = 1 + the best distance one move later; `Checks/DtwProbe.h` fills in what the files
+  do not store (other side to move, captures) by search: 99.6 % of won / lost positions get a distance.
+- Labels (`dtw_label`, `TrainingData/dtw/`): train 1.5M positions of the 1B set (<= 8 pieces, side to move without a
+  capture, won or lost) + the 10.2M positions after their moves (9.3M with a distance); val 60k from new.val + 409k.
+  75 min single-threaded.
+- `train_mlh_head.py`: flat-value-head copy on the frozen trunk of `tf8x512_vs_1b_snap/step487535.pt`, 20,000 steps x
+  128 positions with all their moves (~40 min each on the 3060 Ti). Validation on all 60k: mae (plies), order of
+  sibling pairs, and among the winning moves of 24,027 won positions (>= 2 winning moves): share of fastest-win
+  choices / plies lost per move, against the policy's choice (highest prior) and the value head's.
+
+  | run | mae | order | fastest win | plies lost / move | 3 kings v 2 (185): fastest / lost |
+  |---|---|---|---|---|---|
+  | A plies (Huber) | 4.09 | 0.887 | 79.4 % | 1.13 | 78.4 % / 0.78 |
+  | B plies + rank 1 | 9.26 | 0.900 | 81.4 % | 1.06 | 83.8 % / 0.71 |
+  | C log(1 + plies) | 4.28 | 0.883 | 78.6 % | 1.24 | 78.9 % / 0.79 |
+  | D log + rank 1 | 6.56 | 0.899 | 81.0 % | 1.08 | 81.1 % / 0.78 |
+  | policy (highest prior) | | | 80.7 % | 1.16 | 77.3 % / 1.22 |
+  | value head (best value) | | | 49.2 % | 6.12 | |
+
+  The ranking loss improves the order (+1.3 points) and the choice, but at weight 1 it spoils the distances
+  (mae 4.1 -> 9.3); log target no better than plies. Against the policy alone the gain is small (81.4 vs 80.7 %,
+  1.06 vs 1.16 plies per move); in 3 kings v 2 larger (83.8 vs 77.3 %, 0.71 vs 1.22) on few positions.
+  Heads in `Networks/mlh_head/`, logs `exp_logs/mlh/`.
+
+## SwiGLU screen (owner, 2026-12-17: "We should try swiglu in training too")
+
+`arch8_swiglu` = the architecture protocol (8 x 256, Muon, 6,000 steps of 2,048, smolgen, flat value head CE x 1)
+with `--ffn swiglu` (hidden 672, 8.20M weights vs 8.26M); `--accum 2` (the first try ran out of the 4.8 GB cap at
+step 1; same update). Step 6,000 against the two GELU runs (seed 1 / seed 2):
+
+| | new.val value loss | 9+ | regret | top-1 | blunder | 2.5k labels | captures value / regret |
+|---|---|---|---|---|---|---|---|
+| GELU s1 | 0.007542 | 0.009476 | 16.22 | 0.8974 | 0.0641 | 0.008409 | 0.011432 / 8.45 |
+| GELU s2 | 0.007626 | 0.009590 | 16.25 | 0.8971 | 0.0642 | 0.008472 | 0.011664 / 8.63 |
+| SwiGLU | **0.007225** | **0.009098** | **15.48** | **0.8993** | **0.0623** | **0.008077** | **0.010698 / 8.25** |
+
+Value loss -4.2..-5.3 %, regret -4.6 % (seed noise 0.2 % / 1.1 %): better on every row. Training speed not
+comparable (accum 2: 4,151 vs 9,314 pos/s). Open: confirm at 8 x 512; own CUDA kernels have only the GELU layer;
+int8 accuracy of the gated middle activation.
+
+## Gated attention and categorical value head (switches, 2026-12-17)
+
+`train_transformer.py --attn-gate off|head|elem` (Lc0 BT6, Qwen's gated attention 2025): the attention output times
+sigmoid(linear(normed block input)) before the projection, one gate per channel (elem: dim x dim + dim weights per
+layer, +8 % at 8 x 512) or per head (head: dim x heads). `--value-bins N [--value-sigma 0.75]`: categorical value
+head, N logits over equal win-probability buckets on [0, 1], HL-Gauss loss (target = Gaussian of sigma bucket widths
+around the label's win probability, integrated over the buckets, renormalised; Imani & White 2018, Farebrother et
+al. 2024 "Stop Regressing"); value() returns the logit of the distribution's mean, so metrics and callers are
+unchanged. Both default off: same weights and outputs as before for the same seed (checked against the previous
+script). Not exported (export_transformer.py refuses; the own back end has neither). CPU checks: target mean =
+label probability (0 / 1 labels: 0.0068 / 0.9932, the outer bucket centres); 300-step tiny runs value loss 0.0275
+(plain CE) vs 0.0284 (101 buckets), policy CE 1.816 vs 1.785. Screens on the rented 5090 (8 x 256, SwiGLU base,
+train12m + cap4m cut): `s256_swiglu`, `s256_gate_head`, `s256_gate_elem`, `s256_bins101`, `s256_l12_ff256`
+(12 layers, SwiGLU hidden 256 = the weights of 12 x GELU 1.5x).
+
+## Rented 5090 screens (2026-12-17, logs exp_logs/arch5090/, nets Networks/arch5090/)
+
+Same protocol (6,000 steps of 2,048, Muon, smolgen, flat value head CE, train12m = the first 12.3M positions of the
+1B set, captures cut cap4m). Run-to-run caution: the same 8 x 256 SwiGLU run gave regret 15.48 locally and 15.73 here.
+
+| run | params | pos/s | value loss | 9+ | regret | top-1 | 2.5k labels | captures value / regret |
+|---|---|---|---|---|---|---|---|---|
+| 8x512 GELU | 27.25M | 18,696 | 0.007035 | 0.008898 | 15.08 | 0.9007 | 0.007856 | 0.01065 / 8.07 |
+| 8x512 SwiGLU | 26.99M | 18,529 | 0.007044 | 0.008899 | 15.08 | 0.9010 | 0.007895 | 0.01026 / 7.92 |
+| 8x512 categorical 101, value weight 0.25 | 27.26M | 18,716 | **0.006638** | **0.008418** | **15.01** | **0.9019** | **0.007548** | 0.01064 / 8.11 |
+| 8x512 gate per channel | 29.35M | 17,142 | 0.007036 | 0.008890 | 15.38 | 0.9007 | 0.007940 | 0.01066 / 8.19 |
+| 8x256 SwiGLU base | 8.20M | 41,423 | 0.007341 | 0.009250 | 15.73 | 0.8993 | 0.008216 | 0.01098 / 8.40 |
+| gate per head | | 39,136 | 0.007237 | 0.009111 | 15.76 | 0.8987 | 0.008125 | 0.01060 / 8.32 |
+| gate per channel | | 38,018 | 0.007135 | 0.008984 | 15.24 | 0.9004 | 0.008026 | 0.01044 / 7.99 |
+| categorical 101, weight 1 | | 41,123 | 0.006792 | 0.008618 | 16.93 | 0.8961 | 0.007644 | 0.00985 / 9.19 |
+| categorical 101, weight 0.5 | | | 0.006640 | 0.008424 | 16.00 | 0.8992 | 0.007540 | 0.00993 / 8.58 |
+| categorical 101, weight 0.25 | | 41,100 | 0.006834 | 0.008653 | 15.42 | 0.9005 | 0.007694 | 0.01039 / 8.33 |
+| plain head, weight 0.25 (control) | | 41,652 | 0.007865 | 0.009876 | 15.68 | 0.8988 | 0.008705 | 0.01299 / 8.38 |
+| 12 layers, SwiGLU hidden 256 | | 33,693 | 0.007250 | 0.009123 | 15.49 | 0.8994 | 0.008073 | 0.01049 / 8.15 |
+
+Conclusions: SwiGLU's local gain (8 x 256: -4.6 % regret) is gone at 8 x 512 -> stay with GELU. Gated attention: a
+gain at 256 per channel (with +6 % weights), none at 512 (regret worse, 8 % slower) -> dropped. 12 layers: small
+gain, 19 % slower -> no. **Categorical value head (101 buckets, value weight 0.25): value loss -5.6 % at 8 x 512
+(-3.9 % against the 2.5k labels), policy even or slightly better, same speed; the control shows the gain is the
+buckets', not the lower weight's** -> candidate for the 4B run (owner, 2026-12-17: engine support next). Value weight
+not tuned at 512 (0.25 was the best of 1 / 0.5 / 0.25 at 256).
+
+**Engine support for the categorical value head (2026-12-17):** `export_transformer.py` exports such nets
+(TorchScript / ONNX: softmax, mean win probability and its logit inside the module, in fp32; `.dht`: header field
+"value head" = 2 + 256 x N buckets, last value layer N x 128 + N biases). Own back end: TfWeights reads N (2..128),
+the C++ reference and the CUDA output phase compute softmax + mean + logit (one warp per position, up to 4 buckets
+per lane in registers). The value output (slot 12) keeps its meaning (a logit), so the search needs no change.
+Checks on the 5090 net `Networks/arch5090/arch512_bins101_vw025.pt` (exported as bins512.*): C++ reference vs
+PyTorch value max 0.00001; GPU vs reference 0.0023 at batches 1/5/16/37/64 (top move as before); engine
+`--policy_dump` (now ends with "v VALUE") on 140 positions vs PyTorch: own fp16 0.0022, own-only build 0.0022,
+TensorRT 0.0069, LibTorch (bf16) 0.028, int8 (export_q8.py works unchanged) 0.046. Speed of a batch of 16 equal to
+the plain net (1.47 vs 1.46 ms, machine loaded). Plain nets: same GPU outputs with the old and the new kernels,
+`.dht` byte-identical. Fixed on the way: the LibTorch back end failed for every smolgen net ("invalid dtype for
+bias"): the trace recorded `.to(q.dtype)` as fp32 while the engine runs the module in bf16; now `type_as`. Not
+done: the Windows DLL build (same sources; rebuild when a categorical net is embedded).
+
+**Full-board positions in the training (2026-12-17, owner: 10M for the 1B dress rehearsal = the 4B run's share):**
+`train_transformer.py --mix FILE [--mix-frac 0.01]` appends --mix-frac x batch rows of a second quiet POL1 file to
+every batch (own shuffling loader, the file repeated when used up; lead process only, like the captures; default
+off). 0.01 at batch 2,048 = 20 rows = 9.75M over a 1B pass, one use each. File:
+`TrainingData/fullboard/mix/full19_10m.samples` (+ `.dhz` for uploads; `make_mix.py` there): a seeded (20261217)
+random 25 % of the 39,565,372 labelled full-board positions (quiet + one bad move), 9,893,742, shuffled
+(`movegen pshuffle`); 19-24 pieces. Checked: the loader's rows are all 19+; a tiny CPU run with categorical head,
+captures and --mix ran through training and validation. For the 4B run: all 40M at the same --mix-frac.
+
+## Second round of 5090 screens: move graph, edge stream, SOAP, targets (2026-12-17/18)
+
+Same protocol as the first round (8 x 512, 6,000 steps of 2,048 on train12m, Muon lr 1e-3 cosine, smolgen, flat
+categorical value head 101 / weight 0.25, cap4m captures); new.val value loss / regret at step 6,000; logs
+`exp_logs/mg/5090/` (machine clock = UTC). Baselines on this instance: `arch512_bins101_vw025` (seed 1, earlier
+instance) 0.006638 / 15.01, `arch512_base_s2` (seed 2) 0.006653 / 14.92 (seed noise ~0.2 % value, ~0.6 % regret).
+
+| run | value | regret | top-1 | captures value / regret | pos/s |
+|---|---|---|---|---|---|
+| move graph, seed 1 / seed 2 | 0.006576 / 0.006597 | 15.05 / 15.22 | 90.16 / 90.11 % | 0.01025 / 0.01048 | 16.3k / 16.9k |
+| SwiGLU 256 + move graph (base 0.006834 / 15.42) | 0.006770 | 15.51 | | 0.01010 | |
+| **SOAP** | **0.006460** | **14.55** | 90.30 % | 0.01003 / 7.67 | 14.2k |
+| SOAP-Muon | 0.006441 | 14.76 | 90.25 % | 0.00981 / 7.76 | 14.0k |
+| label temperature 10 / 40 (training target only) | 0.006708 / 0.006595 | 15.23 / 14.95 | 90.17 / 90.07 % | | |
+| value weight 0.5 | 0.006529 | 15.42 | 90.05 % | | |
+| move-score head (`--move-value ce`) | 0.006532 | 14.89 | 90.23 % | | 17.2k |
+
+- **Move-graph attention bias** (`--move-graph`, 14 relation channels per square pair, mover's view, zero-init
+  Linear(14 -> heads) per layer added to smolgen's bias; channels checked against tf_probe.moves, 0 mismatches):
+  value -0.85 % on both seeds, regret +0.3 / +2.0 % -> not for the 4B run (switch kept).
+- **Edge stream** (Lc0 PR 2519 / TGT: a 16-wide state per square pair, attention bias per layer, node product,
+  triplet step, pair FFN, pair policy term): speed probe at 8 x 512, 1,000 steps each: 20,913 vs 9,740 pos/s (x0.47)
+  -> not run, code removed (owner: "not worth it for 2x the cost").
+- Label temperature, value weight 0.5, move-score head: no gain for the policy -> dropped (owner). Value residual
+  (`--value-residual`) and ReLU^2 (`--ffn relu2`) were built (training side only, export refuses them) and run after
+  the long comparison.
+- **SOAP / SOAP-Muon** (`train_transformer.py --optimizer soap|soap_muon`, class `SoapMuon`, block matrices only,
+  AdamW for the rest as with Muon). SOAP: both eigenbases (G G^T, G^T G, EMA 0.95), Adam (0.95, 0.95, eps 1e-8, bias
+  correction) in the rotated basis, bases refreshed every `--soap-freq` (10) steps by one QR power step with the
+  second moments permuted; checked: with the bases frozen at the identity it equals torch Adam (2e-7). SOAP-Muon
+  (nanogpt_optimizer.py of github.com/nikhilvyas/SOAP_Muon): basis on the smaller side, Adam there, Newton-Schulz,
+  elementwise sqrt, update scaled to RMS 0.2 (our Muon's matching) without the bias-correction factor.
+- **Long comparison** (18,000 steps on train37m = the first 36.9M positions of the 1B set, one pass, same recipe):
+
+  | step | Muon value / regret | SOAP value / regret |
+  |---|---|---|
+  | 6,000 | 0.007636 / 16.64 | 0.007222 / 16.69 |
+  | 12,000 | 0.005794 / 13.32 | 0.005619 / 12.94 |
+  | 18,000 | 0.005214 / 12.22 | **0.005068 / 11.92** (-2.8 % / -2.4 %) |
+
+  At 18,000: 2.5k labels 0.006248 -> 0.006072, 50k labels 0.008622 -> 0.008400 (-2.6 %), top-1 91.21 -> 91.29 %,
+  captures 0.00772 / 6.33 -> 0.00711 / 6.08; speed 16,972 -> 13,877 pos/s (-18 %, peak memory 10.7 -> 11.6 GB).
+  The gain did not shrink from 12M to 37M positions. **Owner (2026-12-18): SOAP is the default optimizer**
+  (`--optimizer soap`). Further long runs: value residual (6k screen) 0.006570 / 15.18 and ReLU^2 (stopped at step
+  ~4,500, level or behind the baseline) dropped; lr 2e-3 with bases every 20 steps stopped by the owner at step
+  ~2,500 (0.010987 / 24.05 at step 2,000 vs 0.010176 / 22.10: behind, as 2e-3 was with Muon); lr stays 1e-3.
+  **Bases every 20 steps** (`long_soap_f20`, lr 1e-3, otherwise = long_soap), at 18,000: value 0.005065 (0.005068),
+  regret 11.76 (11.92), 2.5k labels 0.006057 (0.006072), 50k labels 0.008427 (0.008400), captures 0.00716 / 6.04
+  (0.00711 / 6.08), 15,243 pos/s (13,877; Muon 16,972) -> **`--soap-freq` default 20** (2026-12-18). The owner's
+  rehearsal plan (2026-12-18): 2 passes over the first 1B relabelled positions (~$22-25).
+
+## Slim weights for the MCTS / policy DLLs (2026-12-18)
+
+`Training/scripts/slim_dht.py NAME.dht OUT.dht` leaves out the fp16 values of the four big products per block (header
+field 12 + 256); such a file works only with its NAME.q8 and int8 products (loader, GPU set-up and PolicyNet refuse
+it otherwise; the GPU buffers of those products are zero-filled, the int8 path never reads them; the CPU reference
+uses the int8 operands; CMake refuses a slim net with DH_MCTS_INT8=OFF). tf8x512_final: 54.5 MB -> 4.2 MB + 25.7 MB
+q8. Checked: policy dump of 500 positions bit-identical slim vs full (both int8); refused with --q8 0; both DLLs
+pass the self-check in the harness ("int8 products exact"). `DarkHorse-MCTS-0.1.dll` 82.6 -> 32.4 MB,
+`DarkHorse-Policy-0.1.dll` (now int8) 56.9 -> 32.4 MB, copied to C:\Users\leagu\DarkHorse (the CheckerBoard engines
+folder under Program Files needs administrator rights: the owner copies them). Pure-policy match int8 (slim) vs
+fp16, 4,004 games, mixed_40_100, TB adjudication: **+2.3 +- 3.1** (W-L-D 1145-1118-1741). Further compression of the
+weights: zstd / xz -13 % (the int8 bytes have 7.06 bits of entropy) -> not done (owner agreed).
+
+## Policy labels: 1B set vs the relabelling (2026-12-18)
+
+Owner's question: how much better are the relabelling's child-move labels than the 1B set's? The first 40,000 records
+of new.val with >= 2 moves (1B set: November engine, no database), relabelled with the run's settings (2.5k per move,
+`--label_finish 300 --children_no_root`, 9-piece database, relabel4b/bin engine) and with deep labels (20x = 50k
+nodes per move, `--label_finish 300`, same database); relabelling paused 8 min. Files:
+`experiments/2026-12-18/polcheck/` (polcheck.py, run.sh, report.txt). Against the deep labels (root mse = position
+value; regret / top-1 / blunder of the label's best move, soft KL at T=20):
+
+| band (positions) | move mse e-3 old -> new | regret old -> new | top-1 | soft KL | root mse e-3 |
+|---|---|---|---|---|---|
+| 10+ pieces (24,551) | 4.76 -> 2.69 (-43 %) | 6.23 -> 3.72 (-40 %) | 94.7 -> 96.1 % | 0.745 -> 0.468 | 7.57 -> 3.69 |
+| 10-12 (13,879) | 4.12 -> 2.03 | 4.36 -> 2.48 | 96.4 -> 97.5 % | 0.645 -> 0.381 | 6.26 -> 2.74 |
+| 13-16 (8,072) | 5.17 -> 3.22 | 7.72 -> 4.79 | 93.4 -> 95.1 % | 0.858 -> 0.568 | 8.70 -> 4.54 |
+| 17-18 (1,900) | 6.55 -> 4.43 | 11.65 -> 5.99 | 90.2 -> 92.6 % | 0.835 -> 0.578 | 10.09 -> 6.12 |
+| 19+ (700) | 7.81 -> 4.94 | 11.35 -> 9.91 (+-1.9) | 87.8 -> 90.3 % | 1.165 -> 0.739 | 13.60 -> 6.18 |
+| <= 9 (15,449, database) | 1.85 -> 0.005 | 0.90 -> 0.02 | 99.8 -> 100 % | 0.296 -> 0.002 | 2.80 -> 0.002 |
+
+The reference is today's engine (as the new labels): flatters them somewhat (the database band is exact). The 4B
+relabelling's policy labels are ~40 % closer to deep labels than the 1B set's on 10+ pieces, about as much as the
+value labels gained (-34 % in the November-vs-today value comparison, root mse here -51 %).
+
+## Local screens: QK-Norm, board mixing, Softpick (2026-12-18)
+
+After a web search for new ideas (Chessformer's "Geometric Attention Bias" = our smolgen; "Most Transformer
+Modifications Still Do Not Transfer at 1-3B": QK-Norm / Softpick / HybridNorm / sandwich norm / ReLU^2 positive,
+hyper-connections / sigmoid attention / LayerScale / differential attention negative; Canon layers): three switches
+in `train_transformer.py` (training side only, export refuses them; default net bit-identical, checked on the CPU):
+`--qk-norm` (RMSNorm of queries and keys per head, one gain per head channel shared by the heads),
+`--canon a|c|ac` (BoardMix: x + w0 x + sum_d w_d x[diagonal neighbour d], zero start = identity, before the attention
+(a) / the feed-forward layer (c); weights one flat vector -> AdamW), `--softpick` (relu(e^s - 1) / sum |e^s - 1|,
+fp32, unfused attention). Local screens 8 x 256, SOAP, 6,000 steps of 2,048 on 12.3M positions of train37m, full
+capture file, accum 4 (`exp_logs/mg/local_screens_qk.sh`, logs `s256_*.log`): baseline 0.007030 / 15.96 (2.5k labels
+0.007908, 50k 0.010426), **QK-Norm 0.007034 / 15.97** (2.5k 0.007901, 50k 0.010367), training 6 % slower (5,771 vs
+6,158 pos/s). **Owner (2026-12-18): QK-Norm goes into the recipe (rehearsal and 4B run) although level: "having the 4B
+run blow up is just too costly"** (stability insurance). Engine support (MCTS kernels, CPU reference, int8, export,
+DLL) needed before a QK-Norm net can play.
+- **5090 screens (8 x 512, same day evening; base = SOAP bases every 20 steps + categorical 101 / 0.25 + QK-Norm,
+  6,000 steps on the first 12.3M of train37m, PyTorch 2.14; logs `exp_logs/mg/5090/r512_*`):** base 0.006528 / 15.03
+  (2.5k 0.007422, 50k 0.009916, captures 0.01051 / 8.00, 13,254 pos/s). Board mixing a + c: -0.7 % / -1.6 % (50k -0.9 %,
+  captures -2.4 % / -1.9 %), -15 % speed; a only: -0.6 % / -0.2 %, -9 %; **c only (before the FFN): -1.1 % / -1.6 %
+  (2.5k -0.9 %, 50k -1.1 %, captures -2.6 % / -0.2 %), -5 % speed, ahead from step 3,000 on**; Softpick +1.4 % / +0.8 %
+  (behind from step 2,000; at 8 x 256 it had gained) -> dropped. The faster board-mixing formulations (shifts on the
+  8 x 4 grid without lookups; per-channel 32 x 32 matrices) are exact but not faster: the cost is the extra memory
+  pass, a fused LayerNorm + mixing kernel would remove most of it. **Owner (2026-12-18): board mixing before the FFN
+  (`--canon c`) goes into the recipe** (combined test, rehearsal, 4B run). The MCTS engine needs it (and QK-Norm)
+  before the rehearsal net can play. The slower start of the base comes from refreshing the bases every 20 steps
+  (control with every 10: value 0.0143 instead of 0.0183 at step 1,000).
+- **QK-Norm dropped again (owner, 2026-12-18 evening).** Controls on the same 5090 (8 x 512, SOAP bases every 10
+  steps, otherwise the screen base): with QK-Norm 0.006561 / 15.04 (2.5k 0.007475, 50k 0.009932, captures 0.01067 /
+  7.98), **without 0.006376 / 14.69** (2.5k 0.007310, 50k 0.009797, captures 0.01017 / 7.97): QK-Norm costs -2.8 %
+  value / -2.3 % regret at 8 x 512 (level at 8 x 256), ahead at every checkpoint without it; no speed difference
+  (12,910 vs 12,944 pos/s; the machine with PyTorch 2.14 is slower than the earlier one for all runs). Bases every
+  20 steps: level at the end (0.006528 / 15.03 with QK-Norm vs 0.006561 / 15.04 every 10), only the start is slower:
+  stays the default. The new recipe = SOAP (bases every 20) + categorical head 101 / 0.25 + board mixing before the
+  FFN (`--canon c`), no QK-Norm.
+
+## Idea for the MCTS engine: the categorical value head's spread as uncertainty (owner, 2026-12-18)
+
+To try after the rehearsal net plays (not before). The categorical value head (`--value-bins 101`) outputs a
+distribution over the win probability, not one number; its spread (standard deviation, or entropy) is a measure
+of how sure the net is about a position, available at no cost (no extra head, no training change).
+Use in the search, after KataGo's "uncertainty-weighted MCTS playouts" (KataGoMethods.md): a leaf's value enters
+its ancestors' averages with a weight that falls with its uncertainty (KataGo: roughly 1 / predicted squared
+error, capped), so confident evaluations count more and the search spends visits where the net is unsure. Possible
+second use: scale cPUCT by the node's value spread (KataGo's dynamic variance-scaled cPUCT). KataGo's figures are for
+both together: v1.9.0 "about 75 Elo stronger" than the previous release, "about 50" against a tuned previous cPUCT,
+"about 25" from tuning a constant cPUCT on the latest nets.
+Difference to KataGo: KataGo trains a separate head on its own short-term squared error (against later MCTS values,
+stop-gradient); our spread comes from the HL-Gauss target (fixed sigma 0.75 buckets) plus the net's doubt about the
+label, so whether it tracks the real error must be checked first. Offline check (cheap): on the label-check
+positions, correlation of the spread with |net value - 50k label| and with |net - 2.5k label|, by piece band; the
+NNUE error study (2026-12-09) found the error predictable overall (R^2 0.42-0.49), mostly from simple features, and
+weakly within |eval| < 100: compare the spread against those proxies. Then the engine switch (default off) and
+matches at equal evaluations. If the spread is weak, a small error head on the frozen trunk (as the moves-left head)
+is the KataGo route.
+- **Combined test (owner, 2026-12-18 evening; 5090, 8 x 512, 18,000 steps on train37m, same seed and schedule;
+  logs `exp_logs/mg/5090/comb_*`).** Old recipe (tf8x512_final: Muon, flat scalar value head CE x 1) against the new
+  (SOAP bases every 20, categorical 101 / 0.25, board mixing before the FFN); long_soap_f20 (earlier instance, same
+  recipe without board mixing) beside it:
+
+  | after 18,000 steps | old recipe | new recipe | new vs old | long_soap_f20 | new vs f20 |
+  |---|---|---|---|---|---|
+  | value (new.val) | 0.005601 | **0.005007** | -10.6 % | 0.005065 | -1.1 % |
+  | regret | 12.22 | **11.68** | -4.4 % | 11.76 | -0.7 % |
+  | top-1 | 91.11 % | 91.37 % | | 91.31 % | |
+  | 2.5k labels | 0.006549 | 0.006049 | -7.6 % | 0.006057 | -0.1 % |
+  | 50k labels | 0.008951 | 0.008444 | -5.7 % | 0.008427 | +0.2 % |
+  | captures value / regret | 0.007882 / 6.28 | 0.007134 / 5.87 | -9.5 % / -6.5 % | 0.007155 / 6.04 | -0.3 % / -2.8 % |
+  | pos/s | 15,725 | 13,113 | -17 % | 15,243 (other machine) | |
+
+  The gains of SOAP and the categorical head stack (Muon + categorical alone: value -6.9 %, regret level; SOAP on top:
+  -9.6 % / -3.8 %). Board mixing over the full run: value -1.1 % on new.val, regret -0.7 % (seed noise ~0.5 %),
+  label-check sets level, capture regret -2.8 %; in the 6,000-step screen -1.1 % / -1.6 % for -5 % speed.
+  The value-label difference (50k minus 2.5k loss, ~0.0024) is the same for all three: the gain is all in imitating
+  the labels better.
+- **Auxiliary soft policy head (KataGo, owner, 2026-12-18 evening): dropped, code removed.** Switch `--soft-policy
+  T,W` = a second from-to head trained on the policy target to the power 1/T (softmax(score / (T x 20))) with weight W;
+  6,000-step screens on the 5090 against the new recipe (`s512_recipe`: 0.006486 / 14.76; logs `exp_logs/mg/5090b/`):
+  KataGo's T 4, W 8 at steps 1,000 / 2,000 / 3,000: value +7.0 / +18.5 / +14.8 %, regret -2.4 / +3.3 / +2.4 %; T 2, W 1:
+  value +7.8 / +3.5 %, regret -1.1 / +3.1 % (both stopped by the owner). Likely why: our targets are already soft
+  (scores at T 20 from a search of every move), KataGo's are sharp visit counts; flattening ours further adds
+  little information and takes capacity from the value head. Patch kept in the session scratchpad only.
+- **Grill (Lc0 Discord, 2026-12-17):** never identified (the linked PR does not mention it) and not tested. Best
+  guess: Grill et al. 2020, "Monte-Carlo Tree Search as Regularized Policy Optimization" (policy target
+  lambda prior(a) / (alpha - Q(a)) from the search values instead of visit counts).
+- **Batch size (owner, 2026-12-18 late; question: several GPUs = larger batch):** new recipe at equal positions
+  (12.3M) against `s512_recipe` (batch 2,048, lr 1e-3: 0.006486 / 14.76): batch 4,096, lr 1.414e-3 (3,000 steps):
+  **0.006737 / 15.31 (+3.9 % / +3.7 %)**, gap closing over the run (regret +11.3, +8.7, +6.3, +4.7, +3.3, +3.7 % at
+  2 / 4 / 6 / 8 / 10 / 12M positions), throughput only +4 % (15,027 vs 14,417 pos/s; 24 GB peak). Batch 8,192 (2 x 4,096
+  accumulated) stopped at the start. Short runs overstate the cost of a large batch (fewer steps, critical batch size
+  grows as the loss falls); not measured on a long run. **Owner: training stays on single GPUs, batch 2,048.**
+- **Rehearsal smoke test (5090, 2026-12-18 late; log `exp_logs/mg/5090b/smoke_reh.log`):** the rehearsal's options on
+  a 2-layer net over two relabelled chunks (data.c1/c2.dhz, 20M positions): packed chunks unpacked one ahead with
+  movegen (31 s / 98 s, ready long before needed; a chunk lasts ~12 min at 8 x 512), chunk boundary crossed, `--mix`
+  (new.val as a stand-in, 20 rows per batch), `--avg` (EMA and SWA validated on every set; ema.pt / swa.pt / last.pt
+  written). End of a cosine run: trained weights best (0.008976 / 20.92; EMA 0.009021 / 21.00, SWA from step 4,880
+  0.009214 / 21.29); EMA led by ~5 % mid-run. **To fix before the rehearsal:** at the end of the last pass the reader
+  unpacks chunk 1 again for a pass that never comes (213 s of an idle GPU). **Speed of the small net:** the 2-layer net ran at
+  17.4-18.3k pos/s with the GPU at 27 % and ~18.6 cores busy (train37m directly: 18.9-19.9k). Not the data path:
+  measured alone (2026-12-19, local, relabelling paused) the quiet loader gives 1,383 batches of 2,048 per s
+  (2.8M pos/s; 3.1 ms CPU per batch), the capture batches 1,035 per s (10.2 ms CPU each, own thread), the mix loader
+  1,651 per s, i.e. < 3 ms per step against ~107 ms per step of the small net. The ~75 ms per step that the GPU
+  waits for is the main thread's own work per step (Python + kernel launches of the step, the expansion of the
+  compact batches, SOAP's per-matrix updates; ~18 busy cores are mostly PyTorch's CPU threads), which overlaps
+  with the GPU's work in the 8 x 512 (~120-150 ms per step, GPU at 97 % in every screen). Margin for the 8 x 512:
+  ~1.5x; a machine with a much slower CPU could make it the limit: check GPU use in the first minutes.
+
+## Rehearsal: scripts (2026-12-19)
+
+`scripts/rehearsal/`: `upload_rehearsal.sh PORT HOST` (at home: code, the Python packages the image lacks copied
+from the home venv, the loader wheel, movegen, the data except the chunks, all md5-checked), `push_chunks.sh PORT HOST
+[LAST=100]` (at home: rsyncs relabel4b/out/data.c1..100.dhz every 10 min until all are there; rsync renames complete
+files, so --chunk-wait only sees whole chunks), `run_rehearsal.sh` (on the machine, in tmux): the recipe (8 x 512,
+smolgen, categorical 101 / 0.25, board mixing before the FFN, SOAP every 20 steps, lr 1e-3 cosine over both passes,
+warmup 2 %, batch 2,048, --avg, max-autotune; env COMPILE=default if that fails), chunks 1-100 with --chunk-wait and
+--chunk-reshuffle (new random order in pass 2), full19_10m at 1 %, cap.train at 5.9 %, validation every 2,400 steps;
+four parts through spot_train.sh (each resumes by itself): pass 1 (--stop-after one pass) -> pass1.pt snapshot -> decay
+branch `reh8x512_p1decay` from it (wsd, linear from the cosine's rate at that step to 1 % over 24,400 steps = 5 % of a
+pass, on pass-2 data) -> pass 2 of the main run. Tested end to end on four tiny chunks (two packed) with a tiny net on
+the CPU: pass 1 in file order, pass 2 in another order, the branch and pass 2 resume in the right chunk, learning rate
+continuous at the branch point (5.32e-4 at the last step of pass 1, 5.14e-4 at the branch's first) and at 1 % at the
+ends; finished parts are skipped on a restart.
+Chunk reader fixes (Experimental.ChunkedPolicyDataSet): `limit(batches)` (set by the trainer to its last step) = no
+chunk unpacked past the end; the few batches the trainer asks for past its last step come from the chunk already
+open (a first version that blocked there hung the run at the end of pass 1, caught by the test); `--chunk-reshuffle`.
+
+## Fused LayerNorm + board mixing (2026-12-19)
+
+`Training/fused_mix.py`: LayerNorm + BoardMix (`--canon`) as one Triton op (torch.library triton_op with its autograd
+formula, so torch.compile keeps it in the compiled step, also under max-autotune / CUDA graphs: no graph break). One
+forward kernel (statistics, then the normalised neighbours computed in place: the normalised tensor never goes through
+memory on its own) and one backward kernel (4 positions per program, two passes per position: LayerNorm row sums,
+then dh and the weight-gradient partial sums). Used automatically on the GPU when `--canon` is on; `--no-fused-mix` =
+the plain PyTorch steps; the run's header line says "board mixing c (fused)". Neighbour tables are non-persistent
+module buffers (checkpoints unchanged). Checks: output and all gradients vs the PyTorch formulation within fp32
+rounding (~2e-7 relative); whole 4-layer model (canon ac) output 7e-7, gradients <= 4e-5 relative; a compiled
+max-autotune training run on chunks works. Speed (3060 Ti, partly busy): the op alone at batch 2,048 forward +
+backward ~4.3-5.5 ms against ~9-10 ms for the compiled PyTorch steps (per layer); in a training step at batch 512
+(8 x 512) the mixing cost fell from +8.7 % to +5.2 % against no mixing. Expected on the 5090: the measured +5 % of
+board mixing to roughly +2-3 %.
+
+## To check in the rehearsal: proven database scores in the policy targets (owner, 2026-12-19)
+
+The relabelled data scores proven database results as +-10,2xx (the 9-piece database in every 2.5k search proves
+wins / losses even from 10-16 pieces): 33 % of the positions have such a best move (1B set: 1.5 %), 38 % of all
+move scores are such values (relabel4b val vs new.val; by band, positions with any such score: <= 9 pieces 95 %,
+10-12 80 %, 13-16 38 %, 17+ 7 %). The NNUE policy net trained on this data (pft_r740f19, and a 128-output control
+without captures alike) was clearly worse in its first choice than the old run at the same epoch (deep-label regret
+32.0-32.5 vs 27.2 after epoch 1) while its CE was better: the soft target softmax(score / 20) separates moves by
+database details the net cannot see. Test running: `train_policy.py --score-clamp 500` (NNUE trainer only).
+**Owner: check the rehearsal transformer for the same pattern** (its first evaluations against the deep sets
+`TrainingData/polcheck/deep40k.pol1` / `deep40k_rv.pol1`: CE better but regret / top-1 worse than expected); a clamp
+of its targets would be a separate decision (owner).
+
+**Result (2026-12-19 afternoon): the clamp helps the transformer too; default now.** Two screens with the rehearsal
+recipe at 8 x 256 (SOAP, categorical value head, board mixing c), 20M relabelled positions (chunks 1-2), batch 1,024,
+judged on deep40k (50k-node labels), only difference the policy target: unclamped vs `--policy-clamp 500`. Regret
+28.40 / 22.97 / 20.21 / 18.35 / **17.85** vs 26.67 / 21.03 / 19.05 / 16.87 / **16.31** at steps 4k / 8k / 12k / 16k /
+end (-8.6 % at the end); top-1 (+-10) 93.47 % vs 93.75 %, blunder 4.67 % vs 4.40 %, value loss 0.011035 vs 0.010970
+(equal). Policy CE on deep40k is higher with the clamp (1.405 vs 1.532): the validation targets keep the +-10,000 gaps.
+The database results are scored 10000 - ply + (300 - MLH estimate) (GameLogic.cpp, also with --no_mlh in the search's
+database cutoff): the order among proven wins is the MLH net's guess, and the size of the gap is arbitrary (owner: chosen
+only to exceed any eval). **Owner: the clamp is the default** (`train_transformer.py --policy-clamp 500`, NNUE
+`train_policy.py --score-clamp 500`; 0 = off); the rehearsal script passes it explicitly. Not tested: proven results at
+one fixed value without the MLH part.
+Reference for the rehearsal (2026-12-19): the old final 8 x 512 (`Networks/tf8x512_vs_1b_snap/step487535.pt`, one pass
+over the 1B set, November labels) on the deep sets (scratchpad tf_deep_eval.py = make_loader + evaluate): deep40k
+regret 8.35, top-1 (+-10) 95.8 %, blunder 2.5 %, policy CE 1.440, value loss 0.00762 (9+ 0.00930); deep40k_rv regret
+7.69, top-1 95.6 %, blunder 2.6 %, value loss 0.00694. Embedded NNUE policy net: deep40k 25.09 / rv 23.52.
+
+**Rehearsal schedule: WSD, open-ended, 3 passes (owner, 2026-12-19 evening).** Replaces "cosine over 2 passes": the
+main run warms up over 6 % of a pass and stays at lr 1e-3; after pass 3 one decay branch (`reh8x512_b3`, linear to
+1 % over 15 % of the steps so far = 0.45 passes, ~9 h) gives the finished net. Owner: no branches after every pass
+(too costly); the point is the option to train on later: `BRANCH_AT=5 run_rehearsal.sh` continues the main run from
+pass 3 to 5 and decays a new branch. SWA off (`--swa-start 1.0`, no fixed end), EMA kept. Tested on tiny data (CPU):
+main to pass 3 -> branch b3 from step 132; extension BRANCH_AT=5 resumed the main run at step 132 in the right chunk,
+branch b5 from step 220. Start planned for Sunday 2026-12-20 morning (chunk 100 ~Sunday night at full relabelling
+speed). Why WSD: cosine was 1-2 % better in the 18k-step 5090 test, but WSD lets the owner decide on more passes
+later instead of paying for them upfront; long-run literature (Haegele et al. 2024) finds the gap closes.
+Local passes test (8 x 256, rehearsal recipe, policy clamp, same 20M positions = chunks 1-2, deep40k): 3 passes
+(cosine) regret 14.95 / top-1 94.14 % / blunder 4.06 % / value loss 0.00991 against 1 pass 16.31 / 93.75 % / 4.40 % /
+0.01097 (-8.3 % regret, -9.6 % value loss), no sign of overfitting at 2.4 positions per weight per pass. The planned
+1/2/4/8-pass WSD branch experiment and the 60M fresh-data comparison were cancelled (owner: CPU for the relabelling).
+
+## Board mixing in the MCTS engine (2026-12-19)
+
+The rehearsal net trains with `--canon c` (board mixing after each block's second layer norm, before the
+feed-forward layer: y + w0 y + sum_d w_d y[diagonal neighbour d], weights [5, dim]); the engine now runs such nets:
+- Format: `.dht` header word 1 = 1 + 256 (old engines refuse the file), the mixing weights [5, dim] (fp16) follow
+  each block's n2.bias. `export_transformer.py` writes them (TorchScript / ONNX: neighbours as a 0 / 1 matrix
+  product, because LibTorch's `module.to(bf16)` also converts an index buffer); `--canon a`, `--qk-norm`,
+  `--softpick` are still refused. `slim_dht.py` keeps the mixing weights. `export_q8.py` needed no change (its FF1
+  site sees the mixed input).
+- Engine: TfWeights reads the weights (`mix_ffn`), TfRef mixes after the norm, CUDA: op type OP_LN_MIX (one
+  position per block, the 32 norms in shared memory in fp32 up to dim 768, wider rows recompute the neighbours'
+  norms in the warp); float and int8 paths.
+- Checks (test net `tfc_c500`, 8 x 256): C++ reference vs PyTorch max logit difference 0.00001 (512 positions,
+  0 top moves differ); GPU vs reference 0.013 (fp16 level, batches 1 / 5 / 16 / 37 / 64 identical); int8: C++ vs
+  PyTorch's int8 simulation differs in 14 of 256 top moves, as for the old 8 x 512; LibTorch, TensorRT and own back
+  end agree (30 / 30 top moves). 8 x 512 with random mixing weights: GPU vs reference 0.024, 0 of 256.
+- Cost (8 x 512, int8, 3060 Ti): +60 us per batch of 16 (+5.5 %), +20 us at 64 (+0.5 %); nets without mixing
+  unchanged. Pitfall: the first shared-memory version kept the norm weights in registers (~100 per thread); with it
+  in the kernel's call graph ptxas spilled in phase_gemm / phase_gemm_q and EVERY evaluation got ~15-17 % slower,
+  also for nets without mixing (`ptxas -v` on the PTX shows the spills: phase_gemm 0 -> 748 bytes spill loads).
+  Check new phases that way (ptxas is in the venv: nvidia/cuda_nvcc/bin/ptxas).
+- CheckerBoard DLL: same code; needs only a rebuild with the new net's .dht.

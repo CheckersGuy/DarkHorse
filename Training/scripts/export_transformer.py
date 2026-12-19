@@ -54,15 +54,36 @@ class InferBlock(nn.Module):
         self.smol = getattr(b, "smol", None)   # --smolgen
         self.heads = heads
         self.dim = b.proj.out_features
+        # --canon c (board mixing before the feed-forward layer): y + w0 y + sum_d w_d y[neighbour d], weights [5, dim]
+        mc = getattr(b, "mix_c", None)
+        self.mix_w = None if mc is None else nn.Parameter(mc.w.detach().clone().view(5, -1), requires_grad=False)
+        if mc is not None:
+            # the neighbours as a 0 / 1 matrix [4 * 32, 32] (row 32 d + t: the d-neighbour of t; none: a zero row),
+            # not as an index: LibTorch's module.to(bf16) converts every tensor of the module, integers too
+            sel = torch.zeros(4 * 32, 33)
+            sel[torch.arange(4 * 32), mc.nb.t().reshape(-1)] = 1.0
+            self.register_buffer("mix_sel", sel[:, :32].contiguous(), persistent=False)
+
+    def board_mix(self, y):
+        # the same as train_transformer.BoardMix, written for tracing and ONNX (fixed sizes except the batch); the
+        # product with the 0 / 1 matrix picks single values (exact in every precision)
+        w = self.mix_w.type_as(y)
+        nb = torch.matmul(self.mix_sel.type_as(y), y).view(-1, 4, 32, self.dim)   # [B, 4, 32, D]
+        return y + y * w[0] + (nb * w[1:].view(1, 4, 1, self.dim)).sum(1)
 
     def forward(self, h, smol_shared=None):
         # fixed sizes except the batch (-1): the trace then works for every batch size
         x = self.n1(h)
         q, k, v = self.qkv(x).view(-1, 32, 3, self.heads, self.dim // self.heads).permute(2, 0, 3, 1, 4).unbind(0)
-        bias = self.smol(x, smol_shared).to(q.dtype) if self.smol is not None else None
+        # type_as, not .to(q.dtype): a trace records the dtype as a constant (fp32), and the engine runs the module
+        # in bf16 (LibTorch back end)
+        bias = self.smol(x, smol_shared).type_as(q) if self.smol is not None else None
         a = F.scaled_dot_product_attention(q, k, v, attn_mask=bias).transpose(1, 2).reshape(-1, 32, self.dim)
         h = h + self.proj(a)
-        return h + self.ff(self.n2(h))
+        y = self.n2(h)
+        if self.mix_w is not None:
+            y = self.board_mix(y)
+        return h + self.ff(y)
 
 
 class InferPolicy(nn.Module):
@@ -70,6 +91,14 @@ class InferPolicy(nn.Module):
         super().__init__()
         assert m.head == "ft", "the MCTS engine needs the from-to head (captures)"
         assert not getattr(m, "board_embed", 0), "nets with --board-embed are not exported yet (training-side experiment)"
+        assert getattr(m.blocks[0], "gate", None) is None, \
+            "nets with --attn-gate are not exported (training-side experiment)"
+        assert getattr(m, "mg", None) is None, "nets with --move-graph are not exported yet (training-side experiment)"
+        assert not getattr(m, "value_residual", False), "nets with --value-residual are not exported (training-side experiment)"
+        b0 = m.blocks[0]
+        assert getattr(b0, "qn", None) is None and getattr(b0, "mix_a", None) is None \
+            and not getattr(b0, "softpick", False), \
+            "nets with --qk-norm / --canon a / --softpick are not exported (training-side experiment; --canon c is)"
         self.tok, self.sq, self.norm, self.pq, self.pk = m.tok, m.sq, m.norm, m.pq, m.pk
         self.pe = m.pe if getattr(m, "pe", None) is not None else nn.Identity()   # --pol-embed (Lc0's policy embedding)
         self.blocks = nn.ModuleList(InferBlock(b, heads) for b in m.blocks)
@@ -78,6 +107,9 @@ class InferPolicy(nn.Module):
         self.product_head = product_head
         self.val = getattr(m, "val", None)   # value head (None: policy only)
         self.value_flat = getattr(m, "value_head", "mean") == "flat"
+        # categorical value head (--value-bins): the value output is the logit of the buckets' mean win probability
+        self.value_bins = int(getattr(m, "value_bins", 0) or 0)
+
 
     def forward(self, t):
         h = self.tok(t) + self.sq
@@ -92,7 +124,13 @@ class InferPolicy(nn.Module):
             pol = (q.unsqueeze(2) * k.unsqueeze(1)).sum(-1)
         pol = pol.reshape(-1, 1024) * self.scale
         if self.val is not None:
-            v = self.val(hn if self.value_flat else hn.mean(1)).reshape(-1, 1).to(pol.dtype)
+            z = self.val(hn if self.value_flat else hn.mean(1))
+            if self.value_bins:   # in fp32 also in an fp16 export (TensorRT): softmax, mean, logit
+                zf = z.float()   # bucket centres (i + 0.5) / N built from z: a traced constant would stay on the CPU
+                cent = (torch.ones_like(zf).cumsum(-1) - 0.5) / self.value_bins
+                pr = (torch.softmax(zf, -1) * cent).sum(-1).clamp(1e-6, 1 - 1e-6)
+                z = torch.log(pr) - torch.log1p(-pr)
+            v = z.reshape(-1, 1).type_as(pol)
             pol = torch.cat([pol[:, :VALUE_SLOT], v, pol[:, VALUE_SLOT + 1:]], 1)
         return pol.float()
 
@@ -116,8 +154,10 @@ def dht_tensors(m):
     """the net's tensors in the file's order (TfWeights.cpp reads them in the same order)"""
     out = [m.tok.weight, m.sq]
     for b in m.blocks:
-        out += [b.n1.weight, b.n1.bias, b.qkv.weight, b.qkv.bias, b.proj.weight, b.proj.bias, b.n2.weight, b.n2.bias,
-                b.ff[0].weight, b.ff[0].bias, b.ff[2].weight, b.ff[2].bias]
+        out += [b.n1.weight, b.n1.bias, b.qkv.weight, b.qkv.bias, b.proj.weight, b.proj.bias, b.n2.weight, b.n2.bias]
+        if getattr(b, "mix_c", None) is not None:   # board mixing before the feed-forward layer: [5, dim]
+            out.append(b.mix_c.w)
+        out += [b.ff[0].weight, b.ff[0].bias, b.ff[2].weight, b.ff[2].bias]
         if b.smol is not None:
             s = b.smol
             out += [s.compress.weight, s.hidden.weight, s.hidden.bias, s.ln1.weight, s.ln1.bias, s.gen_from.weight,
@@ -130,6 +170,7 @@ def dht_tensors(m):
     out += [m.pq.weight, m.pq.bias, m.pk.weight, m.pk.bias]
     if m.val is not None:
         out += [p for p in m.val.parameters()]   # flat: 32 x d, 128 x 1024, 1 x 128; mean: 128 x d, 1 x 128
+        # (categorical value head: the last layer is N x 128 and N biases)
     return out
 
 
@@ -141,12 +182,17 @@ def dht_checksum(payload):
 
 
 def write_dht(m, a, out, fp16=True):
-    """OUT.dht: 16 little-endian uint32 (magic, version 1, layers, dim, heads, ff factor, policy head dim, smolgen
-    channels (0 = no smolgen) / hidden / gen, value head (0 none, 1 mean, 2 flat), policy embedding (0 = none),
+    """OUT.dht: 16 little-endian uint32 (magic, version 1 (+ 256: board mixing before the feed-forward layer,
+    --canon c; its weights [5, dim] follow each block's second layer norm), layers, dim, heads, ff factor, policy head dim, smolgen
+    channels (0 = no smolgen) / hidden / gen, value head (0 none, 1 mean, 2 flat; + 256 x N for a categorical head
+    with N buckets), policy embedding (0 = none),
     dtype (0 fp32, 1 fp16), value output slot, tokens, token kinds), the tensors of dht_tensors row-major in that
     dtype, a uint64 checksum (dht_checksum of everything before it). fp16 is what the back end computes with."""
     ffh = a.get("ff_hidden", 0)     # header: a factor <= 16, or the hidden width itself (a multiple of 64)
-    if a.get("ffn", "gelu") != "gelu" or a.get("board_embed", 0) or (ffh and (ffh % 64 or ffh <= 16)):
+    if a.get("ffn", "gelu") != "gelu" or a.get("board_embed", 0) or a.get("attn_gate", "off") != "off" \
+            or a.get("move_graph", False) or a.get("value_residual", False) \
+            or a.get("qk_norm", False) or a.get("canon", "") not in ("", "c") or a.get("softpick", False) \
+            or (a.get("value_bins", 0) and m.value_head != "flat") or (ffh and (ffh % 64 or ffh <= 16)):
         print(f"no {out}: the engine's own back end knows only the token + square embedding and the plain GELU "
               f"feed-forward layer (4 x dim, or a hidden width that is a multiple of 64)")
         return
@@ -154,7 +200,9 @@ def write_dht(m, a, out, fp16=True):
     import numpy as np
     sm = (a["smolgen_channels"], a["smolgen_hidden"], a["smolgen_gen"]) if a.get("smolgen") else (0, 0, 0)
     vh = 0 if m.val is None else (2 if m.value_head == "flat" else 1)
-    head = struct.pack("<16I", DHT_MAGIC, 1, a["layers"], a["dim"], a["heads"], ffh or a.get("ff", 4), a.get("head_dim", 64),
+    vh |= int(a.get("value_bins", 0) or 0) << 8   # categorical value head: bucket count in the upper bits
+    version = 1 + (256 if a.get("canon", "") == "c" else 0)
+    head = struct.pack("<16I", DHT_MAGIC, version, a["layers"], a["dim"], a["heads"], ffh or a.get("ff", 4), a.get("head_dim", 64),
                        sm[0], sm[1], sm[2], vh, a.get("pol_embed", 0), 1 if fp16 else 0, VALUE_SLOT, 32, 5)
     dt = "<f2" if fp16 else "<f4"
     payload = head + b"".join(t.detach().float().numpy().astype(dt).tobytes() for t in dht_tensors(m))
@@ -203,6 +251,9 @@ def load_model(checkpoint):
                               smolgen=(a["smolgen_channels"], a["smolgen_hidden"], a["smolgen_gen"]) if a.get("smolgen") else None,
                               ffn=a.get("ffn", "gelu"), ff_hidden=a.get("ff_hidden", 0),
                               board_embed=a.get("board_embed", 0), board_embed_ff=a.get("board_embed_ff", 0),
+                              attn_gate=a.get("attn_gate", "off"), value_bins=a.get("value_bins", 0),
+                              move_graph=a.get("move_graph", False), value_residual=a.get("value_residual", False),
+                              qk_norm=a.get("qk_norm", False), canon=a.get("canon", ""), softpick=a.get("softpick", False),
                               move_value=a.get("move_value_dim", 64) if a.get("move_value", "off") != "off" else 0)
     m.load_state_dict(ck["model"])
     if m.mv is not None:

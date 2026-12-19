@@ -107,12 +107,29 @@ if (WIN32)
   if (DH_MCTS_INT8 AND NOT EXISTS "${DH_MCTS_Q8}")
     message(FATAL_ERROR "DH_MCTS: no int8 file ${DH_MCTS_Q8} next to the weights (export_q8.py), or -DDH_MCTS_INT8=OFF")
   endif()
+  # a slim weights file (Training/scripts/slim_dht.py: the big products only as int8 operands, header field 12
+  # = fp16 + 256) works only with its NAME.q8: ~32 MB instead of ~83 MB for the 8 x 512
+  file(READ "${DH_MCTS_NET}" DH_MCTS_HEAD LIMIT 52 HEX)
+  string(SUBSTRING "${DH_MCTS_HEAD}" 98 2 DH_MCTS_SLIM_BYTE)
+  if (DH_MCTS_SLIM_BYTE STREQUAL "01" AND NOT DH_MCTS_INT8)
+    message(FATAL_ERROR "DH_MCTS: ${DH_MCTS_NET} is a slim weights file (big products only as int8): needs DH_MCTS_INT8=ON")
+  endif()
+  if (DH_MCTS_SLIM_BYTE STREQUAL "01")
+    message(STATUS "DH_MCTS: slim weights file (big products only as int8 operands)")
+  endif()
   option(DH_TEST_REGISTRY "MCTS DLL: test build, settings in memory only" OFF)
   add_library(DarkMCTS SHARED ${MCTS_DIR}/CheckerBoardMcts.cpp ${MCTS_CORE})
   target_include_directories(DarkMCTS PRIVATE ${MCTS_DIR})
   target_compile_definitions(DarkMCTS PRIVATE "DH_MCTS_VERSION=\"${DH_MCTS_VERSION}\""
     "DH_MCTS_EMBED_NAME=\"${DH_MCTS_NET_NAME}\"")
   set(DH_MCTS_DLL_NAME "DarkHorse-MCTS-${DH_MCTS_VERSION}")
+  # -DDH_MCTS_POLICY_PLAYER=ON: the pure policy player instead (one net evaluation per move, no search),
+  # DarkHorse-Policy-<version>.dll with its own registry key
+  option(DH_MCTS_POLICY_PLAYER "MCTS DLL: build the pure policy player (DarkHorse-Policy-<version>.dll)" OFF)
+  if (DH_MCTS_POLICY_PLAYER)
+    target_compile_definitions(DarkMCTS PRIVATE DH_MCTS_POLICY_PLAYER)
+    set(DH_MCTS_DLL_NAME "DarkHorse-Policy-${DH_MCTS_VERSION}")
+  endif()
   if (DH_TEST_REGISTRY) # its own file name: never mistaken for (or left in place of) the real DLL
     target_compile_definitions(DarkMCTS PRIVATE DH_TEST_REGISTRY)
     set(DH_MCTS_DLL_NAME "${DH_MCTS_DLL_NAME}-test")

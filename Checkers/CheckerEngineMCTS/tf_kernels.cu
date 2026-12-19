@@ -93,7 +93,7 @@ INLINE float silu(float x) { return x / (1.0f + expf(-x)); }
 //  stream products load many small pieces, and L1 fetches whole 128-byte lines for them.
 //  PtxGen --global-loads-cg still makes the loads of the phase table itself bypass L1 (the host rewrites it).
 
-enum { OP_EMBED = 1, OP_LN = 2, OP_GEMM = 3, OP_ATTN = 4, OP_POLICY = 5, OP_QGEMM = 6 };
+enum { OP_EMBED = 1, OP_LN = 2, OP_GEMM = 3, OP_ATTN = 4, OP_POLICY = 5, OP_QGEMM = 6, OP_LN_MIX = 7 };
 enum { EP_H16 = 0, EP_GELU = 1, EP_F32 = 2, EP_ADD = 3 };
 enum { NTMAX = 8, MAX_ROUNDS = 16, HEADER = 256, BK = 64, SLOTS = 392, OP_PIECES = 15 }; // an Op: 15 x 16 bytes
 // Tensor steps (16 columns each) of a matrix product summed in fp16 before the sum goes into the fp32 total.
@@ -240,11 +240,180 @@ PHASE void phase_embed(const Op *op) {
 // Layer norm of the rows of x (fp32, n <= 1024 values, n a multiple of 128), optionally of silu(x), to fp16.
 // p0 x, p1 weight, p2 bias, p3 y; i0 = 1: silu first. One warp per row, the row in registers.
 // p4 != 0: the result also (p3 == 0: only) as 8-bit codes [rows, n], with p5 = {m, r} per column.
+// i1 = 1: board mixing after the norm (train_transformer.py --canon c; rows = 32 square tokens per position):
+//   y[t] (1 + w0) + sum_d w_d y[neighbour d of t], the weights [5, n] stored right after the bias (p2 + n). Up to
+//   n = LN_MIX_SHARED_MAX the norms of a position go through shared memory (ln_mix_rows); wider rows (only
+//   n > 768) recompute the neighbours' norms in the same warp (5 norms per row: ~+5 % per evaluation at n = 512).
+
+// the diagonal neighbour of square token t (TfWeights.cpp tf_neighbour); -1 = off the board
+INLINE int neighbour(int t, int d) {
+  const int r = t >> 2, c = 2 * (t & 3) + ((r & 1) ? 0 : 1);
+  const int nr = r + (d < 2 ? -1 : 1), nc = c + ((d & 1) ? 1 : -1);
+  return (nr < 0 || nr > 7 || nc < 0 || nc > 7) ? -1 : nr * 4 + (nc >> 1);
+}
+
+// the norm of one row (this lane's four columns of every 128) into v
 template <int CH>
-INLINE void ln_rows(const Op *op) {
+INLINE void ln_one(const float *x, int row, int n, int act, const f4 (&ww)[CH], const f4 (&bb)[CH], f4 (&v)[CH]) {
+#pragma unroll
+  for (int i = 0; i < CH; ++i)
+    v[i] = *(const f4 *)(x + (size_t)row * n + i * 128);
+  if (act) {
+#pragma unroll
+    for (int i = 0; i < CH; ++i)
+      v[i] = silu4(v[i]);
+  }
+  float sum = 0;
+#pragma unroll
+  for (int i = 0; i < CH; ++i)
+    sum += (v[i].x + v[i].y) + (v[i].z + v[i].w);
+  const float mean = warp_sum(sum) * (1.0f / n);
+  float sq = 0;
+#pragma unroll
+  for (int i = 0; i < CH; ++i) {
+    v[i].x -= mean;
+    v[i].y -= mean;
+    v[i].z -= mean;
+    v[i].w -= mean;
+    sq += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+  }
+  const float inv = rsqrtf(warp_sum(sq) * (1.0f / n) + 1e-5f);
+#pragma unroll
+  for (int i = 0; i < CH; ++i) {
+    v[i].x = v[i].x * inv * ww[i].x + bb[i].x;
+    v[i].y = v[i].y * inv * ww[i].y + bb[i].y;
+    v[i].z = v[i].z * inv * ww[i].z + bb[i].z;
+    v[i].w = v[i].w * inv * ww[i].w + bb[i].w;
+  }
+}
+
+// the result of one row: fp16 and / or 8-bit codes
+template <int CH>
+INLINE void ln_store(const f4 (&v)[CH], int row, int n, half_t *y, u8 *yq, bool fp, bool coded, const f4 (&qa)[CH],
+                     const f4 (&qb)[CH], float clo, float chi) {
+  if (fp) {
+#pragma unroll
+    for (int i = 0; i < CH; ++i) {
+      u2 o;
+      o.x = pack2(v[i].x, v[i].y);
+      o.y = pack2(v[i].z, v[i].w);
+      *(u2 *)(y + (size_t)row * n + i * 128) = o;
+    }
+  }
+  if (coded) {
+#pragma unroll
+    for (int i = 0; i < CH; ++i)
+      *(unsigned *)(yq + (size_t)row * n + i * 128) =
+          code2(v[i].x, v[i].y, qa[i].x, qa[i].y, qa[i].z, qa[i].w, clo, chi) |
+          (code2(v[i].z, v[i].w, qb[i].x, qb[i].y, qb[i].z, qb[i].w, clo, chi) << 16);
+  }
+}
+
+// Board mixing with the norms of a whole position in shared memory (n <= LN_MIX_SHARED_MAX): one position per
+// block at a time, every warp computes the norms of 4 of its 32 squares, then mixes the same 4. All threads of the
+// block take part (__syncthreads), the last one before the op ends (the barrier's prefetch then reuses the memory).
+// Few registers on purpose: the weights are read per row (from the cache), not held. Holding them like ln_rows
+// (~100 registers) made ptxas spill in the matrix products of the whole kernel (every evaluation ~15 % slower).
+enum { LN_MIX_SHARED_MAX = (2 * SLOTS * BK * 2) / (32 * 4) / 128 * 128 };
+template <int CH>
+INLINE void ln_mix_rows(const Op *op, unsigned char *sm) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = 128 * CH, act = op->i0;
   const float *x = (const float *)op->p0 + lane * 4, *w = (const float *)op->p1 + lane * 4,
               *b = (const float *)op->p2 + lane * 4;
+  const float *mw = b + n;
+  float *buf = (float *)(sm + HEADER) + lane * 4;
+  half_t *y = (half_t *)op->p3 + lane * 4;
+  u8 *yq = (u8 *)op->p4 + lane * 4;
+  const float *qo = (const float *)op->p5 + lane * 8;
+  const bool fp = op->p3 != 0, coded = op->p4 != 0;
+  const float clo = (float)op->clo, chi = (float)op->chi;
+  const int positions = op->rows >> 5;
+  for (int p = op->bi; p < positions; p += op->bn) {
+    const int base = p * 32;
+#pragma unroll 1
+    for (int k = 0; k < 4; ++k) {
+      const int t = warp + 8 * k;
+      f4 v[CH];
+#pragma unroll
+      for (int i = 0; i < CH; ++i)
+        v[i] = *(const f4 *)(x + (size_t)(base + t) * n + i * 128);
+      if (act) {
+#pragma unroll
+        for (int i = 0; i < CH; ++i)
+          v[i] = silu4(v[i]);
+      }
+      float sum = 0;
+#pragma unroll
+      for (int i = 0; i < CH; ++i)
+        sum += (v[i].x + v[i].y) + (v[i].z + v[i].w);
+      const float mean = warp_sum(sum) * (1.0f / n);
+      float sq = 0;
+#pragma unroll
+      for (int i = 0; i < CH; ++i) {
+        v[i].x -= mean;
+        v[i].y -= mean;
+        v[i].z -= mean;
+        v[i].w -= mean;
+        sq += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
+      }
+      const float inv = rsqrtf(warp_sum(sq) * (1.0f / n) + 1e-5f);
+#pragma unroll
+      for (int i = 0; i < CH; ++i) {
+        const f4 ww = *(const f4 *)(w + i * 128), bb = *(const f4 *)(b + i * 128);
+        f4 o;
+        o.x = v[i].x * inv * ww.x + bb.x;
+        o.y = v[i].y * inv * ww.y + bb.y;
+        o.z = v[i].z * inv * ww.z + bb.z;
+        o.w = v[i].w * inv * ww.w + bb.w;
+        *(f4 *)(buf + t * n + i * 128) = o;
+      }
+    }
+    __syncthreads();
+#pragma unroll 1
+    for (int k = 0; k < 4; ++k) {
+      const int t = warp + 8 * k, row = base + t;
+#pragma unroll 1
+      for (int i = 0; i < CH; ++i) { // 128 columns at a time: few values alive
+        const f4 m0 = *(const f4 *)(mw + i * 128), a = *(const f4 *)(buf + t * n + i * 128);
+        f4 v;
+        v.x = a.x * (1.0f + m0.x);
+        v.y = a.y * (1.0f + m0.y);
+        v.z = a.z * (1.0f + m0.z);
+        v.w = a.w * (1.0f + m0.w);
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+          const int u = neighbour(t, d);
+          if (u >= 0) {
+            const f4 md = *(const f4 *)(mw + (size_t)(d + 1) * n + i * 128), o = *(const f4 *)(buf + u * n + i * 128);
+            v.x += md.x * o.x;
+            v.y += md.y * o.y;
+            v.z += md.z * o.z;
+            v.w += md.w * o.w;
+          }
+        }
+        if (fp) {
+          u2 o;
+          o.x = pack2(v.x, v.y);
+          o.y = pack2(v.z, v.w);
+          *(u2 *)(y + (size_t)row * n + i * 128) = o;
+        }
+        if (coded) {
+          const f4 qa = *(const f4 *)(qo + i * 256), qb = *(const f4 *)(qo + i * 256 + 4);
+          *(unsigned *)(yq + (size_t)row * n + i * 128) =
+              code2(v.x, v.y, qa.x, qa.y, qa.z, qa.w, clo, chi) | (code2(v.z, v.w, qb.x, qb.y, qb.z, qb.w, clo, chi) << 16);
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <int CH>
+INLINE void ln_rows(const Op *op) {
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, n = 128 * CH, act = op->i0, mix = op->i1;
+  const float *x = (const float *)op->p0 + lane * 4, *w = (const float *)op->p1 + lane * 4,
+              *b = (const float *)op->p2 + lane * 4;
+  const float *mw = b + n; // board mixing weights [5, n] (mix only)
   half_t *y = (half_t *)op->p3 + lane * 4;
   u8 *yq = (u8 *)op->p4 + lane * 4;
   const bool fp = op->p3 != 0, coded = op->p4 != 0;
@@ -270,56 +439,52 @@ INLINE void ln_rows(const Op *op) {
   }
   for (; row < rows; row += step) {
     f4 v[CH];
-#pragma unroll
-    for (int i = 0; i < CH; ++i)
-      v[i] = *(const f4 *)(x + (size_t)row * n + i * 128);
-    if (act) {
-#pragma unroll
-      for (int i = 0; i < CH; ++i)
-        v[i] = silu4(v[i]);
-    }
-    float sum = 0;
-#pragma unroll
-    for (int i = 0; i < CH; ++i)
-      sum += (v[i].x + v[i].y) + (v[i].z + v[i].w);
-    const float mean = warp_sum(sum) * (1.0f / n);
-    float sq = 0;
-#pragma unroll
-    for (int i = 0; i < CH; ++i) {
-      v[i].x -= mean;
-      v[i].y -= mean;
-      v[i].z -= mean;
-      v[i].w -= mean;
-      sq += (v[i].x * v[i].x + v[i].y * v[i].y) + (v[i].z * v[i].z + v[i].w * v[i].w);
-    }
-    const float inv = rsqrtf(warp_sum(sq) * (1.0f / n) + 1e-5f);
-#pragma unroll
-    for (int i = 0; i < CH; ++i) {
-      v[i].x = v[i].x * inv * ww[i].x + bb[i].x;
-      v[i].y = v[i].y * inv * ww[i].y + bb[i].y;
-      v[i].z = v[i].z * inv * ww[i].z + bb[i].z;
-      v[i].w = v[i].w * inv * ww[i].w + bb[i].w;
-    }
-    if (fp) {
+    ln_one<CH>(x, row, n, act, ww, bb, v);
+    if (mix) {
+      const int t = row & 31, base = row - t;
 #pragma unroll
       for (int i = 0; i < CH; ++i) {
-        u2 o;
-        o.x = pack2(v[i].x, v[i].y);
-        o.y = pack2(v[i].z, v[i].w);
-        *(u2 *)(y + (size_t)row * n + i * 128) = o;
+        const f4 m0 = *(const f4 *)(mw + i * 128);
+        v[i].x *= 1.0f + m0.x;
+        v[i].y *= 1.0f + m0.y;
+        v[i].z *= 1.0f + m0.z;
+        v[i].w *= 1.0f + m0.w;
+      }
+      for (int d = 0; d < 4; ++d) { // the same for the whole warp (one row): no divergence
+        const int u = neighbour(t, d);
+        if (u < 0)
+          continue;
+        f4 o[CH];
+        ln_one<CH>(x, base + u, n, act, ww, bb, o);
+#pragma unroll
+        for (int i = 0; i < CH; ++i) {
+          const f4 md = *(const f4 *)(mw + (size_t)(d + 1) * n + i * 128);
+          v[i].x += md.x * o[i].x;
+          v[i].y += md.y * o[i].y;
+          v[i].z += md.z * o[i].z;
+          v[i].w += md.w * o[i].w;
+        }
       }
     }
-    if (coded) {
-#pragma unroll
-      for (int i = 0; i < CH; ++i)
-        *(unsigned *)(yq + (size_t)row * n + i * 128) =
-            code2(v[i].x, v[i].y, qa[i].x, qa[i].y, qa[i].z, qa[i].w, clo, chi) |
-            (code2(v[i].z, v[i].w, qb[i].x, qb[i].y, qb[i].z, qb[i].w, clo, chi) << 16);
-    }
+    ln_store<CH>(v, row, n, y, yq, fp, coded, qa, qb, clo, chi);
   }
 }
 
 // Straight-line code per width: with a test per 128 values the row's loads ran one after another.
+// board mixing with the norms of a position in shared memory (OP_LN_MIX, n <= LN_MIX_SHARED_MAX): a phase of its
+// own, not a branch in phase_ln, because a larger phase_ln changed the register allocation of the kernel's loop
+// (every evaluation ~17 % slower, also of nets without mixing)
+PHASE void phase_ln_mix(const Op *op, unsigned char *sm) {
+  switch (op->n >> 7) {
+  case 1: ln_mix_rows<1>(op, sm); break;
+  case 2: ln_mix_rows<2>(op, sm); break;
+  case 3: ln_mix_rows<3>(op, sm); break;
+  case 4: ln_mix_rows<4>(op, sm); break;
+  case 5: ln_mix_rows<5>(op, sm); break;
+  default: ln_mix_rows<6>(op, sm); break;
+  }
+}
+
 PHASE void phase_ln(const Op *op) {
   switch (op->n >> 7) {
   case 1: ln_rows<1>(op); break;
@@ -1014,7 +1179,9 @@ PHASE void phase_attention(const Op *op, unsigned char *sm) {
 // Policy head, one warp per position: out[pos, 32 from + to] = scale * pq[from] . pk[to] on the tensor units,
 // and the value logit into out[pos, slot]. p0 pqk fp16 [rows, 2 P] (P = 64), p1 the value head's last hidden
 // layer fp16 [positions, 128] (0: no value head), p2 its weights fp16 [128], p3 its bias fp32 [1], p4 out
-// fp32 [positions, 1024]; i0 = P, i1 = slot.
+// fp32 [positions, 1024]; i0 = P, i1 = slot. Categorical value head (n = N buckets, 2..128): p2 [N, 128], p3 [N];
+// lane l computes the buckets l, l + 32, ...; the value is the logit of the softmax-weighted mean of the bucket
+// centres (b + 0.5) / N.
 PHASE void phase_policy(const Op *op) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int P = op->i0, slot = op->i1, positions = op->rows >> 5;
@@ -1042,11 +1209,50 @@ PHASE void phase_policy(const Op *op) {
         }
       }
     float value = 0;
-    if (vw) {
+    if (vw && op->n == 0) {
       const u2 x = *(const u2 *)(vw + (size_t)pos * 128 + lane * 4), y = *(const u2 *)(v2w + lane * 4);
       value = h2f((half_t)x.x) * h2f((half_t)y.x) + h2f((half_t)(x.x >> 16)) * h2f((half_t)(y.x >> 16)) +
               h2f((half_t)x.y) * h2f((half_t)y.y) + h2f((half_t)(x.y >> 16)) * h2f((half_t)(y.y >> 16));
       value = warp_sum(value) + *(const float *)op->p3;
+    } else if (vw) { // categorical: up to 4 buckets per lane (at most 128, checked at load time)
+      const int nb = op->n;
+      const half_t *row = vw + (size_t)pos * 128;
+      const float *bias = (const float *)op->p3;
+      float z[4], mx = -1e30f;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int b = lane + 32 * r;
+        z[r] = -1e30f;
+        if (b < nb) {
+          const half_t *wr = v2w + (size_t)b * 128;
+          float acc = bias[b];
+#pragma unroll 4
+          for (int j = 0; j < 128; j += 8) { // 8 halves per 16-byte load; the row is the same for all lanes
+            const v4 xv = *(const v4 *)(row + j), wv = *(const v4 *)(wr + j);
+            const unsigned xs[4] = {xv.x, xv.y, xv.z, xv.w}, ws[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+              acc += h2f((half_t)xs[e]) * h2f((half_t)ws[e]) + h2f((half_t)(xs[e] >> 16)) * h2f((half_t)(ws[e] >> 16));
+          }
+          z[r] = acc;
+          mx = fmaxf(mx, acc);
+        }
+      }
+#pragma unroll
+      for (int o = 16; o; o >>= 1)
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+      float se = 0, sm = 0;
+#pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        const int b = lane + 32 * r;
+        if (b < nb) {
+          const float e = __expf(z[r] - mx);
+          se += e;
+          sm += e * ((b + 0.5f) / nb);
+        }
+      }
+      const float pm = fminf(fmaxf(warp_sum(sm) / warp_sum(se), 1e-6f), 1.0f - 1e-6f);
+      value = logf(pm) - log1pf(-pm);
     }
     float c[2][4][4];
 #pragma unroll
@@ -1102,6 +1308,9 @@ extern "C" __global__ void tf_forward(const Op *ops, int nops, unsigned *sync, u
         break;
       case OP_LN:
         phase_ln(op);
+        break;
+      case OP_LN_MIX:
+        phase_ln_mix(op, sm);
         break;
       case OP_GEMM:
         phase_gemm(op, sm);
