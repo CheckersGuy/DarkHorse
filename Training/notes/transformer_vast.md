@@ -1911,8 +1911,9 @@ is the KataGo route.
 
 `scripts/rehearsal/`: `upload_rehearsal.sh PORT HOST` (at home: code, the Python packages the image lacks copied
 from the home venv, the loader wheel, movegen, the data except the chunks, all md5-checked), `push_chunks.sh PORT HOST
-[LAST=100]` (at home: rsyncs relabel4b/out/data.c1..100.dhz every 10 min until all are there; rsync renames complete
-files, so --chunk-wait only sees whole chunks), `run_rehearsal.sh` (on the machine, in tmux): the recipe (8 x 512,
+[LAST=100]` (at home: rsyncs relabel4b/out/data.c1..100.dhz every 10 min until all are there, one file at a time in
+numeric order (2026-12-20: one rsync over all files sends them sorted by name, c1, c10..c19, c2, ..., which at ~3 MB/s
+would have starved the training at the start); rsync renames complete files, so --chunk-wait only sees whole chunks), `run_rehearsal.sh` (on the machine, in tmux): the recipe (8 x 512,
 smolgen, categorical 101 / 0.25, board mixing before the FFN, SOAP every 20 steps, lr 1e-3 cosine over both passes,
 warmup 2 %, batch 2,048, --avg, max-autotune; env COMPILE=default if that fails), chunks 1-100 with --chunk-wait and
 --chunk-reshuffle (new random order in pass 2), full19_10m at 1 %, cap.train at 5.9 %, validation every 2,400 steps;
@@ -1972,7 +1973,9 @@ regret 8.35, top-1 (+-10) 95.8 %, blunder 2.5 %, policy CE 1.440, value loss 0.0
 
 **Rehearsal schedule: WSD, open-ended, 3 passes (owner, 2026-12-19 evening).** Replaces "cosine over 2 passes": the
 main run warms up over 6 % of a pass and stays at lr 1e-3; after pass 3 one decay branch (`reh8x512_b3`, linear to
-1 % over 15 % of the steps so far = 0.45 passes, ~9 h) gives the finished net. Owner: no branches after every pass
+1 % over 15 % of the steps so far = 0.45 passes, ~9 h) gives the finished net. **Changed during the run (owner, 2026-12-20
+~09:40): 20 % of the steps so far (292,675 steps, 0.6 passes) with the 1-sqrt shape** (Hägele et al.: 1-sqrt beats
+linear; 10-20 % already matches cosine); applied by a clean restart (SIGTERM = checkpoint at step 223,200, resumed). Owner: no branches after every pass
 (too costly); the point is the option to train on later: `BRANCH_AT=5 run_rehearsal.sh` continues the main run from
 pass 3 to 5 and decays a new branch. SWA off (`--swa-start 1.0`, no fixed end), EMA kept. Tested on tiny data (CPU):
 main to pass 3 -> branch b3 from step 132; extension BRANCH_AT=5 resumed the main run at step 132 in the right chunk,
@@ -2006,3 +2009,47 @@ feed-forward layer: y + w0 y + sum_d w_d y[diagonal neighbour d], weights [5, di
   also for nets without mixing (`ptxas -v` on the PTX shows the spills: phase_gemm 0 -> 748 bytes spill loads).
   Check new phases that way (ptxas is in the venv: nvidia/cuda_nvcc/bin/ptxas).
 - CheckerBoard DLL: same code; needs only a rebuild with the new net's .dht.
+
+Rehearsal check (2026-12-20, owner): EMA at step 249,600 (0.51 of pass 1, lr 1e-3 constant) as a pure policy player
+(`--evals 1 --policy_cache 0`, back end own, same engine build for both) vs the old final 8 x 512: **-78.6 +- 7.0**
+(4,002 games, W-L-D 637-1529-1836, penta [203 774 760 236 27], mixed_40_100, 8-piece TB adjudication; log
+`exp_logs/mcts_policy1eval_reh249600_vs_final_4000.log`, net `Networks/mcts/reh/reh_ema.*`). Deep sets at step 240,000
+(EMA / old): 19+ (200k labels) regret 40.1 / 40.0, deep40k 17+ 29.1 / 23.3, 13-16 (200k) 16.3 / 11.6.
+Value only (same nets and set-up; MCTS engine `--value_greedy 1` = every root move evaluated once by the value head,
+captures resolved, database, the best by value played; new test switch, default off): **-30.7 +- 6.5** (4,002 games,
+W-L-D 877-1229-1896, penta [113 543 966 339 39]; log `exp_logs/mcts_valueonly_reh249600_vs_final_4000.log`). The
+value head is much closer to the old final net than the policy (-78.6), as the deep labels say (deep40k value loss
+3 % behind at step 216,000).
+Value only again at step 384,000 (0.79 of pass 1): **-28.1 +- 6.6** (4,002 games, W-L-D 902-1225-1875, penta
+[103 565 936 346 51]; log `exp_logs/mcts_valueonly_reh384000_vs_final_4000.log`): no measurable change from step
+249,600 (-30.7 +- 6.5) at constant learning rate.
+Decay test (2026-12-20, owner; `scripts/rehearsal/decay_test.sh`, branch `reh8x512_dtest`: from the main run's step
+458,400, 1-sqrt to 1 % over 91,680 steps = 20 % of the steps so far, on chunks 1-95 again, next to the main run while
+it waited for chunks; validation in batches of 512 (`--eval-batch-size`, new, same positions) after two out-of-memory
+crashes beside the main run). Main EMA at 458,400 -> decayed trained weights at 549,600: new.val value 0.004410 ->
+0.003913 (-11.3 %), regret 8.785 -> 8.243 (-6.2 %), 50k labels 0.008457 -> 0.007776 (-8.1 %), captures regret 3.38 ->
+3.02. Deep sets (`scripts/rehearsal/deep_check.py`, results on the page), decayed vs old final: regret deep40k 8.63 /
+8.35, deep40k_rv 7.62 / 7.69, 19+ 38.0 / 40.0, 13-16 13.5 / 11.6; value loss 7-11 % lower on all four. new.val's
+regret favours the old net (its own November labels). Value only vs the old final (match tool renamed `Train-light`
+so the throttle does not freeze the relabelling): **+0.1 +- 6.5** (4,002 games, W-L-D 1054-1053-1895, penta
+[59 470 957 441 74]; log `exp_logs/mcts_valueonly_dtestfinal_vs_final_4000.log`): level, although its value loss is
+7-11 % lower on the deep sets.
+Value-only regret (`scripts/rehearsal/value_regret.py`: every move's resulting position judged by the value head,
+scored against the set's labels), decayed test net vs old final: deep40k 8.46 vs 9.94 (policy 8.60 vs 8.38), 13-16
+11.8 vs 14.7, 19+ 42.8 vs 43.3: the better value head does pick better moves, except on full boards. MCTS match at 800
+evaluations per move (mixed_40_100, TB adjudication, `Train-light`): stopped by the owner at **+3.3 +- 13.0** (210 games,
+W-L-D 34-32-144, penta [0 7 89 9 0]; log `exp_logs/mcts_e800_dtestfinal_vs_final.log`).
+**End of the rehearsal and the relabelling (owner, 2026-12-20 ~22:15):** the main run was stopped at step 478,000 (pass 1
+done up to chunk 98, constant lr) and the relabelling after chunk 99 (autostart removed; resumable at chunk 100 with
+`local_run.sh start`); the 8 x 512 is judged to be near its limit. Final net = the decay test's trained weights (step
+549,600; exports `Networks/mcts/reh/reh_dtest_final.*`). All checkpoints (main + decay test, last.pt with optimiser
+state and ema.pt) in `Networks/reh8x512_final_ckpt/{main,dtest}`.
+Default MCTS net (owner, 2026-12-20): `Networks/mcts/default.pt` -> `reh/reh_dtest_final.pt` (the decayed rehearsal net; was tf8x512_s102000). The CheckerBoard DLL still embeds tf8x512_final.
+CheckerBoard DLLs of both nets (owner, 2026-12-20): `DarkHorse-MCTS-0.2.dll` (reh_dtest_final, engine name
+"DarkHorse-MCTS v0.2") and `DarkHorse-MCTS-0.2-old.dll` (tf8x512_final, "v0.2-old"), same code, int8 + slim
+weights, 32.6 MB each; CMake option `-DDH_MCTS_VERSION=X` (new) names file and engine. Built in
+`C:\Users\leagu\dh_build\mcts` (build_old.bat / build_new.bat; outside %TEMP%, whose clean-up had again removed
+most CheckerEngineX sources of the old copy). Harness (5 s analysis, start position): both pass the self-check
+(int8 products exact), 11-15 22-18 ...; new 12.5-13.4k evaluations/s, old 13.6-14.4k (board mixing ~7 %).
+Copied to C:\Users\leagu\DarkHorse (the owner copies them to CheckerBoard's engines folder).
+cpuct 1.25 vs 1.5 with reh_dtest_final (100 ms, one game at a time, mixed_40_100, TB search + adjudication): stopped by the owner at +8.9 +- 15.1 (196 games, W-L-D 35-30-131); the 2.0 vs 1.5 match was not run. Default stays 1.5.

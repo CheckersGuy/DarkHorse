@@ -65,6 +65,9 @@ struct MctsParams {
   float cpuct_base = 0.0f;
   float cpuct_factor = 1.0f;
   float fpu_reduction = 0.3f; // see above
+  // test: value only = every root move evaluated once (value head, capture resolution, database), the best by
+  // that value is played; no policy in the choice, no deeper search. Default off
+  bool value_greedy = false;
   float policy_temp = 1.0f;   // priors = softmax(logits / policy_temp)
   float value_scale = 254.0f; // Q = tanh(eval / value_scale) = 2 * sigmoid(eval / 127) - 1 (the value head's target)
   int batch = 16;             // net evaluations per GPU call the search aims at; the positions behind a new

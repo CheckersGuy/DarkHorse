@@ -1115,6 +1115,8 @@ def main():
                     help="mse: squared error of the win probabilities (NNUE loss); ce: their cross-entropy (Lc0 style)")
     ap.add_argument("--eval-every", type=int, default=10000, help="steps between validations / checkpoints")
     ap.add_argument("--eval-batches", type=int, default=0, help="validation batches per check (0 = whole set)")
+    ap.add_argument("--eval-batch-size", type=int, default=0,
+                    help="positions per validation batch (default: --batch-size). Smaller = less GPU memory, the same\n                         positions: --eval-batches counts batches of --batch-size")
     lc = os.path.join(HERE, "../TrainingData/labelcheck")
     ap.add_argument("--extra-val", nargs="*", default=[f"2.5k labels={lc}/B_x1.val", f"50k labels={lc}/R_x20.val"],
                     help="NAME=FILE value sets evaluated at every validation (label check: the same 1M positions "
@@ -1454,13 +1456,15 @@ def main():
                                         ("reduce-overhead" if a.cuda_graphs else "default")))
     refs = {} if a.no_refs else load_refs(dev, value=not a.policy_only)
     train = make_loader(a.train, a.batch_size, a.positions, True, dev, a.value_clamp, ds=chunks) if lead else None
-    vals = [("new.val", make_loader(a.val, a.batch_size, 0, False, dev))] if lead else []
+    EB = a.eval_batch_size or a.batch_size
+    a.eval_batches = a.eval_batches * a.batch_size // EB   # the same validation positions with smaller batches
+    vals = [("new.val", make_loader(a.val, EB, 0, False, dev))] if lead else []
     for spec in ([] if a.policy_only or not lead else a.extra_val):
         name, path = spec.split("=", 1)
         if os.path.exists(path):
-            vals.append((name, make_loader(path, a.batch_size, 0, False, dev)))
+            vals.append((name, make_loader(path, EB, 0, False, dev)))
     caps_train = CaptureBatches(a.captures, a.batch_size, True, dev) if a.captures else None
-    caps_val = CaptureBatches(a.captures_val, a.batch_size, False, dev) if a.captures_val else None
+    caps_val = CaptureBatches(a.captures_val, EB, False, dev) if a.captures_val else None
     n_cap = round(a.capture_frac * a.batch_size) if caps_train else 0
     n_mix = max(1, round(a.mix_frac * a.batch_size)) if a.mix and lead else 0
     mix_train = make_loader(a.mix, n_mix, 0, True, dev, a.value_clamp) if n_mix else None

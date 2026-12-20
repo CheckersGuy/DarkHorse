@@ -516,6 +516,12 @@ void Mcts::cache_store(uint32_t node, float value, bool has_value) {
 
 int Mcts::select_edge(uint32_t node) const {
   const Node &nd = nodes[node];
+  if (params.value_greedy && node == root) { // value only: each root move once, in order
+    for (uint32_t k = 0; k < nd.num_edges; ++k)
+      if (edges[nd.edge0 + k].n + edges[nd.edge0 + k].virt == 0)
+        return static_cast<int>(k);
+    return 0;
+  }
   float visited = 0.0f;
   uint32_t waiting_below = 0;
   for (uint32_t k = 0; k < nd.num_edges; ++k) {
@@ -1214,6 +1220,14 @@ MctsResult Mcts::search(int time_ms, uint64_t max_evals, const std::function<voi
       break;
     if (max_evals && res.evals >= max_evals)
       break;
+    if (params.value_greedy && rounds > 0 && queue.empty() && aux_requests == 0) {
+      const Node &r = nodes[root];
+      bool all = true;
+      for (uint32_t k = 0; k < r.num_edges; ++k)
+        all = all && edges[r.edge0 + k].n > 0;
+      if (all)
+        break;
+    }
     if (rounds > 0 && params.stop && *static_cast<const volatile int *>(params.stop))
       break;
     if (rounds > 0 && params.max_nodes && nodes.size() >= params.max_nodes)
@@ -1222,8 +1236,17 @@ MctsResult Mcts::search(int time_ms, uint64_t max_evals, const std::function<voi
     const uint64_t progress_before = progress;
     uint64_t done = 0;
     int collisions = 0;
+    auto all_root_moves_started = [&]() {
+      const Node &r = nodes[root];
+      for (uint32_t k = 0; k < r.num_edges; ++k)
+        if (edges[r.edge0 + k].n + edges[r.edge0 + k].virt == 0)
+          return false;
+      return true;
+    };
     while (queue.size() + static_cast<size_t>(aux_requests) < want && collisions <= params.max_collisions &&
            done < sim_cap) {
+      if (params.value_greedy && all_root_moves_started())
+        break;
       const Sim s = simulate();
       if (s == Sim::Done)
         ++done;

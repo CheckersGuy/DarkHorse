@@ -2,7 +2,7 @@ import StyleLab, { useStyleLabFlag } from "./StyleLab";
 import { Component, Suspense, lazy, useEffect, useRef, useState } from "react";
 // the Engine tab (board, analysis) loads on first use
 const EngineTab = lazy(() => import("./engine/EngineTab"));
-import { AlertTriangle, Bell, Activity, Swords, BrainCircuit, ListOrdered, Menu, Database, SlidersHorizontal, Network, Cpu, Gauge, X } from "lucide-react";
+import { AlertTriangle, Bell, Activity, Swords, BrainCircuit, ListOrdered, Menu, Database, SlidersHorizontal, Network, Cpu, Gauge, X, LineChart } from "lucide-react";
 import { useIsPhone } from "@/lib/mobile";
 import NowTab from "@/tabs/NowTab";
 import { toast } from "sonner";
@@ -16,6 +16,7 @@ import JobTab from "@/tabs/JobTab";
 import QueueTab from "@/tabs/QueueTab";
 import NetworkTab from "@/tabs/NetworkTab";
 import MachineTab from "@/tabs/MachineTab";
+import Rehearsal from "@/tabs/Rehearsal";
 
 class TabBoundary extends Component {
   state = { err: null };
@@ -38,7 +39,7 @@ class TabBoundary extends Component {
 }
 
 const TABS = [["now", "Now"], ["run", "Data run"], ["sprt", "SPRT"], ["spsa", "Tuning"], ["train", "Training"], ["queue", "Queue"],
-              ["nets", "Network"], ["engine", "Engine"], ["machine", "Machine"]];
+              ["nets", "Network"], ["engine", "Engine"], ["rehearsal", "Rehearsal"], ["machine", "Machine"]];
 
 function ThemeSwitch() {
   const [t, setT] = useState(() => { try { return localStorage.getItem("dh-theme") || "auto"; } catch { return "auto"; } });
@@ -61,7 +62,7 @@ function ThemeSwitch() {
 
 // phones: bottom tab bar (the four most used tabs + "more"), like an app
 const BOTTOM = [["now", "Now", Activity], ["sprt", "SPRT", Swords], ["train", "Training", BrainCircuit], ["queue", "Queue", ListOrdered]];
-const MORE = [["run", "Data run", Database], ["spsa", "Tuning", SlidersHorizontal], ["nets", "Network", Network], ["engine", "Engine", Cpu], ["machine", "Machine", Gauge]];
+const MORE = [["run", "Data run", Database], ["spsa", "Tuning", SlidersHorizontal], ["nets", "Network", Network], ["engine", "Engine", Cpu], ["rehearsal", "Rehearsal", LineChart], ["machine", "Machine", Gauge]];
 
 function BottomBar({ cur, live, waiting, notifyAsk }) {
   const [more, setMore] = useState(false);
@@ -223,6 +224,7 @@ export default function App() {
           : ["sprt", "spsa", "train"].includes(cur) ? <JobTab st={st} kind={cur} />
           : cur === "queue" ? <QueueTab st={st} />
           : cur === "nets" ? <NetworkTab st={st} />
+          : cur === "rehearsal" ? <Rehearsal />
           : cur === "engine" ? <Suspense fallback={<div className="text-sm text-muted-foreground">loading the Engine tab…</div>}><EngineTab /></Suspense>
           : <MachineTab st={st} />}
         </TabBoundary>

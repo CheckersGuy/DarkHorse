@@ -10,7 +10,7 @@ H=/home/leaguerobin/DarkHorse; L=$H/TrainingData; R=/workspace/dh/DarkHorse
 SP=$HOME/training/lib/python3.12/site-packages
 $S "mkdir -p $R/Training/scripts $R/TrainingData/captures $R/TrainingData/labelcheck $R/TrainingData/chunks /workspace/dh/logs /workspace/dh/scratch" || exit 1
 # code
-tar czf - -C $H/Training --exclude='__pycache__' *.py scripts | $S "tar xzf - -C $R/Training" || exit 1
+( cd $H/Training && tar czf - --exclude='__pycache__' *.py scripts ) | $S "tar xzf - -C $R/Training" || exit 1
 # packages the image lacks + the loader wheel + movegen
 tar czf - -C $SP pytorch_lightning pytorch_lightning-*.dist-info lightning_utilities lightning_utilities-*.dist-info \
   lightning_fabric torchmetrics torchmetrics-*.dist-info muon.py rangerlite 2>/dev/null \

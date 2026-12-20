@@ -74,6 +74,8 @@ Search options:
   --fpu X                   first-play-urgency reduction (default 0.3): a move never visited counts as
                             the parent's value - X * sqrt(policy mass of the visited moves)
   --policy_temp X           priors = softmax(logits / X) (default 1.0)
+  --value_greedy 1          test: value only: every move evaluated once by the value head (captures resolved,
+                            database), the best by that value is played; no deeper search (default 0)
   --value_scale X           value = tanh(127 * value logit / X) (default 254 = the value head's training target)
   --collisions N            simulations per batch that may end at a node already waiting (default 16)
   --dag 0|1                 merge transpositions: one node per position (and set of positions that can still
@@ -291,6 +293,7 @@ int main(int argl, const char **argc) {
   params.cpuct_base = opt_float(parser, "cpuct_base", params.cpuct_base);
   params.cpuct_factor = opt_float(parser, "cpuct_factor", params.cpuct_factor);
   params.fpu_reduction = opt_float(parser, "fpu", params.fpu_reduction);
+  params.value_greedy = parser.has_option("value_greedy") && parser.as<int>("value_greedy") != 0;
   params.policy_temp = opt_float(parser, "policy_temp", params.policy_temp);
   params.value_scale = opt_float(parser, "value_scale", params.value_scale);
   if (parser.has_option("batch"))

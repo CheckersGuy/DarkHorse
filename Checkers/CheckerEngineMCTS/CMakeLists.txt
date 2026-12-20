@@ -92,7 +92,9 @@ set(MCTS_SOURCES ${MCTS_DIR}/main.cpp ${MCTS_CORE})
 # alpha-beta engine than MCTS_CORE; no NNUE nets. -DDH_TEST_REGISTRY=ON: a test build whose "set" commands
 # stay in memory (never in the registry).
 if (WIN32)
-  set(DH_MCTS_VERSION "0.1")
+  if (NOT DEFINED DH_MCTS_VERSION)   # -DDH_MCTS_VERSION=X: file name and engine name (e.g. two nets side by side)
+    set(DH_MCTS_VERSION "0.1")
+  endif()
   set(DH_MCTS_NET "${CMAKE_SOURCE_DIR}/Training/Networks/mcts/default.dht" CACHE FILEPATH
       "weights file (NAME.dht) embedded in the CheckerBoard DLL of the MCTS engine")
   if (NOT EXISTS "${DH_MCTS_NET}")
