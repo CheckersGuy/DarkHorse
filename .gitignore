@@ -1075,3 +1075,5 @@ Training/testsuite/mining_mid/
 # compiled tools (sources Training/tools/*.cpp are tracked)
 Training/tools/partition_samples
 Training/tools/threat_dump
+# nets of the architecture tests on the rented 5090 (.dht / .onnx / .q8 / TensorRT plans, large)
+Training/Networks/arch5090/
