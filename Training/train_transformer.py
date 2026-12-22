@@ -730,6 +730,14 @@ def policy_ce_masked(logits, q, m):
     return -(target * log_p).sum(1) * w, w
 
 
+def soft_ce_masked(logits, tprob, m):
+    """distillation: per-row cross-entropy of the legal moves against the teacher's move probabilities; rows with
+    fewer than 2 moves count 0, as in policy_ce_masked"""
+    w = (m.sum(1) >= 2).float()
+    log_p = F.log_softmax(logits.float().masked_fill(~m, E.NEG), 1)
+    return -(tprob * log_p.masked_fill(~m, 0.0)).sum(1) * w
+
+
 TOPK = (2, 3, 5)
 
 
@@ -1210,6 +1218,15 @@ def main():
     ap.add_argument("--ema-half", type=int, default=5000, help="--avg: EMA half-life in steps")
     ap.add_argument("--swa-start", type=float, default=0.8, help="--avg: SWA averages from this fraction of all "
                     "steps on (0.8 = the last 20 %%)")
+    ap.add_argument("--teacher", default="", metavar="CKPT",
+                    help="distillation: a trained net (train_transformer.py checkpoint, from-to head, same --value-bins) "
+                         "computes its policy and value distribution for every training batch; the targets become "
+                         "(1 - w) x label + w x teacher (--kd-policy, --kd-value). Off: nothing changes")
+    ap.add_argument("--teacher-policy", default="", metavar="CKPT",
+                    help="--teacher: take the policy from this second net instead (from-to head, any value head); the value "
+                         "stays with --teacher")
+    ap.add_argument("--kd-policy", type=float, default=0.5, help="--teacher: its share w of the policy target")
+    ap.add_argument("--kd-value", type=float, default=0.5, help="--teacher: its share w of the value target")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--ckpt-minutes", type=float, default=0.0, help="also write the checkpoint every this many "
                     "minutes, without a validation (interruptible machines: an interruption then costs at most "
@@ -1410,9 +1427,43 @@ def main():
         torch.backends.cuda.enable_cudnn_sdp(a.sdpa == "cudnn")
         torch.backends.cuda.enable_math_sdp(False)
 
-    def micro_step(tk, qq, mm, ee, inv_n, inv_rows):
+    teacher = None
+    if a.teacher:
+        if a.head != "ft" or not a.value_bins or a.policy_only or a.freeze_trunk or a.move_value != "off":
+            raise SystemExit("--teacher needs --head ft and --value-bins (no --policy-only, --freeze-trunk, --move-value)")
+        sys.path.insert(0, os.path.join(HERE, "scripts"))
+        from export_transformer import load_model
+        teacher, t_args, t_ck = load_model(a.teacher)
+        if t_args.get("head", "ft") != "ft" or t_args.get("value_bins", 0) != a.value_bins:
+            raise SystemExit(f"--teacher {a.teacher}: needs a from-to policy head and {a.value_bins} value buckets")
+        teacher = teacher.to(dev).requires_grad_(False)
+        print(f"teacher: {a.teacher} ({t_args['layers']} x {t_args['dim']}, step {t_ck.get('step')}); share of the "
+              f"policy target {a.kd_policy:g}, of the value target {a.kd_value:g}", flush=True)
+        del t_ck
+    teacher_p = None
+    if a.teacher_policy:
+        if teacher is None:
+            raise SystemExit("--teacher-policy needs --teacher")
+        teacher_p, t_args, t_ck = load_model(a.teacher_policy)
+        if t_args.get("head", "ft") != "ft":
+            raise SystemExit(f"--teacher-policy {a.teacher_policy}: needs a from-to policy head")
+        teacher_p = teacher_p.to(dev).requires_grad_(False)
+        print(f"teacher for the policy: {a.teacher_policy} ({t_args['layers']} x {t_args['dim']}, step {t_ck.get('step')})", flush=True)
+        del t_ck
+
+    @torch.no_grad()
+    def teacher_out(tk, mm):
+        """the teacher's move probabilities over the legal moves and its value distribution"""
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev != "cpu"):
+            tp, _tv, tz = teacher.forward_bins(tk)
+            if teacher_p is not None:
+                tp = teacher_p(tk)
+                tp = tp[0] if isinstance(tp, tuple) else tp
+        return torch.softmax(tp.float().masked_fill(~mm, E.NEG), 1), torch.softmax(tz.float(), -1)
+
+    def micro_step(tk, qq, mm, ee, inv_n, inv_rows, t_pol=None, t_val=None):
         """one micro-batch: loss part (already divided by the batch's number of counted rows) and its CE /
-        value-loss sums for logging"""
+        value-loss sums for logging (against the labels, also with --teacher)"""
         if a.freeze_trunk:   # no gradients below the value head; the policy CE is only logged
             with torch.autocast("cuda", dtype=torch.bfloat16, enabled=dev != "cpu"):
                 with torch.no_grad():
@@ -1434,6 +1485,9 @@ def main():
         ce_r, _w = policy_ce_masked(pl_, qq, mm)
         ce_s = ce_r.sum() * inv_n
         part = ce_s if a.policy_weight == 1.0 else a.policy_weight * ce_s
+        if t_pol is not None:
+            kd = soft_ce_masked(pl_, t_pol, mm).sum() * inv_n
+            part = a.policy_weight * ((1.0 - a.kd_policy) * ce_s + a.kd_policy * kd)
         mv_s = torch.zeros((), device=tk.device)
         if mz is not None:   # move-score head: mean over the counted rows (>= 2 moves), as the policy CE
             mv_s = move_value_loss(mz, qq, mm, a.move_value, a.value_clamp)[0].sum() * inv_n
@@ -1443,6 +1497,9 @@ def main():
             v_s = value_terms(vl, ee).sum() * inv_rows
             if vz is not None:
                 v_t = hl_gauss_ce(vz, ee, a.value_clamp, a.value_sigma).sum() * inv_rows
+                if t_val is not None:
+                    v_kd = -(t_val * F.log_softmax(vz.float(), -1)).sum() * inv_rows
+                    v_t = (1.0 - a.kd_value) * v_t + a.kd_value * v_kd
             else:
                 v_t = (value_ce(vl, ee, a.value_clamp) if a.value_loss == "ce" else
                        value_terms(vl, ee, a.value_clamp)).sum() * inv_rows
@@ -1454,6 +1511,7 @@ def main():
         torch.compile(micro_step, mode=(("max-autotune" if a.cuda_graphs else "max-autotune-no-cudagraphs")
                                         if a.compile_mode == "max-autotune" else
                                         ("reduce-overhead" if a.cuda_graphs else "default")))
+    teach = teacher_out if (teacher is None or a.no_compile or dev == "cpu") else torch.compile(teacher_out)
     refs = {} if a.no_refs else load_refs(dev, value=not a.policy_only)
     train = make_loader(a.train, a.batch_size, a.positions, True, dev, a.value_clamp, ds=chunks) if lead else None
     EB = a.eval_batch_size or a.batch_size
@@ -1696,7 +1754,13 @@ def main():
                 torch.compiler.cudagraph_mark_step_begin()
             ce_t, vloss, mvloss = 0.0, 0.0, 0.0
             for tk, qq, mm, ee in zip(tok.chunk(a.accum), q.chunk(a.accum), m.chunk(a.accum), evs.chunk(a.accum)):
-                part, ce_s, v_s, mv_s = step_fn(tk, qq, mm, ee, inv_n, inv_rows)
+                if teacher is None:
+                    part, ce_s, v_s, mv_s = step_fn(tk, qq, mm, ee, inv_n, inv_rows)
+                else:
+                    # (the teacher in two halves: less memory at a time, same numbers)
+                    t_parts = [teach(t2, m2) for t2, m2 in zip(tk.chunk(2), mm.chunk(2))]
+                    part, ce_s, v_s, mv_s = step_fn(tk, qq, mm, ee, inv_n, inv_rows,
+                                                    *(torch.cat(t) for t in zip(*t_parts)))
                 part.backward()
                 ce_t, vloss, mvloss = ce_t + ce_s.clone(), vloss + v_s.clone(), mvloss + mv_s.clone()
             ce = ce_t.reshape(1)
@@ -1756,6 +1820,21 @@ def main():
             if step % a.eval_every == 0 or step == stop:
                 save()
                 validate()
+                if teacher is not None:     # the validation's cached blocks back to the card before the next step
+                    import gc
+                    used = torch.cuda.memory_allocated() / 2**30
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    left = torch.cuda.memory_allocated() / 2**30
+                    print(f"GPU memory after the validation: {used:.2f} GB used, {left:.2f} GB after the clean-up, "
+                          f"{torch.cuda.memory_reserved() / 2**30:.2f} GB reserved", flush=True)
+                    lim = float(os.environ.get("DH_TF_MEM_RESTART_GB", "0"))
+                    if lim and left > lim and step < stop:  # (memory in use grows slowly over the validations)
+                        print(f"GPU memory in use above {lim:g} GB: ending at step {step}, spot_train.sh starts the "
+                              f"run again from the checkpoint just written", flush=True)
+                        if tb:
+                            tb.close()
+                        os._exit(75)
                 last_save = time.time()
             elif a.ckpt_minutes and time.time() - last_save >= a.ckpt_minutes * 60:
                 save()

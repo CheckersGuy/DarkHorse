@@ -83,6 +83,11 @@ if __name__ == "__main__":
     ap.add_argument("--score-clamp", type=float, default=500.0,
                     help="clamp the move scores to +-C before the training target is formed (default 500 = as the "
                          "metrics, 2026-12-19; 0 = off; proven database results are scored +-10,2xx)")
+    ap.add_argument("--score-squash", type=float, default=0.0, metavar="C",
+                    help="soft target from C * tanh(score / C) instead of the hard --score-clamp: small differences count "
+                         "fully near 0, less and less in decided positions (0 = off)")
+    ap.add_argument("--decided-temp", type=float, default=0.0, metavar="K",
+                    help="soft target: temperature x (1 + K * |best score| / 500), softer in decided positions (0 = off)")
     ap.add_argument("--skip-decided", type=float, default=0.0,
                     help="training loss only: leave out positions whose best move scores >= S in absolute value "
                          "(proven database results, ~10,2xx; 0 = off); validation keeps them")
@@ -147,6 +152,7 @@ if __name__ == "__main__":
                                        ft_head=args.ft_head, score_clamp=args.score_clamp)
     model.opt_name = args.optimizer
     model.skip_decided = args.skip_decided
+    model.score_squash, model.decided_temp = args.score_squash, args.decided_temp
     model.ft8 = args.ft8
     model.base_lr = args.lr
     model.schedule = args.schedule

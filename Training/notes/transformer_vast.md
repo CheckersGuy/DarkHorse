@@ -2053,3 +2053,16 @@ most CheckerEngineX sources of the old copy). Harness (5 s analysis, start posit
 (int8 products exact), 11-15 22-18 ...; new 12.5-13.4k evaluations/s, old 13.6-14.4k (board mixing ~7 %).
 Copied to C:\Users\leagu\DarkHorse (the owner copies them to CheckerBoard's engines folder).
 cpuct 1.25 vs 1.5 with reh_dtest_final (100 ms, one game at a time, mixed_40_100, TB search + adjudication): stopped by the owner at +8.9 +- 15.1 (196 games, W-L-D 35-30-131); the 2.0 vs 1.5 match was not run. Default stays 1.5.
+
+Policy player with databases (2026-12-22, owner; both sides the same databases, NO adjudication, games played out,
+mixed_40_100, `--evals 1 --policy_cache 0`, logs + scripts `exp_logs/policy_db/`):
+- NNUE policy player, 1,000 won positions (3-8 pieces) against the longest defence: won 14.1 % without a database (71 %
+  repetition draws), 14.2 % WLD, 100 % WLD + MTC (43 plies longer than the shortest win), 100 % WLD + DTW.
+- reh_dtest_final vs depth 1, 2,004 games each: no database -72.3 +- 8.0, WLD -81.0 +- 7.3, WLD + DTW -5.5 +- 9.9,
+  WLD + MTC (10 pieces) +6.9 +- 10.0; vs depth 2: none -122.4 +- 8.1, WLD -115.1 +- 7.5 (rest stopped by the owner).
+- **As a policy player reh_dtest_final is ~50 Elo weaker than tf8x512_final**: directly -53.9 +- 12.4 (1,074 games, stopped).
+- Ladder of tf8x512_final with WLD + DTW, 4,000 games each:
+  depth 1: games 4004   W-L-D 1472-846-1686  penta [57 315 777 647 204]  Elo +54.8 +- 7.4
+  depth 2: games 4004   W-L-D 1049-1172-1783  penta [124 497 830 478 72]  Elo -10.7 +- 7.1
+  depth 3: games 4004   W-L-D 637-1561-1806  penta [212 779 753 233 24]  Elo -81.5 +- 7.0
+  depth 4: games 4004   W-L-D 437-1783-1784  penta [286 937 622 144 11]  Elo -121.4 +- 7.1

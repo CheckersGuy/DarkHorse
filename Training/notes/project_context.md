@@ -1120,3 +1120,38 @@ Control epochs (128 outputs, no captures), deep40k / deep40k_rv regret after epo
 29.82 / 27.39, **clamp 500 29.71 / 27.24**, clamp 1000 32.11 / 29.50, clamp 500 + decided positions skipped 32.26 /
 28.70; old run 27.24 / 25.96. Main run restarted with `--score-clamp 500` as `pft_r740f19c` (13:10, ~40 x 26 min);
 the first run (`pft_r740f19`, 4 epochs) is kept.
+
+**Policy targets on the relabelled data (2026-12-22, owner; one epoch each = 749.4M positions, 128 outputs, `pctl128c` = the +-500
+clamp as baseline; scripts + logs `TrainingData/pft/target_tests*.{sh,txt}`):** columns regret deep40k / deep40k_rv, policy-only
+match against the baseline (6,010 games, WLD + DTW, no adjudication), won endgames of 1,000 without a database.
+baseline 29.71 / 27.24, -, 31; the same again 29.08 / 26.83, +7.3 +- 7.1, 30 (= run-to-run noise ~0.5 regret, several Elo);
+`--score-squash 250` (C tanh(s/C)) 28.95 / 27.08, +1.3 +- 7.0, 32; `--decided-temp 4` (temperature up to x5 in decided positions)
+28.77 / 26.49, -2.7 +- 7.2, 29; proven moves with <= 6 pieces ordered by DTW (`Checks/pol1_dtw.cpp`; <= 7 pieces: 90k positions/s, too
+slow) 28.87 / 26.89, +5.3 +- 7.0, 43. No fix beats the unchanged repeat: the clamp stays, the switches are off by default.
+**The old 1B set with the same number of positions (`--train-limit 749412017`, clamp 500): 28.67 / 26.69, +3.6 +- 7.1: with the clamp the
+two data sets are level for the small net**; the earlier "old run 27.2" had 998M positions in its first epoch. So the data does not
+explain why reh_dtest_final is ~54 Elo weaker than tf8x512_final as a policy player; open: learning rate schedule (constant + short
+decay against cosine), SOAP against Muon, board mixing, value weight (not re-tuned on the new data), all untested for the policy.
+
+## DTW / MTC databases at the root, 12 pieces (2026-12-22, for release 1.2)
+
+- `EndgameRoot.h` (`db_root_move`): a won or lost ROOT position in a DTW or MTC database is played from it at once:
+  shortest win, longest loss. The search itself still uses the WLD database only. Used by the alpha-beta engine, the MCTS
+  engine and both policy players (MainEngine `--policy_only 1`, MCTS `--evals 1` / the DarkHorse-Policy DLL). Draws, and
+  for MTC losses close to a conversion, go to the normal search / policy.
+- Policy players in a drawn WLD position (owner): the net picks among the moves that keep the draw, like the book filter
+  (`db_keep_moves`; the same for wins without a distance). 3,000 drawn positions with a losing move, NNUE policy: 159
+  draws thrown away without the database, 0 with it. MCTS version checked too.
+- Linux: `--tb_path WLD_DIR --aux_path DIR` (type found automatically). DLLs: CheckerBoard's auxiliary database (`mtcpath`,
+  `enable_mtc`, `check_mtc_dir`, `check_wld_dir`; registry DarkHorse_mtc_path / DarkHorse_enable_mtc); needs the WLD
+  database switched on; a missing one is named in the status line.
+- Checks: `db_root_check` (target; the binary lands in the repo root): DTW 5,000 random positions played out, distance -1 every ply,
+  0 errors; MTC 30,000 lines in six king endings against distances solved by the tool itself (no MTC files here),
+  0 errors. Test DLL (DH_TEST_REGISTRY) with the 2021 and the 2026-11 egdb64.dll: all cases right, bench 1842465.
+  The MCTS and policy DLLs passed the same cases (DTW and MTC, 9 pieces).
+- Real MTC files (2026-12-22, `C:\kr_english_mtc`, 47 GB, 2-10 pieces; `db_root_check mtcfiles WLD MTC compare | lines N LO HI
+  STORED`): 1.96M stored distances in six small endings within the accuracy the driver documents (mtc.md: +-1 ply, equal kings
+  up to 3 short); 5,300 lines with 5-10 pieces played out, 0 errors. Bug found and fixed with them: the 9- and 10-piece
+  WLD files hold many slices for one side to move only; the root moves (and the policy players' draw rule) gave up there,
+  now `DtwProbe::wld` gets such a result from the moves (up to 4 such steps).
+- 12 pieces: `TableBase::probe` allows 6 pieces a side for the version-3 WLD; never run on real files.

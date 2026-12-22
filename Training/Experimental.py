@@ -785,6 +785,21 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         return [optimizer], [scheduler]
 
     # ----------------------------------------------------- loss and metrics
+    score_squash = 0.0       # --score-squash C: scores -> C * tanh(score / C) instead of the hard clamp
+    decided_temp = 0.0       # --decided-temp K: temperature x (1 + K * |best| / 500) (2026-12-22)
+
+    def target_logits(self, q, m):
+        """the soft target's logits (before the softmax) from the move scores; shapes the target only"""
+        if self.score_squash:
+            q = self.score_squash * torch.tanh(q / self.score_squash)
+        elif getattr(self, "score_clamp", 0):
+            q = q.clamp(-self.score_clamp, self.score_clamp)
+        q = q.masked_fill(~m, NEG)
+        if not self.decided_temp:
+            return q / self.temperature
+        best = q.max(dim=1, keepdim=True).values.abs().clamp(max=500.0)
+        return (q / (self.temperature * (1.0 + self.decided_temp * best / 500.0))).masked_fill(~m, NEG)
+
     def _shared_step(self, batch, stage):
         _, buckets, x, q_score, q_mask = batch[:5]
         bs = x.shape[0]
@@ -809,12 +824,10 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         # the hard label and the top-k / p_best metrics from the raw scores (a clamp would make all moves at the
         # clamp tie, argmax would then take the lowest move code); the clamp only shapes the soft target
         best = q.masked_fill(~m, NEG).argmax(dim=1)               # hard label
-        if getattr(self, "score_clamp", 0):
-            q = q.clamp(-self.score_clamp, self.score_clamp)
-        q = q.masked_fill(~m, NEG)
+        q = self.target_logits(q, m)
 
         log_p = F.log_softmax(logits, dim=1)
-        target = torch.softmax(q / self.temperature, dim=1)       # soft label
+        target = torch.softmax(q, dim=1)                          # soft label
 
         ce_hard = F.nll_loss(log_p, best)
         ce_soft = -(target * log_p).sum(dim=1).mean()
@@ -899,10 +912,7 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         logits = logits.masked_fill(~q_mask, NEG)
         log_p = F.log_softmax(logits, dim=1)
         if self.label_mode == "soft":
-            if getattr(self, "score_clamp", 0):   # the clamp shapes the soft target only
-                q_score = q_score.clamp(-self.score_clamp, self.score_clamp)
-            q = q_score.masked_fill(~q_mask, NEG)
-            ce = -(torch.softmax(q / self.temperature, dim=1) * log_p).sum(dim=1)
+            ce = -(torch.softmax(self.target_logits(q_score, q_mask), dim=1) * log_p).sum(dim=1)
         else:   # hard label from the raw scores (clamped scores would tie)
             q = q_score.masked_fill(~q_mask, NEG)
             ce = -log_p.gather(1, q.argmax(dim=1, keepdim=True)).squeeze(1)

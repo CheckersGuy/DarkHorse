@@ -255,6 +255,8 @@ add_executable(dtw_check ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Che
 add_executable(db_root_check ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/db_root_check.cpp ${CHeaders} ${CSources})
 # moves-left labels from the DTW database (positions <= 8 pieces + the positions after their moves)
 add_executable(dtw_label ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/dtw_label.cpp ${CHeaders} ${CSources})
+# move scores of proven moves in a policy file ordered by the DTW distance
+add_executable(pol1_dtw ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/pol1_dtw.cpp ${CHeaders} ${CSources})
 endif()
 
 if(WIN32)
