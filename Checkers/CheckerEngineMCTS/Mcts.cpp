@@ -1,5 +1,6 @@
 #include "Mcts.h"
 
+#include "EndgameRoot.h"
 #include "MGenerator.h"
 #include "MoveListe.h"
 #include "types.h"
@@ -1191,6 +1192,23 @@ MctsResult Mcts::search(int time_ms, uint64_t max_evals, const std::function<voi
     res.seconds = seconds_since(t0);
     return res;
   }
+  // a won or lost root in the DTW / MTC database (also for the pure policy player): the move to the position with
+  // the shortest win or the longest loss, no net evaluation
+  if (tablebase.aux_handle) {
+    const int db_ms = max_evals ? 2000 : std::clamp(time_ms / 2, 1, 2000);
+    if (const auto db = db_root_move(tablebase, nodes[root].pos, db_ms, params.stop)) {
+      const bool win = db->result == TB_RESULT::WIN;
+      res.best = db->move;
+      res.pv = {db->move};
+      res.q = win ? 1.0f : -1.0f;
+      res.score = db->score;
+      res.root_lo = res.root_hi = win ? 1 : -1;
+      res.db_text = db->text;
+      res.nodes = nodes.size() - 1;
+      res.seconds = seconds_since(t0);
+      return res;
+    }
+  }
   cache_hits = cache_checked = 0;
   cache_max_diff = 0.0f;
   if (params.max_nodes && nodes.size() > params.max_nodes / 2) {
@@ -1279,6 +1297,25 @@ MctsResult Mcts::search(int time_ms, uint64_t max_evals, const std::function<voi
     }
   }
   collect(res);
+  if (max_evals == 1 && !res.moves.empty()) {
+    // the pure policy player in a drawn (or won) database position: its favourite among the moves that keep the
+    // result (a search sees the database results of the moves by itself)
+    const DbKeep keep = db_keep_moves(tablebase, nodes[root].pos, 2000, params.stop);
+    const auto kept = [&](const MctsRootMove &m) {
+      return std::find(keep.moves.begin(), keep.moves.end(), m.move) != keep.moves.end();
+    };
+    if (const auto it = std::find_if(res.moves.begin(), res.moves.end(), kept); it != res.moves.end()) {
+      const bool win = keep.result == TB_RESULT::WIN;
+      res.db_text = std::string("WLD database: ") + (win ? "win" : "draw") + ", policy move among the " +
+                    std::to_string(keep.moves.size()) + " of " + std::to_string(res.moves.size()) + " that keep it";
+      std::rotate(res.moves.begin(), it, it + 1);
+      res.best = res.moves[0].move;
+      res.pv = {res.best};
+      res.q = win ? 1.0f : 0.0f;
+      res.score = win ? -tbloss(0) : 0;
+      res.root_lo = res.root_hi = win ? 1 : 0;
+    }
+  }
   res.cache_hits = cache_hits;
   res.cache_checked = cache_checked;
   res.cache_max_diff = cache_max_diff;

@@ -6,7 +6,7 @@
 //     and every STORED distance must equal the one computed from the moves one ply later
 //        won:  1 + min over the moves into lost positions,  lost: 1 + max over the moves
 //     (the children's distances again from DtwProbe: stored, or searched through captures / missing slices).
-#include "DtwProbe.h"
+#include "../DtwProbe.h"
 #include <fstream>
 #include <iostream>
 
@@ -19,7 +19,8 @@ int main(int argc, char **argv) {
   tb.cache_size = 400;
   if (!tb.load_table_base(argv[1], 8))
     return 1;
-  tb.load_dtw_base(argv[2], 8);
+  if (!tb.load_aux_base(argv[2], 8, 400) || tb.aux_kind != AuxKind::DTW)
+    return 1;
   if (argc >= 5 && std::string(argv[3]) == "trace") {
     // dtw_check WLD DTW trace FEN: the position and each move with result, stored value and searched distance
     DtwProbe p(tb);
@@ -45,7 +46,7 @@ int main(int argc, char **argv) {
   const bool verify = argc < 5 || std::string(argv[4]) != "0";
   if (verify) {
     std::cout << "verifying the DTW files (CRC of every file) ..." << std::endl;
-    const int errors = tb.dtw_handle->verify(tb.dtw_handle);
+    const int errors = tb.aux_handle->verify(tb.aux_handle);
     std::cout << "verify: " << (errors ? "ERRORS FOUND" : "all files ok") << " (" << errors << ")" << std::endl;
     if (errors)
       return 1;

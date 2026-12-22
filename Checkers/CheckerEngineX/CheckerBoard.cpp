@@ -93,8 +93,8 @@ INCBIN(policy_perm, "policy_ft8_1B40_998.5M-ema_39.perm"); // neuron permutation
 // - getmove applies whatever is still pending itself (a host that never calls enginecommand).
 struct EngineConfig {
   int hash_mb = 8, threads = 1, tm = 0, book_level = 0, max_db_pieces = 6, db_mb = 256;
-  bool wld = false;
-  std::string db_path;
+  bool wld = false, mtc = false; // mtc: CheckerBoard's auxiliary database, MTC or DTW
+  std::string db_path, mtc_path;
 };
 static std::mutex engine_mutex;                // held by getmove and by apply_config
 static std::atomic<bool> config_dirty{true};   // the registry has settings not applied yet
@@ -113,6 +113,8 @@ static EngineConfig read_config() {
   c.db_mb = Registry::get_db_size().value_or(c.db_mb);
   c.wld = Registry::use_wld_db();
   c.db_path = Registry::get_db_path().value_or(c.db_path);
+  c.mtc = Registry::use_mtc_db();
+  c.mtc_path = Registry::get_mtc_path().value_or(c.mtc_path);
   return c;
 }
 
@@ -151,6 +153,13 @@ static void apply_config() {
     } else {
       tablebase.close(); // database turned off in CheckerBoard
     }
+  }
+  // (turning the WLD database off above closes this one too)
+  if (first || c.mtc != active.mtc || c.mtc_path != active.mtc_path || (c.mtc && !tablebase.aux_handle)) {
+    if (c.mtc)
+      tablebase.load_aux_base(c.mtc_path, 12); // as many pieces as it has
+    else
+      tablebase.close_aux();
   }
   TM_ENABLED = c.tm;
   if (first)
@@ -234,6 +243,7 @@ extern "C" DH_EXPORT int dh_bench(int depth, char reply[1024]) {
     active.hash_mb = 0;
     active.threads = 0;
     active.db_path = "\n";
+    active.mtc_path = "\n";
   }
   config_dirty = true;
   return 1;
@@ -411,12 +421,29 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
     snprintf(note, sizeof note, "NO DATABASE at %s | %s", active.db_path.c_str(), str);
     snprintf(str, 1024, "%s", note);
   }
+  if (active.mtc && (!tablebase.aux_handle || !tablebase.loaded())) {
+    char note[1024];
+    if (!tablebase.aux_handle)
+      snprintf(note, sizeof note, "NO MTC/DTW DATABASE at %s | %s", active.mtc_path.c_str(), str);
+    else
+      snprintf(note, sizeof note, "MTC/DTW NOT USED (needs the WLD database) | %s", str);
+    snprintf(str, 1024, "%s", note);
+  }
   const TB_RESULT after = tablebase.probe(game_board.get_position()); // the opponent is to move
   if (after == TB_RESULT::WIN)
     return CB_LOSS;
   if (after == TB_RESULT::LOSS || (value >= TB_WIN_MAX_PLY && isEval(value)))
     return CB_WIN;
   return CB_UNKNOWN;
+}
+
+// the text after `name` in a command (paths may contain spaces), without spaces around it
+static std::string rest_of_command(const char *str, const char *name) {
+  const char *p = strstr(str, name);
+  std::string rest = p ? p + strlen(name) : "";
+  const auto first = rest.find_first_not_of(" \t\r\n");
+  const auto last = rest.find_last_not_of(" \t\r\n");
+  return first == std::string::npos ? "" : rest.substr(first, last - first + 1);
 }
 
 extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
@@ -527,6 +554,26 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
       snprintf(reply, REPLY_MAX, "dbpath set to %s", path.c_str());
       return 1;
     }
+    if (strcmp(param1, "mtcpath") == 0) { // CheckerBoard's auxiliary database (MTC or DTW)
+      const std::string path = rest_of_command(str, "mtcpath");
+      Registry::set_mtc_path(path);
+      changed();
+      snprintf(reply, REPLY_MAX, "mtcpath set to %s", path.c_str());
+      return 1;
+    }
+    if (strcmp(param1, "enable_mtc") == 0) {
+      const long val = strtol(param2, &stopstring, 10);
+      Registry::set_enable_mtc(val != 0);
+      changed();
+      snprintf(reply, REPLY_MAX, "enable_mtc set to %ld", val);
+      return 1;
+    }
+    // CheckerBoard asks whether a folder just chosen has a database; nothing is stored
+    if (strcmp(param1, "check_wld_dir") == 0 || strcmp(param1, "check_mtc_dir") == 0) {
+      const bool aux = strcmp(param1, "check_mtc_dir") == 0;
+      snprintf(reply, REPLY_MAX, "%s", describe_database(rest_of_command(str, param1), aux).c_str());
+      return 1;
+    }
     if (strcmp(param1, "bookfile") == 0) {
       // the rest of the command (the path may contain spaces, CheckerBoard may quote it);
       // an empty path means the default (DarkHorse.odb next to the DLL). Loaded at the next use.
@@ -623,6 +670,16 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
 
     if (strcmp(param1, "enable_wld") == 0) {
       snprintf(reply, REPLY_MAX, "%d", c.wld ? 1 : 0);
+      return 1;
+    }
+
+    if (strcmp(param1, "mtcpath") == 0) {
+      snprintf(reply, REPLY_MAX, "%s", c.mtc_path.c_str());
+      return 1;
+    }
+
+    if (strcmp(param1, "enable_mtc") == 0) {
+      snprintf(reply, REPLY_MAX, "%d", c.mtc ? 1 : 0);
       return 1;
     }
 

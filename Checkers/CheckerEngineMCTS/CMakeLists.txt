@@ -83,7 +83,7 @@ endif()
 set(MCTS_ENGINE_X ${CMAKE_SOURCE_DIR}/Checkers/CheckerEngineX)
 set(MCTS_CORE ${MCTS_DIR}/Mcts.cpp ${MCTS_DIR}/PolicyNet.cpp ${MCTS_DIR}/Mcts.h ${MCTS_DIR}/PolicyNet.h
     ${MCTS_ENGINE_X}/Position.cpp ${MCTS_ENGINE_X}/Move.cpp ${MCTS_ENGINE_X}/MoveListe.cpp
-    ${MCTS_ENGINE_X}/Line.cpp ${MCTS_ENGINE_X}/Endgame.cpp)
+    ${MCTS_ENGINE_X}/Line.cpp ${MCTS_ENGINE_X}/Endgame.cpp ${MCTS_ENGINE_X}/EndgameRoot.cpp)
 set(MCTS_SOURCES ${MCTS_DIR}/main.cpp ${MCTS_CORE})
 
 # --- Windows: the CheckerBoard DLL -------------------------------------------------------------------------

@@ -251,6 +251,8 @@ target_compile_definitions(MainEngine PUBLIC "USEDB")
 add_executable(perft_check ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/perft_check.cpp ${CHeaders} ${CSources})
 # DTW database check (Linux driver: CRCs, distances consistent with the WLD database one move later)
 add_executable(dtw_check ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/dtw_check.cpp ${CHeaders} ${CSources})
+# DTW / MTC moves at the root, played out against the databases
+add_executable(db_root_check ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/db_root_check.cpp ${CHeaders} ${CSources})
 # moves-left labels from the DTW database (positions <= 8 pieces + the positions after their moves)
 add_executable(dtw_label ${CMAKE_CURRENT_SOURCE_DIR}/Checkers/CheckerEngineX/Checks/dtw_label.cpp ${CHeaders} ${CSources})
 endif()

@@ -111,6 +111,12 @@ void set_enable_wld(bool enable) {
   const auto temp = static_cast<int>(enable);
   reg_set_int("DarkHorse_enable_wld", temp);
 }
+void set_enable_mtc(bool enable) {
+  reg_set_int("DarkHorse_enable_mtc", static_cast<int>(enable));
+}
+void set_mtc_path(std::string path) {
+  reg_set_string("DarkHorse_mtc_path", path.c_str());
+}
 void set_max_db_pieces(int val) { reg_set_int("DarkHorse_max_db_pieces", val); }
 void set_db_size(int val) { reg_set_int("DarkHorse_db_size", val); }
 void set_hash_size(int val) { reg_set_int("DarkHorse_hash_size", val); }
@@ -138,6 +144,19 @@ bool use_wld_db() {
     return value != 0;
   }
   return false;
+}
+
+bool use_mtc_db() {
+  int value;
+  return reg_get_int("DarkHorse_enable_mtc", &value) == 0 && value != 0;
+}
+
+std::optional<std::string> get_mtc_path() {
+  char data[1024] = {0};
+  if (reg_get_string("DarkHorse_mtc_path", data, sizeof data - 1) == 0) {
+    return std::make_optional(std::string(data));
+  }
+  return std::nullopt;
 }
 
 std::optional<int> get_hash_size() {

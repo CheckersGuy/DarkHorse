@@ -9,7 +9,7 @@
 //   child   <IIIbBh>   wp bp k color wld dtw        (the position after the move, its side to move)
 // wld 0 win, 1 loss, 2 draw, 3 unknown (for the side to move); dtw = plies to the end with best play (wins odd,
 // losses even; DtwProbe), -1 if there is none (draws, unknown, not in the database).
-#include "DtwProbe.h"
+#include "../DtwProbe.h"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -70,7 +70,8 @@ int main(int argc, char **argv) {
   tb.cache_size = cache_mb / 2;
   if (!tb.load_table_base(argv[1], 8))
     return 1;
-  tb.load_dtw_base(argv[2], 8);
+  if (!tb.load_aux_base(argv[2], 8, 400) || tb.aux_kind != AuxKind::DTW)
+    return 1;
   DtwProbe probe(tb);
 
   FILE *in = fopen(argv[3], "rb");

@@ -5,6 +5,7 @@
 #include <unistd.h>
 #endif
 #include <cstring>
+#include "EndgameRoot.h"
 #include "GameLogic.h"
 #include <optional>
 #include "Bits.h"
@@ -219,13 +220,6 @@ static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn) {
   // should probably add the mlh estimate here as well
 
   if (result != TB_RESULT::UNKNOWN) {
-
-    auto dtw = tablebase.probe_dtw(pos);
-
-    if (dtw.has_value()) {
-      auto actual_dtw = ply + dtw.value();
-      return (result == TB_RESULT::WIN) ? -loss(actual_dtw) : loss(actual_dtw);
-    }
 
     if (result == TB_RESULT::DRAW)
       return 0; // the moves-left term only applies to wins and losses
@@ -520,6 +514,28 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
     return {root};
   }
 
+  // a won or lost root position in the DTW / MTC database: the shortest win (longest loss) is played at once
+  if (tablebase.aux_handle && numPV == 1 && root_filter.empty() && label_finish_pct == 0) {
+#ifdef CHECKERBOARD
+    const int *stop = glob.playnow;
+#else
+    const int *stop = nullptr;
+#endif
+    if (const auto db = db_root_move(tablebase, board.get_position(), std::clamp<uint32_t>(time / 2, 1, 2000), stop)) {
+      RootMove root;
+      root.move = db->move;
+      root.pv.addMove(db->move);
+      root.score = db->score;
+#ifdef CHECKERBOARD
+      if (glob.reply != nullptr)
+        snprintf(glob.reply, 1024, "%s", db->text.c_str());
+#endif
+      if (print)
+        stream << db->text << std::endl;
+      return {root};
+    }
+  }
+
   const int actualPV = std::min(numPV, rootList.length());
   if (actualPV <= 0) {
     return {};
@@ -776,11 +792,6 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       return Value{0};
     if (((tb_value > 0 && tb_value >= beta) || (tb_value < 0 && tb_value <= alpha)) &&
         board.get_position().piece_count() <= tab_pieces && std::abs(tb_value) >= MAX_EVAL) {
-      auto dtw = tablebase.probe_dtw(board.get_position());
-      if (dtw.has_value()) {
-        auto actual_dtw = ply + dtw.value();
-        return (result == TB_RESULT::WIN) ? -loss(actual_dtw) : loss(actual_dtw);
-      }
       const auto mlh = get_mlh_estimate(td, board.get_position());
       return (result == TB_RESULT::WIN) ? Value(-tbloss(ply) + (300 - mlh)) : Value(tbloss(ply) - (300 - mlh));
     }

@@ -1,5 +1,5 @@
 // Linux glue for the egdb_8x8 driver: the DLL's load-time initialisation, and stubs for
-// the database types that are not built here (Cake, Chinook, MTC, 12-piece WLD v3).
+// the database types that are not built here (Cake, Chinook).
 #include "egdb.h"
 #include "egdb_internal.h"
 #include <windows.h>
@@ -11,5 +11,5 @@ struct EgdbInit {
 } egdb_init;
 }
 #define STUB(ns) namespace ns { EGDB_DRIVER *egdb_open(EGDB_BITBOARD_TYPE, int, int, const char *, void (*msg_fn)(const char *), EGDB_TYPE) { msg_fn("this database type is not supported in the Linux build\n"); return 0; } }
-STUB(chinook_wld) STUB(kr_mtc) STUB(tun_v3_wld)   // kr_dtw: built (egdb/egdb_dtw.cpp, 2026-12-16)
+STUB(chinook_wld)   // built: WLD v1, v2, v3 (12 pieces), DTW, MTC
 namespace cake_wld { EGDB_DRIVER *egdb_open(EGDB_BITBOARD_TYPE, int, int, const char *, void (*msg_fn)(const char *)) { msg_fn("Cake databases are not supported in the Linux build\n"); return 0; } }

@@ -54,88 +54,72 @@ bool TableBase::load_table_base(std::string path, int num_pieces) {
     return false;
   }
   this->num_pieces = num_pieces;
+  max_side = static_cast<int>(egdb_type) == 13 ? 6 : 5; // 13: 12-piece WLD (WLD_TUN_BINIDX)
   return true;
 }
 
+void TableBase::close_aux() {
+  if (aux_handle)
+    aux_handle->close(aux_handle);
+  aux_handle = nullptr;
+  aux_kind = AuxKind::NONE;
+  aux_pieces = 0;
+}
+
 void TableBase::close() {
-  for (EGDB_DRIVER **h : {&handle, &dtw_handle, &mtc_handle})
-    if (*h) {
-      (*h)->close(*h);
-      *h = nullptr;
-    }
+  if (handle)
+    handle->close(handle);
+  handle = nullptr;
   num_pieces = 0;
+  close_aux();
 }
 
-void TableBase::load_dtw_base(std::string path, int num_pieces) {
-  int i, status, nerrors;
-  int max_pieces;
-
+bool TableBase::load_aux_base(std::string path, int num_pieces, int cache_mb) {
+  close_aux();
+  int max_pieces = 0;
   EGDB_TYPE egdb_type;
-  /* Check that db files are present, get db type and size. */
-
-  status = egdb_identify(path.c_str(), &egdb_type, &max_pieces);
-  // std::cout << "MAX_PIECES: " << max_pieces << std::endl;
-
+  if (egdb_identify(path.c_str(), &egdb_type, &max_pieces)) {
+    printf("No MTC or DTW database found at %s\n", path.c_str());
+    return false;
+  }
+  const DbKind kind = db_kind(egdb_type);
+  if (kind != DbKind::MTC && kind != DbKind::DTW) {
+    printf("The database at %s is not an MTC or DTW database (type %d)\n", path.c_str(), static_cast<int>(egdb_type));
+    return false;
+  }
   num_pieces = std::min(num_pieces, max_pieces);
-
-  if (status) {
-    printf("No database found at %s\n", path.c_str());
-    std::exit(-1);
-  }
-  if (db_kind(egdb_type) != DbKind::DTW) {
-    printf("The database at %s is not a DTW database (type %d)\n", path.c_str(), static_cast<int>(egdb_type));
-    std::exit(-1);
-  }
-
-  dtw_handle = egdb_open(EGDB_NORMAL, num_pieces, cache_size, path.c_str(),
-                         egdb_message_callback);
-  if (!dtw_handle) {
+  aux_handle = egdb_open(EGDB_NORMAL, num_pieces, cache_mb, path.c_str(), egdb_message_callback);
+  if (!aux_handle) {
     std::cerr << "Error returned from egdb_open()" << std::endl;
-    std::exit(-1);
+    return false;
   }
+  aux_kind = kind == DbKind::MTC ? AuxKind::MTC : AuxKind::DTW;
+  aux_pieces = num_pieces;
+  return true;
 }
 
-void TableBase::load_mtc_base(std::string path, int num_pieces) {
-  int i, status, nerrors;
-  int max_pieces;
-
+std::string describe_database(const std::string &path, bool aux) {
+  int max_pieces = 0;
   EGDB_TYPE egdb_type;
-  /* Check that db files are present, get db type and size. */
-
-  status = egdb_identify(path.c_str(), &egdb_type, &max_pieces);
-  // std::cout << "MAX_PIECES: " << max_pieces << std::endl;
-
-  num_pieces = std::min(num_pieces, max_pieces);
-
-  if (status) {
-    printf("No database found at %s\n", path.c_str());
-    std::exit(-1);
-  }
-  if (db_kind(egdb_type) != DbKind::MTC) {
-    printf("The database at %s is not an MTC database (type %d)\n", path.c_str(), static_cast<int>(egdb_type));
-    std::exit(-1);
-  }
-
-  mtc_handle = egdb_open(EGDB_NORMAL, num_pieces, cache_size, path.c_str(),
-                         egdb_message_callback);
-  std::cout << "Loaded MTC with" << num_pieces << " pieces" << std::endl;
-  if (!mtc_handle) {
-    std::cerr << "Error returned from egdb_open()" << std::endl;
-    std::exit(-1);
-  }
+  const DbKind kind = egdb_identify(path.c_str(), &egdb_type, &max_pieces) ? DbKind::OTHER : db_kind(egdb_type);
+  const bool fits = aux ? (kind == DbKind::MTC || kind == DbKind::DTW) : kind == DbKind::WLD;
+  if (!fits)
+    return std::string("No ") + (aux ? "MTC or DTW" : "WLD") + " database found in " + path;
+  return std::string(kind == DbKind::MTC ? "MTC" : kind == DbKind::DTW ? "DTW" : "WLD") + " database found for " +
+         std::to_string(max_pieces) + " pieces in " + path;
 }
 
 TB_RESULT TableBase::probe(Position pos) {
   // the kingsrow wld database does not have a valid value for any positions
   // where side-to-move can capture the kingsrow database only has valid
-  // values for positions with atmost 5 pieces on one side
+  // values for positions with at most 5 pieces on one side (6 in the 12-piece database)
 
   if (handle == nullptr) {
     return TB_RESULT::UNKNOWN;
   }
   // cheapest test first: most searched positions have too many pieces
-  if (pos.piece_count() > num_pieces || Bits::pop_count(pos.BP) > 5 ||
-      Bits::pop_count(pos.WP) > 5 || pos.has_jumps()) {
+  if (pos.piece_count() > num_pieces || Bits::pop_count(pos.BP) > max_side ||
+      Bits::pop_count(pos.WP) > max_side || pos.has_jumps()) {
     return TB_RESULT::UNKNOWN;
   }
   if (handle == nullptr) {
@@ -168,71 +152,17 @@ TB_RESULT TableBase::probe(Position pos) {
 }
 
 std::optional<int> TableBase::probe_dtw(Position pos) {
-  if (dtw_handle == nullptr) {
+  if (aux_handle == nullptr || aux_kind != AuxKind::DTW || pos.piece_count() > aux_pieces)
     return std::nullopt;
-  }
-
-  if (handle == nullptr) {
+  const TB_RESULT wld = probe(pos);
+  if (wld != TB_RESULT::WIN && wld != TB_RESULT::LOSS)
     return std::nullopt;
-  }
-
-  auto wdl = probe(pos);
-  if (wdl != TB_RESULT::WIN && wdl != TB_RESULT::LOSS) {
+  EGDB_BITBOARD bb;
+  bb.normal.white = pos.WP;
+  bb.normal.black = pos.BP;
+  bb.normal.king = pos.K;
+  const int val = aux_handle->lookup(aux_handle, &bb, (pos.color == BLACK) ? EGDB_BLACK : EGDB_WHITE, 0);
+  if (val < 0) // not stored (0 is a distance)
     return std::nullopt;
-  }
-
-  EGDB_NORMAL_BITBOARD board;
-  board.white = pos.WP;
-  board.black = pos.BP;
-  board.king = pos.K;
-
-  EGDB_BITBOARD normal;
-  normal.normal = board;
-  auto val = dtw_handle->lookup(
-      dtw_handle, &normal, ((pos.color == BLACK) ? EGDB_BLACK : EGDB_WHITE), 0);
-
-  if (val > 0) {
-    if (wdl == TB_RESULT::WIN) {
-      return 2 * val + 1;
-    } else {
-      return 2 * val;
-    }
-  }
-  return std::nullopt;
-}
-
-std::optional<int> TableBase::probe_mtc(Position pos) {
-
-  if (pos.has_jumps() || pos.piece_count() > num_pieces ||
-      Bits::pop_count(pos.BP) > 5 || Bits::pop_count(pos.WP) > 5) {
-    return std::nullopt;
-  }
-  if (mtc_handle == nullptr) {
-    return std::nullopt;
-  }
-
-  EGDB_NORMAL_BITBOARD board;
-  board.white = pos.WP;
-  board.black = pos.BP;
-  board.king = pos.K;
-
-  EGDB_BITBOARD normal;
-  normal.normal = board;
-  auto val = mtc_handle->lookup(
-      mtc_handle, &normal, ((pos.color == BLACK) ? EGDB_BLACK : EGDB_WHITE), 0);
-
-  if (val == MTC_LESS_THAN_THRESHOLD) {
-    return 9;
-  }
-
-  if (val == MTC_THRESHOLD) {
-    return 10;
-  }
-
-  if (val == MTC_UNKNOWN || val == MTC_LESS_THAN_THRESHOLD ||
-      val == MTC_THRESHOLD) {
-    return std::nullopt;
-  }
-
-  return val;
+  return wld == TB_RESULT::WIN ? 2 * val + 1 : 2 * val;
 }

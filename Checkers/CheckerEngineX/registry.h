@@ -24,6 +24,8 @@ void set_db_path(std::string path);
 void set_book_file(std::string path);
 void set_enable_wld(bool enable);
 void set_max_db_pieces(int val);
+void set_enable_mtc(bool enable);
+void set_mtc_path(std::string path);
 std::optional<int> get_db_size();
 std::optional<int> get_hash_size();
 std::optional<int> get_threads();
@@ -33,6 +35,8 @@ std::optional<std::string> get_db_path();
 std::optional<std::string> get_book_file();
 std::optional<int> get_max_db_pieces();
 bool use_wld_db();
+std::optional<std::string> get_mtc_path();
+bool use_mtc_db();
 
 } // namespace Registry
 #endif

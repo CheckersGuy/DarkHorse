@@ -132,6 +132,7 @@ struct MctsResult {
   int seldepth = 0;        // deepest simulation
   double seconds = 0.0;
   double net_seconds = 0.0; // of that: in the net calls
+  std::string db_text;     // the move came from the DTW / MTC database (no search): what it says
   std::string verify;      // verify: summary of the graph check
   std::vector<Move> pv;
   std::vector<MctsRootMove> moves; // by visits

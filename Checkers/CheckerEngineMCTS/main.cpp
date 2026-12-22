@@ -97,6 +97,8 @@ Search options:
                             start against normal calls, identical logits)
   --search_file FILE        one search per FEN line of FILE (--time, --evals), result lines and the means
   --tb_path DIR             endgame database (Kingsrow WLD); --tb_pieces N (default 8), --tb_cache MB (64)
+  --aux_path DIR            with --tb_path: MTC or DTW database; a won or lost root position in it is played from it
+                            without a search, by the shortest win or the longest loss (also with --evals 1)
 )";
 }
 
@@ -160,6 +162,8 @@ public:
     std::cout << "\n" << fit("bestmove " + (r.best.is_empty() ? std::string("none") : move_text(r.best)) + "  q " +
                              signed_fixed(r.q, 3) + "  score " + std::to_string(r.score) + proof_text(r))
               << "\n";
+    if (!r.db_text.empty())
+      std::cout << r.db_text << "\n";
     std::cout << fit("pv" + pv_text(r.pv)) << "\n\n";
     const std::vector<double> prob = move_probabilities(r);
     std::cout << "  move        visits   prior        q       p\n";
@@ -250,6 +254,8 @@ static void print_result(const MctsResult &r) {
             << std::setprecision(1) << r.depth << " seldepth " << r.seldepth << " time_ms " << std::setprecision(0)
             << ms << " net_ms " << r.net_seconds * 1000.0 << " evals/s " << (r.seconds > 0 ? r.evals / r.seconds : 0.0)
             << std::endl;
+  if (!r.db_text.empty())
+    std::cout << r.db_text << std::endl;
   if (!r.verify.empty())
     std::cout << r.verify << std::endl;
   if (r.cache_checked)
@@ -285,6 +291,8 @@ int main(int argl, const char **argc) {
     tablebase.cache_size = parser.has_option("tb_cache") ? parser.as<int>("tb_cache") : 64;
     if (!tablebase.load_table_base(parser.as<std::string>("tb_path"),
                                    parser.has_option("tb_pieces") ? parser.as<int>("tb_pieces") : 8))
+      return 1;
+    if (parser.has_option("aux_path") && !tablebase.load_aux_base(parser.as<std::string>("aux_path"), 12))
       return 1;
   }
 

@@ -1,3 +1,4 @@
+#include "EndgameRoot.h"
 #include "Bench.h"
 #include "Bits.h"
 #include "Book.h"
@@ -108,6 +109,15 @@ static Move policy_only_move(const Position &pos) {
   MoveListe liste;
   Position tmp = pos;
   get_moves(tmp, liste);
+  // drawn (or won) in the WLD database: only the moves that keep the result
+  if (liste.length() > 1) {
+    const DbKeep keep = db_keep_moves(tablebase, pos, 2000);
+    if (!keep.moves.empty()) {
+      liste.reset();
+      for (const Move &m : keep.moves)
+        liste.add_move(m);
+    }
+  }
   if (liste.length() == 1)
     return liste[0];
   const bool capture = liste[0].is_capture();
@@ -269,7 +279,9 @@ MODES
                             all kinds / good / best moves (default 2)
   --policy_only 1           match protocol: play the policy net's top move
                             without search (captures: value net after the
-                            capture sequence is resolved)
+                            capture sequence is resolved); with --tb_path,
+                            only moves that keep a draw or win; with --aux_path,
+                            won and lost positions are played by distance
   --book_filter 0|1         1: the book only narrows the root moves to those
                             within the level's margin of the best book move;
                             the engine searches them and picks (default 1);
@@ -310,6 +322,9 @@ SEARCH
                             at most what DIR holds), --tb_cache MB per process
                             (default 64). Positions with at most N pieces and
                             no capture get the database's exact result
+  --aux_path DIR            with --tb_path: MTC or DTW database (Kingsrow); a won
+                            or lost root position in it is played from it at
+                            once, by the shortest win or the longest loss
   --adj_tb 1                generate: end a game at its first database position
 
 NETWORKS (the embedded nets are the default)
@@ -1055,6 +1070,9 @@ int main(int argl, const char **argc) {
             parser.as<std::string>("tb_path"),
             parser.has_option("tb_pieces") ? parser.as<int>("tb_pieces") : 8))
       std::exit(-1);
+    if (parser.has_option("aux_path") &&
+        !tablebase.load_aux_base(parser.as<std::string>("aux_path"), 12))
+      std::exit(-1);
   }
 
   // Opening book for play (Book.h): --book_file FILE [--book_level N]
@@ -1315,7 +1333,6 @@ int main(int argl, const char **argc) {
 #ifdef _WIN32
 
     tablebase.cache_size = 250;
-    // tablebase.load_dtw_base("C:\\kr_english_dtw", 10);
     if (!tablebase.load_table_base("C:\\kr_english_wld", 8))
       std::exit(-1);
 
@@ -1490,7 +1507,6 @@ int main(int argl, const char **argc) {
 #ifdef _WIN32
 
     tablebase.cache_size = 1500;
-    tablebase.load_dtw_base("D:\\kr_english_dtw", 10);
     if (!tablebase.load_table_base("C:\\kr_english_wld", 10))
       std::exit(-1);
 
@@ -1787,6 +1803,11 @@ int main(int argl, const char **argc) {
       Value score = 0;
       if (auto bm = book_move(board.get_position())) {
         bestMove = *bm; // opening book (--book_file)
+      } else if (std::optional<DbRootMove> db;
+                 g_policy_only && tablebase.aux_handle && (db = db_root_move(tablebase, board.get_position(), 2000))) {
+        bestMove = db->move; // won or lost in the DTW / MTC database: the shortest win, the longest loss
+        score = db->score;
+        have_score = true;
       } else if (g_policy_only) {
         bestMove = policy_only_move(board.get_position());
       } else {

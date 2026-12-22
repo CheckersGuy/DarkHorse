@@ -12,6 +12,8 @@
 //   hashsize       memory of the search in MB (default 512): an eighth for the cache of net results, the
 //                  rest for the search graph; a search stops when the graph is full
 //   dbpath, enable_wld, max_dbpieces, dbmbytes    Kingsrow WLD database, as the alpha-beta DLL
+//   mtcpath, enable_mtc    MTC or DTW database: won and lost positions in it are played from it without a
+//                  search (Mcts::search), also by the pure policy player
 //
 // Without a usable GPU (no NVIDIA driver, a GPU older than the RTX 30 series, a failed self-check) the engine
 // cannot search: it says why on every move and plays the first legal move.
@@ -211,8 +213,8 @@ void set_string(const char *name, const std::string &value) {
 // --- settings ---------------------------------------------------------------------------------------------
 struct Config {
   int hash_mb = 512, max_db_pieces = 6, db_mb = 256;
-  bool wld = false;
-  std::string db_path;
+  bool wld = false, mtc = false; // mtc: CheckerBoard's auxiliary database, MTC or DTW
+  std::string db_path, mtc_path;
 };
 
 Config read_config() {
@@ -229,6 +231,10 @@ Config read_config() {
     c.db_mb = v;
   if (!own_string("db_path", &c.db_path))
     reg_read_string(AB_KEY, "DarkHorse_db_path", &c.db_path);
+  if (own_int("enable_mtc", &v) || reg_read_int(AB_KEY, "DarkHorse_enable_mtc", &v))
+    c.mtc = v != 0;
+  if (!own_string("mtc_path", &c.mtc_path))
+    reg_read_string(AB_KEY, "DarkHorse_mtc_path", &c.mtc_path);
   return c;
 }
 
@@ -313,6 +319,13 @@ void apply_config() {
     // the graph may hold values that were (not) database results: a new game drops it
     if (!first && engine->mcts)
       engine->mcts->new_game(engine->mcts->position());
+  }
+  // (turning the WLD database off above closes this one too)
+  if (first || c.mtc != active.mtc || c.mtc_path != active.mtc_path || (c.mtc && !tablebase.aux_handle)) {
+    if (c.mtc)
+      tablebase.load_aux_base(c.mtc_path, 12); // as many pieces as it has
+    else
+      tablebase.close_aux();
   }
   if (engine->mcts && (first || c.hash_mb != active.hash_mb)) {
     const int cache_mb = std::max(8, c.hash_mb / 8);
@@ -431,12 +444,25 @@ void status_line(char str[1024], const MctsResult &r, const std::string &note) {
       break;
     pv += " " + move_text(m);
   }
+  if (!r.db_text.empty()) {
+    std::snprintf(str, 1024, "%s%s  pv%s", note.c_str(), r.db_text.c_str(), pv.c_str());
+    return;
+  }
   const char *proof = r.root_lo != r.root_hi ? "" : r.root_lo > 0 ? " (proven win)" : r.root_lo < 0 ? " (proven loss)" : " (proven draw)";
   std::snprintf(str, 1024, "%s%sscore %d%s  q %+.3f  depth %.1f/%d  %.1f s  evals %s (%s/s)  nodes %s  pv%s", note.c_str(),
                 r.forced ? "forced move | " : "", r.score, proof, r.q, r.depth, r.seldepth, r.seconds,
                 compact(r.evals).c_str(),
                 compact(static_cast<uint64_t>(r.seconds > 0 ? r.evals / r.seconds : 0)).c_str(),
                 compact(r.nodes).c_str(), pv.c_str());
+}
+
+// the text after `name` in a command (paths may contain spaces), without spaces around it
+std::string rest_of_command(const char *str, const char *name) {
+  const char *p = std::strstr(str, name);
+  const std::string rest = p ? p + std::strlen(name) : "";
+  const auto first = rest.find_first_not_of(" \t\r\n");
+  const auto last = rest.find_last_not_of(" \t\r\n");
+  return first == std::string::npos ? "" : rest.substr(first, last - first + 1);
 }
 
 int getmove_locked(int board[8][8], int color, double maxtime, char str[1024], int *playnow, int info,
@@ -449,6 +475,10 @@ int getmove_locked(int board[8][8], int color, double maxtime, char str[1024], i
   std::string note;
   if (active.wld && !tablebase.loaded())
     note = "NO DATABASE at " + active.db_path + " | ";
+  if (active.mtc && !tablebase.aux_handle)
+    note += "NO MTC/DTW DATABASE at " + active.mtc_path + " | ";
+  else if (active.mtc && !tablebase.loaded())
+    note += "MTC/DTW NOT USED (needs the WLD database) | ";
 
   if (!engine->mcts) { // no usable GPU: no search
     MoveListe liste;
@@ -530,7 +560,7 @@ int getmove_locked(int board[8][8], int color, double maxtime, char str[1024], i
   // only from the database result of the position after the move; a win from that or from a proven root
   // (the solver's proofs end in "no move" and database positions: exact).
   const TB_RESULT after = tablebase.probe(mcts.position()); // the opponent is to move
-  if (after == TB_RESULT::WIN)
+  if (after == TB_RESULT::WIN || (!r.db_text.empty() && r.root_hi == -1))
     return CB_LOSS;
   if (after == TB_RESULT::LOSS || (r.root_lo == 1 && r.root_hi == 1))
     return CB_WIN;
@@ -600,16 +630,30 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
       return 1;
     }
     if (std::strcmp(param1, "dbpath") == 0) {
-      // the rest of the command (the path may contain spaces)
-      const char *p = std::strstr(str, "dbpath") + std::strlen("dbpath");
-      while (*p && std::isspace(static_cast<unsigned char>(*p)))
-        ++p;
-      std::string path = p;
-      while (!path.empty() && std::isspace(static_cast<unsigned char>(path.back())))
-        path.pop_back();
+      const std::string path = rest_of_command(str, "dbpath");
       set_string("db_path", path);
       changed();
       std::snprintf(reply, REPLY_MAX, "dbpath set to %s", path.c_str());
+      return 1;
+    }
+    if (std::strcmp(param1, "mtcpath") == 0) {
+      const std::string path = rest_of_command(str, "mtcpath");
+      set_string("mtc_path", path);
+      changed();
+      std::snprintf(reply, REPLY_MAX, "mtcpath set to %s", path.c_str());
+      return 1;
+    }
+    if (std::strcmp(param1, "enable_mtc") == 0) {
+      const long val = std::strtol(param2, nullptr, 10);
+      set_int("enable_mtc", val != 0);
+      changed();
+      std::snprintf(reply, REPLY_MAX, "enable_mtc set to %ld", val);
+      return 1;
+    }
+    // CheckerBoard asks whether a folder just chosen has a database; nothing is stored
+    if (std::strcmp(param1, "check_wld_dir") == 0 || std::strcmp(param1, "check_mtc_dir") == 0) {
+      const bool aux = std::strcmp(param1, "check_mtc_dir") == 0;
+      std::snprintf(reply, REPLY_MAX, "%s", describe_database(rest_of_command(str, param1), aux).c_str());
       return 1;
     }
     if (std::strcmp(param1, "enable_wld") == 0) {
@@ -658,6 +702,14 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
     }
     if (std::strcmp(param1, "dbpath") == 0) {
       std::snprintf(reply, REPLY_MAX, "%s", c.db_path.c_str());
+      return 1;
+    }
+    if (std::strcmp(param1, "mtcpath") == 0) {
+      std::snprintf(reply, REPLY_MAX, "%s", c.mtc_path.c_str());
+      return 1;
+    }
+    if (std::strcmp(param1, "enable_mtc") == 0) {
+      std::snprintf(reply, REPLY_MAX, "%d", c.mtc ? 1 : 0);
       return 1;
     }
     if (std::strcmp(param1, "enable_wld") == 0) {
