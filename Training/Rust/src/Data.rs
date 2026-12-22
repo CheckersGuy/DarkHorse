@@ -144,6 +144,11 @@ fn rescoring_pol1(
     let (work_tx, work_rx) = mpsc::sync_channel::<PolicySample>(queue_capacity);
     let work_rx = Arc::new(Mutex::new(work_rx));
     let (result_tx, result_rx) = mpsc::sync_channel::<PolicySample>(queue_capacity);
+    // an engine died: all workers stop and the rescoring ends with an error (the position it was searching
+    // is lost, and without engines the rest of the file would be, too)
+    let engine_died = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // positions whose answer was no valid label (reported at the end)
+    let unparsed = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let bar = ProgressBar::new(to_rescore);
     bar.set_style(
@@ -179,6 +184,8 @@ fn rescoring_pol1(
         let result_tx = result_tx.clone();
         let worker_bar = bar.clone();
         let budget = budget.to_string();
+        let engine_died = Arc::clone(&engine_died);
+        let unparsed = Arc::clone(&unparsed);
         worker_handles.push(thread::spawn(move || {
             let extra = extra_engine_args();
             let engine_args = if children {
@@ -198,8 +205,15 @@ fn rescoring_pol1(
             // the engine must confirm --no_mlh with a first line "no_mlh" (an old
             // engine ignores the option and would rescore the root with MLH)
             let mut expect_banner = true;
+            let died = |what: &str| {
+                eprintln!("Worker {worker_id}: {what}, stopping");
+                engine_died.store(true, std::sync::atomic::Ordering::Relaxed);
+            };
 
             loop {
+                if engine_died.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let received = { work_rx.lock().unwrap().recv() };
                 let mut ps = match received {
                     Ok(s) => s,
@@ -208,6 +222,7 @@ fn rescoring_pol1(
 
                 let fen = ps.sample.position.get_fen_string();
                 if stdin.write_all((fen + "\n").as_bytes()).is_err() {
+                    died("the engine takes no input");
                     break;
                 }
 
@@ -223,8 +238,12 @@ fn rescoring_pol1(
                     expect_banner = false;
                     buf.clear();
                 }
-                if f.read_line(&mut buf).is_err() {
-                    continue;
+                match f.read_line(&mut buf) {
+                    Ok(n) if n > 0 => {}
+                    _ => {
+                        died("the engine closed its output");
+                        break;
+                    }
                 }
                 // A stored proven result (database / mate range) is kept when the new search does not prove
                 // one: such positions only reach a worker with DH_RESCORE_THRESHOLD raised (to give them child
@@ -236,6 +255,7 @@ fn rescoring_pol1(
                         Ok(v) => ps.sample.value = keep_proven(ps.sample.value, v),
                         Err(_) => {
                             println!("Worker {worker_id} could not parse '{}'", buf.trim());
+                            unparsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }
                     }
@@ -247,6 +267,7 @@ fn rescoring_pol1(
                         }
                         None => {
                             println!("Worker {worker_id} could not parse '{}'", buf.trim());
+                            unparsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             continue;
                         }
                     }
@@ -260,6 +281,10 @@ fn rescoring_pol1(
             let _ = command.wait();
         }));
     }
+
+    // only the workers hold the queue's end now: when they all stop, the producer's send fails instead of
+    // waiting forever
+    drop(work_rx);
 
     // --- producer: same filters as rescoring_data ---
     // the duplicate filter is sized for this input (rescore_filter: every position that can be inserted, not only
@@ -301,6 +326,14 @@ fn rescoring_pol1(
     }
     writer_handle.join().unwrap();
     bar.finish();
+    if engine_died.load(std::sync::atomic::Ordering::Relaxed) {
+        remove_partitions(output, partitions)?;
+        return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "an engine died during the rescoring; no output written"));
+    }
+    let bad = unparsed.load(std::sync::atomic::Ordering::Relaxed);
+    if bad > 0 {
+        println!("{bad} positions dropped: the engine's answer was no valid label");
+    }
 
     // --- shuffle partitions into the final file (with header) ---
     let mut writer = BufWriter::new(File::create(output)?);

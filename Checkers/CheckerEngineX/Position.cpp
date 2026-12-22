@@ -5,7 +5,9 @@
 #include "MoveListe.h"
 #include "types.h"
 #include <cstdint>
+#include <optional>
 #include <sstream>
+#include <stdexcept>
 
 std::optional<Move> Position::get_move(Position orig, Position next) {
   // returns the move leading from position org to next
@@ -32,6 +34,9 @@ void Position::make_move(uint32_t from_index, uint32_t to_index) {
   make_move(move);
 }
 
+// (isdigit is undefined for negative char values)
+static bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
 struct Scanner {
   std::string msg;
   int index{0};
@@ -44,12 +49,12 @@ struct Scanner {
 
     std::string token = "";
     char c = msg[index];
-    if (isdigit(c) && index < msg.size() - 1 && isdigit(msg[index + 1])) {
+    if (is_digit(c) && index < msg.size() - 1 && is_digit(msg[index + 1])) {
       token += c;
       token += msg[index + 1];
       index += 2;
       return token;
-    } else if (isdigit(c)) {
+    } else if (is_digit(c)) {
       token += c;
       index += 1;
       return token;
@@ -68,7 +73,7 @@ struct Scanner {
 
   bool is_square(std::string token) {
     for (char c : token) {
-      if (!isdigit(c))
+      if (!is_digit(c))
         return false;
     }
     int num_square = std::stoi(token);
@@ -114,7 +119,9 @@ Position Position::pos_from_fen(std::string fen_string) {
   else
     position.color = WHITE;
 
-  Color mover;
+  // the side whose pieces are listed; a square before "W" / "B" or listed twice is an error
+  std::optional<Color> mover;
+  uint32_t taken = 0;
 
   while (true) {
     auto token = scanner.get_token();
@@ -139,7 +146,12 @@ Position Position::pos_from_fen(std::string fen_string) {
     }
     if (scanner.is_square(token)) {
       int num_square = std::stoi(token);
-      append_square(position, saw_king, mover, num_square);
+      const uint32_t mask = 1u << (num_square - 1);
+      if (!mover || (taken & mask))
+        throw std::domain_error(
+            (mover ? "Square listed twice: " : "Square without a colour: ") + token);
+      taken |= mask;
+      append_square(position, saw_king, *mover, num_square);
     }
   }
 

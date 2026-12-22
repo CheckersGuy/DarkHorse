@@ -21,13 +21,21 @@ struct PolicyBatchProvider {
 #[pymethods]
 impl PolicyBatchProvider {
     #[new]
-    #[pyo3(signature = (path, size, bsize, shuffle, rotate=false, limit=0, min_pieces=0, low_keep=0.0))]
-    fn new(path: String, size: usize, bsize: usize, shuffle: bool, rotate: bool, limit: u64, min_pieces: u32, low_keep: f64) -> Self {
+    #[pyo3(signature = (path, size, bsize, shuffle, rotate=false, limit=0, min_pieces=0, low_keep=0.0, start_record=0, start_in_pass=0))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(path: String, size: usize, bsize: usize, shuffle: bool, rotate: bool, limit: u64, min_pieces: u32, low_keep: f64,
+           start_record: u64, start_in_pass: u64) -> Self {
         PolicyBatchProvider {
-            loader: PolicyDataLoader::new(path, size, shuffle, rotate, limit, min_pieces, low_keep).expect("Error could not load"),
+            loader: PolicyDataLoader::new(path, size, shuffle, rotate, limit, min_pieces, low_keep, (start_record, start_in_pass)).expect("Error could not load"),
             batch_size: bsize,
             value_clamp: 500,
         }
+    }
+
+    /// (record, records read in this pass) up to which the batches handed out reach into the file; passed to
+    /// the constructor (start_record, start_in_pass) a new loader continues there
+    fn position(&self) -> (u64, u64) {
+        self.loader.position()
     }
 
     /// fill_compact's root values: clamped to +-c (default 500, the NNUE value nets' range); 0 = the stored

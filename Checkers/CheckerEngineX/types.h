@@ -80,10 +80,7 @@ constexpr uint32_t OUTER_RING = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) |
                                 (1 << 19) | (1 << 11);
 constexpr uint32_t CENTER = (1 << 9) | (1 << 10) | (1 << 13) | (1 << 14) |
                             (1 << 17) | (1 << 18) | (1 << 22) | (1 << 21);
-constexpr uint32_t SINGLE_CORNER = (1 << 28) | (1 << 3);
 constexpr uint32_t DOUBLE_CORNER = (1 << 0) | (1 << 4) | (1 << 31) | (1 << 27);
-constexpr std::array<uint32_t, 8> MASK_ROWS = {
-    0xf, 0xf << 4, 0xf << 8, 0xf << 12, 0xf << 16, 0xf << 20, 0xf << 24};
 
 constexpr int LMR_MAX_DEPTH = 64;      // depths beyond this reuse the last row
 constexpr int LMR_MAX_MOVE_INDEX = 40; // MoveListe holds at most 40 moves

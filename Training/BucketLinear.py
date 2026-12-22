@@ -53,6 +53,10 @@ class BucketedMixin:
             for layer in self.layers[1:]:
                 layer.clamp_fused(self.min_weight_hidden,
                                   self.max_weight_hidden)
+            # --ft8: keep the input weights inside the int8 range. The forward pass clamps them too, but a
+            # weight outside gets no gradient there and stayed at the limit for the rest of the run
+            if getattr(self, "ft8", False):
+                self.accu.weight.clamp_(-1.0, 1.0)
 
     def delta_loss(self):
         return sum(l.delta_penalty() for l in self.layers[1:])

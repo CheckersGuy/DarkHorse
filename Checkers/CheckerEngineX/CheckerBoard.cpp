@@ -162,6 +162,8 @@ static void apply_config() {
       tablebase.close_aux();
   }
   TM_ENABLED = c.tm;
+  if (c.book_level > 0)
+    ensure_book(); // in the background, not on the clock of the first book move
   if (first)
     num_draw_scores = 0;
   active = c;
@@ -336,6 +338,10 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
     num_draw_scores = 0;
     last_eval = -INFINITE;
   }
+
+  // a book not loaded yet (a file chosen since the set-up): its loading time counts as used, too
+  if (active.book_level > 0)
+    ensure_book();
 
   const double used_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - entry_time)

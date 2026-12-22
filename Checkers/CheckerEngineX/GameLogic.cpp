@@ -104,27 +104,6 @@ int get_mlh_estimate(Position pos) {
   return mlh_from_raw(mlh_net.evaluate(pos, 0, 0));
 }
 
-std::array<float, MAX_MOVES> get_probability_distribution(MoveListe &liste,
-                                                   Position pos) {
-
-  std::array<float, MAX_MOVES> logits{};
-  int32_t *out = policy.default_state().out_buffer;
-  float sum = 0.0f;
-  for (int i = 0; i < liste.length(); ++i) {
-    if (liste[i].is_capture())
-      continue; // captures already scored separately in oracle
-    Move scored = (pos.color == BLACK) ? liste[i].flipped() : liste[i];
-    const auto index = scored.get_move_encoding();
-    logits[i] = out[index] / 127.0f * POLICY_SCALE;
-    logits[i] = std::exp(logits[i]);
-    sum += logits[i];
-  }
-  for (int i = 0; i < liste.length(); ++i) {
-    logits[i] /= sum;
-  }
-  return logits;
-}
-
 template <typename MlhFn>
 Value blend_mlh(Value eval, Position pos, MlhFn mlh_fn) {
   if (!USE_MLH || pos.piece_count() > MLH_MAX_PIECES)

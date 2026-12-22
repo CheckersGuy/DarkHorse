@@ -184,8 +184,6 @@ Value evaluate(Position pos, Ply ply);
 // (quiet moves unordered, no LMP); 0 = off (default)
 extern int MATERIAL_EVAL_KING;
 
-std::array<float, MAX_MOVES> get_probability_distribution(MoveListe &liste,
-                                                   Position pos);
 
 // bucket schemes of the value / policy net (compile time, see Position::bucket_index):
 // 128 = the embedded nets; other schemes need --value_file / --policy_file

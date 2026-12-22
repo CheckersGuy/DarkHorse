@@ -58,10 +58,6 @@ private:
   membuf _buffer;
 };
 
-Value win_eval(TB_RESULT result, Value score, Position pos);
-Value tempo_white(Position pos);
-Value tempo_black(Position pos);
-
 constexpr static size_t ALIGNMENT = 64;
 
 // Feature-transformer weights: loaded once, shared read-only by all threads.

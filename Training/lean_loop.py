@@ -157,6 +157,10 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
         global_step = ck["global_step"]
         if ck.get("batch"):   # paused inside an epoch: continue that epoch after the saved batch
             start_epoch, skip = ck["epoch"], ck["batch"]
+            ds = getattr(train_loader, "ds", None)
+            if ck.get("data_pos") and hasattr(ds, "resume_at"):
+                ds.resume_at(ck["data_pos"])
+                print(f"training file: continuing at record {ck['data_pos'][0]:,}", flush=True)
         else:
             start_epoch = ck["epoch"] + 1
         print(f"resumed from {last}: epoch {start_epoch}" + (f" after batch {skip}" if skip else "")
@@ -210,6 +214,10 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
                       "state_dict": model.state_dict(), "optimizer_states": [opt.state_dict()],
                       "lr_schedulers": [sched.state_dict()], "hyper_parameters": dict(model.hparams),
                       "loop": "lean"}
+                if averages:
+                    ck["averages"] = averages.state()
+                if getattr(train_loader, "data_pos", None):   # where the training file has been read up to
+                    ck["data_pos"] = train_loader.data_pos
                 torch.save(ck, last + ".tmp")
                 os.replace(last + ".tmp", last)
                 writer.flush()

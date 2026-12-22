@@ -1256,6 +1256,20 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
         self.min_pieces = int(min_pieces or 0)
         self.low_keep = float(low_keep or 0.0)   # share of those positions kept anyway (--low-keep)
         self._served = 0
+        self._start = None       # resume_at(): where the next Rust loader starts reading
+
+    def position(self):
+        """(record, records read in this pass): how far the batches handed out so far reach into the file
+        (up to the shuffling inside a buffer); None with a loader older than 2026-12-22"""
+        p = getattr(self.loader, "position", None)
+        return tuple(p()) if p else None
+
+    def resume_at(self, pos):
+        """the next loader continues at a position() of an earlier run (paused in mid-epoch)"""
+        if hasattr(string_sum.PolicyBatchProvider, "position"):
+            self._start = tuple(pos)
+        else:
+            print("warning: string_sum without start position, reading from the file start", flush=True)
 
     def _make_loader(self):
         loader = self._make_loader_plain()
@@ -1264,6 +1278,10 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
         return loader
 
     def _make_loader_plain(self):
+        if self._start:
+            start, self._start = self._start, None
+            return string_sum.PolicyBatchProvider(self.file_path, self.buffer_size, self.batch_size, self.shuffle,
+                                                  self.rotate, self.limit, self.min_pieces, self.low_keep, *start)
         if self.min_pieces:   # needs the loader with the min_pieces option (2026-12-06)
             return string_sum.PolicyBatchProvider(self.file_path, self.buffer_size, self.batch_size, self.shuffle,
                                                   self.rotate, self.limit, self.min_pieces, self.low_keep)
@@ -1807,6 +1825,7 @@ class ThreadedBatchLoader:
         self.compact = compact
         self._free = None
         self._ready = None
+        self.data_pos = None
 
     def __len__(self):
         return len(self.ds)
@@ -1857,6 +1876,7 @@ class ThreadedBatchLoader:
                 if self.kind == "value" or self.compact:
                     try:
                         slot["n"] = self.ds.fill_compact_into(slot)
+                        slot["data_pos"] = self.ds.position() if hasattr(self.ds, "position") else None
                     except StopIteration:
                         ready.put(None)
                         return
@@ -1908,6 +1928,7 @@ class ThreadedBatchLoader:
             if isinstance(item, BaseException):
                 raise item
             slot = item
+            self.data_pos = slot.get("data_pos")     # file position after this batch (lean_loop checkpoints)
             if self.kind == "value":
                 n = slot["n"]
                 g = {k: slot[k].to(dev, non_blocking=True) for k in ("pos", "evals", "buckets")}

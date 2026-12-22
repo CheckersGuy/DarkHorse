@@ -26,6 +26,11 @@ pub struct PolicyBlock {
     pub data: Vec<u8>,
     pub offsets: Vec<u64>,
     pub order: Vec<u32>,
+    /// (file index of the next record, records read in the pass) before and after reading the buffer
+    pub from: (u64, u64),
+    pub to: (u64, u64),
+    /// records read from the file for the buffer (with --min-pieces more than it holds)
+    pub read: u64,
 }
 
 /// Raw record accessors (POL1: wp, bp, k u32; color i8; mlh i16; result i8; value i16;
@@ -96,6 +101,7 @@ pub struct PolicyDataLoader {
     block: Option<PolicyBlock>,
     pub num_samples: u64,
     rx: std::sync::mpsc::Receiver<std::io::Result<PolicyBlock>>,
+    start: (u64, u64),
 }
 
 /// Every INDEX_STRIDE-th record's byte offset is remembered during the first pass
@@ -113,12 +119,20 @@ impl PolicyDataLoader {
     /// no positions the 8-piece tablebase answers in play), except a random share `low_keep`
     /// (0 = skip all; e.g. 0.2 keeps every fifth: like loss weight 0.2 for them, but without
     /// computing the rest). The passes and their order are unchanged, the buffers hold fewer records.
-    pub fn new(path: String, capacity: usize, shuffle: bool, rotate: bool, limit: u64, min_pieces: u32, low_keep: f64) -> std::io::Result<Self> {
+    /// `start`: continue at a position() of an earlier loader (record, records read in the pass); (0, 0) = the
+    /// file start. The records before it are walked over once (they have variable length).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(path: String, capacity: usize, shuffle: bool, rotate: bool, limit: u64, min_pieces: u32, low_keep: f64,
+               start: (u64, u64)) -> std::io::Result<Self> {
         let file_len = std::fs::metadata(&path)?.len();
         let mut reader = BufReader::with_capacity(8 << 20, File::open(&path)?);
         let header_count = read_policy_header(&mut reader)?;
         let num_samples = if limit > 0 { std::cmp::min(limit, header_count) } else { header_count };
         let limited = num_samples < header_count;
+        if start.0 > num_samples || start.1 > num_samples {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "the start position lies behind the end of the training file"));
+        }
         let capa = std::cmp::min(num_samples as usize, capacity);
         // rendezvous channel: at most one finished buffer waits besides the one in use
         // shuffle buffers prepared ahead of the one in use: the thread blocks once this many
@@ -134,12 +148,29 @@ impl PolicyDataLoader {
             let mut index: Vec<(u64, u64)> = Vec::new(); // (ordinal, byte offset)
             let mut index_done = false;
             let mut avg_len: usize = 64;
+            // continue an earlier run: walk to its position (record heads only), collecting the index
+            while ordinal < start.0 {
+                if rotate && ordinal % INDEX_STRIDE == 0 {
+                    index.push((ordinal, pos));
+                }
+                let mut head = [0u8; 19];
+                let step = reader.read_exact(&mut head).and_then(|_| reader.seek_relative(4 * head[18] as i64));
+                if let Err(e) = step {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+                pos += 19 + 4 * head[18] as u64;
+                ordinal += 1;
+            }
+            in_pass = in_pass.max(start.1);
             loop {
+                let from = (ordinal, in_pass);
                 let mut data: Vec<u8> = Vec::with_capacity(capa * (avg_len + 8));
                 let mut offsets: Vec<u64> = Vec::with_capacity(capa);
                 for _ in 0..capa {
                     if rotate && in_pass == num_samples {
-                        index_done = true;
+                        // (complete, unless the run was resumed behind records not walked over yet)
+                        index_done = index.last().map_or(true, |l| l.0 + INDEX_STRIDE >= num_samples);
                         in_pass = 0;
                         if !index.is_empty() {
                             let (o, p) = index[rng.gen_range(0..index.len())];
@@ -163,7 +194,7 @@ impl PolicyDataLoader {
                             index_done = true;
                         }
                     }
-                    if rotate && !index_done && ordinal % INDEX_STRIDE == 0 {
+                    if rotate && !index_done && ordinal % INDEX_STRIDE == 0 && index.last().map_or(true, |l| ordinal > l.0) {
                         index.push((ordinal, pos));
                     }
                     // raw record: 19 header bytes (incl. the child count), then 4 per child
@@ -208,7 +239,7 @@ impl PolicyDataLoader {
                     offsets = o2;
                 }
                 let order: Vec<u32> = (0..(offsets.len() - 1) as u32).collect();
-                if tx.send(Ok(PolicyBlock { data, offsets, order })).is_err() {
+                if tx.send(Ok(PolicyBlock { data, offsets, order, from, to: (ordinal, in_pass), read: capa as u64 })).is_err() {
                     return; // loader dropped
                 }
             }
@@ -217,7 +248,25 @@ impl PolicyDataLoader {
             block: None,
             num_samples,
             rx,
+            start,
         })
+    }
+
+    /// How far the records handed out reach into the file: (index of the next record, records read in this
+    /// pass). A buffer is shuffled, so inside it this is its share handed out so far: a loader started there
+    /// repeats a few records of the buffer and leaves out as many.
+    pub fn position(&self) -> (u64, u64) {
+        let Some(b) = &self.block else { return self.start };
+        let held = (b.offsets.len() - 1).max(1) as u64;
+        let left = (b.read as u128 * b.order.len() as u128 / held as u128) as u64; // records still to come
+        let n = self.num_samples;
+        let in_pass = |v: u64| if v > n { v % n } else { v }; // (without rotation the count runs on)
+        if left <= b.to.1 {
+            ((b.to.0 + n - left) % n, in_pass(b.to.1 - left)) // the pass the buffer ends in
+        } else {
+            let done = b.read - left;
+            ((b.from.0 + done) % n, in_pass(b.from.1 + done)) // the pass before
+        }
     }
 
     fn refill(&mut self) -> std::io::Result<()> {
