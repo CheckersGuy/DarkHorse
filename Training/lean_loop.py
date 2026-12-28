@@ -252,6 +252,8 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
                 model.validation_step(vb, j)
                 n_val += 1
         val_loss = log.acc.get("val/loss", (0.0, 1.0))
+        hlm = log.acc.get("val/hl_mse")
+        act = [log.acc.get(f"val/active_{k}") for k in ("blocks", "neurons")]   # value net only
         # mean training loss of the epoch (logging steps), stored next to the validation metrics
         train_epoch = log.epoch_loss_sum / log.epoch_loss_n if log.epoch_loss_n else float("nan")
         log.epoch_loss_sum, log.epoch_loss_n = 0.0, 0
@@ -323,7 +325,10 @@ def fit(model, train_loader, val_loader, run, max_epochs, ckpt_dir, resume=False
               f"({(n_train - first) / train_time:.1f} it/s), {n_val} val batches, val/loss {vl:.4f}"
               + (f", train/loss {train_epoch:.6f}" if train_epoch == train_epoch else "")
               + "".join(f", {k} {v:.6f}" for k, v in avg_losses.items())
-              + "".join(f", {k}/loss {v:.6f}" for k, v in extra_losses.items()), flush=True)
+              + "".join(f", {k}/loss {v:.6f}" for k, v in extra_losses.items())
+              + (f", active blocks {float(act[0][0] / act[0][1]):.1f} of {model.l1 // 4}, "
+                 f"active neurons {float(act[1][0] / act[1][1]):.1f}" if all(act) else "")
+              + (f", categorical head {float(hlm[0] / hlm[1]):.6f}" if hlm else ""), flush=True)
     writer.close()
     for loader in (train_loader, val_loader, *(ld for _, ld in extra_val)):     # clean thread shutdown (see close())
         if hasattr(loader, "close"):

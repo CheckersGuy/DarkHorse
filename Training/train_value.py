@@ -54,6 +54,19 @@ if __name__ == "__main__":
     ap.add_argument("--ft8", action="store_true",
                     help="8-bit input layer: accumulator weights limited to int8 (engine: int8 updates); "
                          "pass it again with --resume")
+    ap.add_argument("--block-penalty", type=float, default=0.0,
+                    help="blocked activation sparsity: adds this times the sum of the norms of the blocks of four "
+                         "neighbouring accumulator outputs to the loss, so that the engine can skip more blocks "
+                         "(0 = off; try 1e-4, then 3e-4). The logged losses stay without it. The net needs its own "
+                         "neuron permutation afterwards; pass it again with --resume")
+    ap.add_argument("--block-sat", type=float, default=0.0,
+                    help="with --block-penalty: the penalty of one block levels off at this norm (norm n counts "
+                         "S * n / (n + S)), so blocks that are clearly in use are hardly pushed down (0 = off)")
+    ap.add_argument("--hl-bins", type=int, default=0,
+                    help="residual net: a second, categorical output with N win-probability buckets (e.g. 101), trained "
+                         "next to the normal one and dropped at the export (0 = off; pass it again with --resume)")
+    ap.add_argument("--hl-weight", type=float, default=0.02, help="--hl-bins: weight of its cross-entropy")
+    ap.add_argument("--hl-sigma", type=float, default=0.75, help="--hl-bins: width of the target in buckets")
     ap.add_argument("--buckets", type=int, default=128, choices=(1, 12, 32, 36, 128, 2561, 2562, 512, 1282, 1283, 1284, 1285, 1286),
                     help="bucket scheme (Position::bucket_index): 128 central squares (the engine's), "
                          "1 none, 12 piece count, 32 piece bands x kings, 36 piece count x material")
@@ -82,6 +95,11 @@ if __name__ == "__main__":
     ap.add_argument("--low-keep", type=float, default=0.0,
                     help="with --min-pieces: keep this random share of the positions below it (e.g. 0.2, like "
                          "loss weight 0.2 for them without computing the rest; 0 = skip all)")
+    ap.add_argument("--threat-keep", type=float, default=1.0,
+                    help="keep only this random share of the positions in which the opponent could capture "
+                         "(1 = all; pass it again with --resume); an epoch keeps its number of batches")
+    ap.add_argument("--extra-val", nargs="*", default=[], metavar="NAME=FILE",
+                    help="further validation files, logged as val_NAME/*")
     ap.add_argument("--buffer-size", type=int, default=5_000_000,
                     help="shuffle buffer of the training loader (samples)")
     ap.add_argument("--no-cudagraphs", dest="cudagraphs", action="store_false",
@@ -117,6 +135,10 @@ if __name__ == "__main__":
                                       res_buckets=args.res_buckets, res_depth=args.res_depth, lut_act=args.lut_act)
     assert not args.lut_act or args.residual, "--lut-act needs --residual"
     model.ft8 = args.ft8
+    model.block_penalty = args.block_penalty
+    model.block_sat = args.block_sat
+    if args.hl_bins:
+        model.add_hl_head(args.hl_bins, args.hl_weight, args.hl_sigma)
     model.opt_name = args.optimizer
     model.weight_decay = args.weight_decay
     model.base_lr = args.lr
@@ -131,7 +153,9 @@ if __name__ == "__main__":
     model.gamma = 0.93 ** (29 / max(1, args.max_epochs - 1))
     print(f"lr schedule: {args.schedule}, {args.max_epochs} epochs, peak lr {args.lr:.1e}, "
           f"final lr {args.lr * 0.93 ** 29:.2e}" + (f", gamma {model.gamma:.4f}" if args.schedule == "step" else ""))
-    data = Experimental.PolicyLitDataModule(num_buckets=args.buckets, train_data=args.train, train_limit=args.train_limit, train_min_pieces=args.min_pieces, train_low_keep=args.low_keep, val_data=args.val,
+    if args.block_penalty:
+        print(f"block penalty {args.block_penalty:g} (blocks of {model.BLOCK} accumulator outputs)")
+    data = Experimental.PolicyLitDataModule(num_buckets=args.buckets, train_data=args.train, train_limit=args.train_limit, train_min_pieces=args.min_pieces, train_low_keep=args.low_keep, train_threat_keep=args.threat_keep, val_data=args.val,
                                             batch_size=args.batch_size,
                                             buffer_size=args.buffer_size, kind="value",
                                             rotate=args.rotate_epochs)
@@ -142,7 +166,12 @@ if __name__ == "__main__":
         limits = dict(limit_train_batches=args.limit_batches, limit_val_batches=0)
     if args.limit_val_batches is not None:
         limits["limit_val_batches"] = args.limit_val_batches
+    extra_val = []
+    for spec in args.extra_val:
+        name, path = spec.split("=", 1)
+        extra_val.append((f"_{name}", Experimental.ThreadedBatchLoader(
+            Experimental.PolicyBatchDataSet(args.batch_size, 10**9, path, False, one_pass=True), kind="value", num_buckets=args.buckets)))
     lean_loop.fit(model, data.train_dataloader(), data.val_dataloader(), run,
                   max_epochs=1 if args.fast_dev else args.max_epochs,
                   ckpt_dir=ckpt_dir, resume=args.resume, precision=args.precision, avg=args.avg,
-                  avg_opts=dict(ema_half=args.ema_half, swa_start=args.swa_start), **limits)
+                  avg_opts=dict(ema_half=args.ema_half, swa_start=args.swa_start), extra_val=extra_val, **limits)

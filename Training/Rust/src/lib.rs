@@ -21,12 +21,12 @@ struct PolicyBatchProvider {
 #[pymethods]
 impl PolicyBatchProvider {
     #[new]
-    #[pyo3(signature = (path, size, bsize, shuffle, rotate=false, limit=0, min_pieces=0, low_keep=0.0, start_record=0, start_in_pass=0))]
+    #[pyo3(signature = (path, size, bsize, shuffle, rotate=false, limit=0, min_pieces=0, low_keep=0.0, start_record=0, start_in_pass=0, threat_keep=1.0))]
     #[allow(clippy::too_many_arguments)]
     fn new(path: String, size: usize, bsize: usize, shuffle: bool, rotate: bool, limit: u64, min_pieces: u32, low_keep: f64,
-           start_record: u64, start_in_pass: u64) -> Self {
+           start_record: u64, start_in_pass: u64, threat_keep: f64) -> Self {
         PolicyBatchProvider {
-            loader: PolicyDataLoader::new(path, size, shuffle, rotate, limit, min_pieces, low_keep, (start_record, start_in_pass)).expect("Error could not load"),
+            loader: PolicyDataLoader::new(path, size, shuffle, rotate, limit, min_pieces, low_keep, (start_record, start_in_pass), threat_keep).expect("Error could not load"),
             batch_size: bsize,
             value_clamp: 500,
         }

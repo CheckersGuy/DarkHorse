@@ -580,6 +580,23 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
     # first hidden layer's clipped outputs c (0..127), i.e. 2*L2 inputs (Stockfish-style). SPRT on
     # 3-epoch nets: +0.9 +- 1.5 (H0); kept for the 4B net by the owner's decision (2026-12-03).
     dual_act = False
+    # blocked activation sparsity (--block-penalty, value net): the engine's first hidden layer skips blocks
+    # of four neighbouring accumulator outputs that are all zero (LinearSparse.h). The training loss gets
+    # block_penalty * _block_norm(h), which pushes whole blocks to zero together. 0 = off, same graph as before.
+    block_penalty = 0.0
+    block_sat = 0.0
+    BLOCK = 4
+    # categorical value head used in training only (--hl-bins, residual value net): see ValueNetwork.add_hl_head
+    hl_bins = 0
+
+    def _block_norm(self, h, eps=1e-6):
+        """sum over the blocks of their Euclidean norm (accumulator outputs h in 0..126, 127 = 1.0), mean per
+        position; an all-zero block counts 0"""
+        g = h.view(h.shape[0], -1, self.BLOCK) / 127.0
+        n = (g.pow(2).sum(dim=-1) + eps).sqrt() - eps ** 0.5
+        if self.block_sat:
+            n = self.block_sat * n / (n + self.block_sat)
+        return n.sum(dim=-1).mean()
 
     @staticmethod
     def _ste(v, q):
@@ -670,7 +687,7 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
                              for i in range(self.res_depth)])
         return t.cpu().numpy().astype(np.uint8)
 
-    def _forward_qat(self, x, blocks):
+    def _forward_qat(self, x, blocks, aux=None):
         """Engine arithmetic (Network.h / Layer.h / LinearSparse.h / Simd.h), computed
         in integer units so every intermediate value is exact in fp32:
         accumulator int16 = round(127 w), a = clamp(acc, 0, 127), input of layer one
@@ -684,6 +701,8 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         ax, ay = a.split(self.l1, dim=1)
         p = ax * ay / 128.0
         h = self._ste(p, torch.floor(p))
+        if aux is not None:
+            aux.append(h)       # input of the first hidden layer (block penalty, statistics)
         blk_rows, blk_bucket, pos = blocks
         h = torch.cat([h, h.new_zeros(1, h.shape[1])])[blk_rows]
         if getattr(self, "residual", False):
@@ -692,6 +711,8 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
                 band = torch.bucketize(x.sum(dim=1), torch.tensor(self.RES_BAND_EDGES, device=x.device, dtype=x.dtype))
                 cb = torch.cat([band, band.new_zeros(1)])[blk_rows]
             h = self._forward_residual(h, blk_bucket, cb)
+            if aux is not None and self.hl_bins:
+                aux.append(h.reshape(-1, h.shape[-1])[pos])     # [B, depth * 2 * L2]: what the output layer reads
             y = (self._qat_row_layer(self.output, h, cb) if cb is not None
                  else self._qat_block_layer(self.output, h, blk_bucket)) / 64.0
             # value net: truncated (sum / 64), policy net: floor (sum >> 6), as the engine's QLayer
@@ -707,17 +728,20 @@ class PolicyNetwork(BucketedMixin, pl.LightningModule):
         y = self._ste(y, torch.trunc(y) if self.n_out == 1 else torch.floor(y)) / 127.0
         return y.reshape(-1, y.shape[-1])[pos]
 
-    def forward(self, x, buckets, blocks=None):
+    def forward(self, x, buckets, blocks=None, aux=None):
         """blocks = (blk_rows, blk_bucket, pos) from bucket_blocks(): only the
         sample's own bucket is computed (same result as the dense path, ~3.5x
-        faster). Without blocks: dense path over all buckets + select."""
+        faster). Without blocks: dense path over all buckets + select.
+        aux: a list that receives the accumulator outputs [B, l1] in engine units (0..126)."""
         if self.qat:
             if blocks is None:
                 blocks = bucket_blocks_gpu(buckets, self.num_buckets)
-            return self._forward_qat(x, blocks)
+            return self._forward_qat(x, blocks, aux)
         ac = torch.clamp(self.accu(x), 0.0, 1.0)
         ac_x, ac_y = ac.split(self.l1, dim=1)
         ac_out = ac_x.mul(ac_y) * (127.0 / 128.0)
+        if aux is not None:
+            aux.append(ac_out * 127.0)
 
         if blocks is not None:
             blk_rows, blk_bucket, pos = blocks
@@ -1110,15 +1134,48 @@ class ValueNetwork(PolicyNetwork):
         self.output = BucketLinear(L3, 1, self.num_buckets)
         self.layers = [self.accu, self.layer_one, self.layer_sec, self.output]
 
-    def _logit(self, batch):
+    hl_weight, hl_sigma = 0.02, 0.75
+
+    def add_hl_head(self, bins, weight, sigma):
+        """second output for the training only: `bins` logits over equal win-probability buckets of [0, 1] from the
+        activations the output layer reads, one weight set per piece-count bucket, float (not quantised, not in
+        self.layers, so neither clamped nor exported: the net and the engine stay as they are). Its HL-Gauss loss
+        (Farebrother et al. 2024; train_transformer.py --value-bins) is added with `weight`."""
+        assert self.residual and self.res_buckets == len(self.RES_BAND_EDGES) + 1
+        self.hl_bins, self.hl_weight, self.hl_sigma = bins, weight, sigma
+        self.hl_head = BucketLinear(self.res_depth * 2 * L2, bins, self.res_buckets)
+
+    def _hl_logits(self, a, x):
+        band = torch.bucketize(x.sum(dim=1), torch.tensor(self.RES_BAND_EDGES, device=x.device, dtype=x.dtype))
+        layer = self.hl_head
+        W = layer.shared_weight.unsqueeze(0) + layer.delta_weight                       # [k, bins, in]
+        z = torch.einsum("bi,koi->bko", a / 127.0, W) + layer.shared_bias + layer.delta_bias
+        return z.gather(1, band.view(-1, 1, 1).expand(-1, 1, z.shape[-1])).squeeze(1)   # [B, bins]
+
+    def _hl_loss(self, z, target):
+        """cross-entropy against a Gaussian (sigma bucket widths) around the label's win probability"""
+        n = z.shape[-1]
+        edges = torch.arange(n + 1, device=z.device, dtype=torch.float32) / n
+        cdf = torch.special.ndtr((edges[None, :] - target[:, None]) / (self.hl_sigma / n))
+        t = cdf[:, 1:] - cdf[:, :-1]
+        t = t / t.sum(-1, keepdim=True).clamp(min=1e-12)
+        return -(t * F.log_softmax(z.float(), -1)).sum(-1).mean()
+
+    def _logit(self, batch, aux=None):
         evals, buckets, x = batch[:3]
         blocks = tuple(batch[3:6]) if len(batch) >= 6 else bucket_blocks_gpu(buckets, self.num_buckets)
-        return self.forward(x, buckets, blocks).view(-1), evals.view(-1), x
+        return self.forward(x, buckets, blocks, aux).view(-1), evals.view(-1), x
 
     def _train_loss(self, batch):
-        logit, ev, _ = self._logit(batch)
+        aux = [] if self.block_penalty or self.hl_bins else None
+        logit, ev, x = self._logit(batch, aux)
         target = torch.sigmoid(ev / self.EVAL_SCALE)
-        return (torch.sigmoid(logit) - target).pow(2).mean()
+        loss = (torch.sigmoid(logit) - target).pow(2).mean()
+        if self.block_penalty:
+            loss = loss + self.block_penalty * self._block_norm(aux[0])
+        if self.hl_bins:
+            loss = loss + self.hl_weight * self._hl_loss(self._hl_logits(aux[1], x), target)
+        return loss
 
     TIE_TOL = 10.0   # cp: a choice this close to the best child counts as correct
 
@@ -1168,7 +1225,8 @@ class ValueNetwork(PolicyNetwork):
         return (best - chosen)[keep]
 
     def _shared_step(self, batch, stage):
-        logit, ev, x = self._logit(batch)
+        aux = []
+        logit, ev, x = self._logit(batch, aux)
         n = ev.numel()
         pred = torch.sigmoid(logit)
         target = torch.sigmoid(ev / self.EVAL_SCALE)
@@ -1185,11 +1243,38 @@ class ValueNetwork(PolicyNetwork):
                 "bias": err.mean(),
                 "pred_mean": pred.mean(),
                 "target_mean": target.mean(),
+                # what the engine's first hidden layer computes: blocks of 4 with a non-zero output, in the
+                # order of the training (scripts/compute_permutation.py or sort_neurons lowers it further)
+                "active_blocks": (aux[0].view(n, -1, self.BLOCK) != 0).any(dim=-1).sum(dim=-1).float().mean(),
+                "active_neurons": (aux[0] != 0).sum(dim=-1).float().mean(),
             }
+        # the logged loss stays the plain one (comparable with every other run); the penalty is logged apart
+        if is_train and self.block_penalty:
+            penalty = self.block_penalty * self._block_norm(aux[0])
+            stats["block_penalty"] = penalty.detach()
         self.log(f"{stage}/loss", loss.detach(), on_step=is_train, on_epoch=not is_train,
                  prog_bar=True, batch_size=n)
         for k, v in stats.items():
             self.log(f"{stage}/{k}", v, on_step=is_train, on_epoch=not is_train, batch_size=n)
+        if self.hl_bins:
+            z = self._hl_logits(aux[1], x)
+            hl = self.hl_weight * self._hl_loss(z, target)
+            with torch.no_grad():   # squared error of the head's mean, comparable with the loss of the normal output
+                c = (torch.arange(self.hl_bins, device=z.device) + 0.5) / self.hl_bins
+                e = ((torch.softmax(z.float(), -1) * c).sum(-1) - target).pow(2).mean()
+            self.log(f"{stage}/hl_mse", e, on_step=is_train, on_epoch=not is_train, batch_size=n)
+            if is_train:            # how hard each of the two losses pulls on the input layer
+                g = [torch.autograd.grad(l, self.accu.weight, retain_graph=True)[0].norm() for l in (loss, hl)]
+                self.log("train/hl_loss", hl.detach() / self.hl_weight, on_step=True, batch_size=n)
+                self.log("train/hl_grad_ratio", g[1] / g[0].clamp_min(1e-12), on_step=True, batch_size=n)
+                self._hl_seen = getattr(self, "_hl_seen", []) + [torch.stack([g[1] / g[0].clamp_min(1e-12), e])]
+                if len(self._hl_seen) == 20:
+                    q = torch.stack(self._hl_seen).mean(0).tolist()
+                    self._hl_seen = []
+                    print(f"  categorical head: gradient {q[0]:.2f} x the normal loss's, squared error {q[1]:.6f}", flush=True)
+                loss = loss + hl
+        if is_train and self.block_penalty:
+            loss = loss + penalty
         if len(batch) == 4:
             regret = self.value_choice(*batch[3], n)
             if regret.numel():
@@ -1228,7 +1313,7 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
     Use it for validation so every validation epoch sees the same samples."""
 
     def __init__(self, batch_size, buffer_size, file_path, shuffle=True, one_pass=False,
-                 rotate=False, limit=0, min_pieces=0, low_keep=0.0, value_clamp=500):
+                 rotate=False, limit=0, min_pieces=0, low_keep=0.0, value_clamp=500, threat_keep=1.0):
         super().__init__()
         # fill_compact's root values clamped to +-value_clamp (0: not clamped; needs the loader of 2026-12-12)
         self.value_clamp = int(value_clamp)
@@ -1255,6 +1340,8 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
         # epoch keeps its number of batches (num_samples / batch size), i.e. the same compute
         self.min_pieces = int(min_pieces or 0)
         self.low_keep = float(low_keep or 0.0)   # share of those positions kept anyway (--low-keep)
+        # share kept of the positions in which the opponent could capture (--threat-keep, 1 = all)
+        self.threat_keep = float(threat_keep)
         self._served = 0
         self._start = None       # resume_at(): where the next Rust loader starts reading
 
@@ -1278,6 +1365,10 @@ class PolicyBatchDataSet(torch.utils.data.IterableDataset):
         return loader
 
     def _make_loader_plain(self):
+        if self.threat_keep < 1.0:   # needs the loader of 2026-12-27
+            start, self._start = self._start or (0, 0), None
+            return string_sum.PolicyBatchProvider(self.file_path, self.buffer_size, self.batch_size, self.shuffle, self.rotate,
+                                                  self.limit, self.min_pieces, self.low_keep, *start, self.threat_keep)
         if self._start:
             start, self._start = self._start, None
             return string_sum.PolicyBatchProvider(self.file_path, self.buffer_size, self.batch_size, self.shuffle,
@@ -1972,12 +2063,12 @@ class PolicyLitDataModule(pl.LightningDataModule):
     """kind="value": the same POL1 files for the value net (root value as target)"""
 
     def __init__(self, train_data, val_data, buffer_size=5_000_000, batch_size=8192,
-                 kind="policy", rotate=True, train_limit=0, num_buckets=128, train_min_pieces=0, train_low_keep=0.0):
+                 kind="policy", rotate=True, train_limit=0, num_buckets=128, train_min_pieces=0, train_low_keep=0.0, train_threat_keep=1.0):
         super().__init__()
         self.kind = kind
         self.num_buckets = num_buckets
         self.train_set = PolicyBatchDataSet(
-            batch_size, buffer_size, train_data, True, rotate=rotate, limit=train_limit, min_pieces=train_min_pieces, low_keep=train_low_keep)
+            batch_size, buffer_size, train_data, True, rotate=rotate, limit=train_limit, min_pieces=train_min_pieces, low_keep=train_low_keep, threat_keep=train_threat_keep)
         self.val_set = PolicyBatchDataSet(
             batch_size, 10**9, val_data, False, one_pass=True)
 

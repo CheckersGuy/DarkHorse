@@ -119,11 +119,13 @@ impl PolicyDataLoader {
     /// no positions the 8-piece tablebase answers in play), except a random share `low_keep`
     /// (0 = skip all; e.g. 0.2 keeps every fifth: like loss weight 0.2 for them, but without
     /// computing the rest). The passes and their order are unchanged, the buffers hold fewer records.
+    /// `threat_keep` < 1: of the records whose opponent (the side not to move) could capture only this random
+    /// share is kept: the search evaluates such positions half as often as the data holds them.
     /// `start`: continue at a position() of an earlier loader (record, records read in the pass); (0, 0) = the
     /// file start. The records before it are walked over once (they have variable length).
     #[allow(clippy::too_many_arguments)]
     pub fn new(path: String, capacity: usize, shuffle: bool, rotate: bool, limit: u64, min_pieces: u32, low_keep: f64,
-               start: (u64, u64)) -> std::io::Result<Self> {
+               start: (u64, u64), threat_keep: f64) -> std::io::Result<Self> {
         let file_len = std::fs::metadata(&path)?.len();
         let mut reader = BufReader::with_capacity(8 << 20, File::open(&path)?);
         let header_count = read_policy_header(&mut reader)?;
@@ -218,6 +220,14 @@ impl PolicyDataLoader {
                     if min_pieces > 0 {
                         let pieces = (rec::u32_at(&data[start..], 0) | rec::u32_at(&data[start..], 4)).count_ones();
                         if pieces < min_pieces && !(low_keep > 0.0 && rng.gen::<f64>() < low_keep) {
+                            data.truncate(start);
+                            continue;
+                        }
+                    }
+                    if threat_keep < 1.0 {
+                        let mut p = rec::position(&data[start..]);
+                        p.color = -p.color;
+                        if p.has_capture() && rng.gen::<f64>() >= threat_keep {
                             data.truncate(start);
                             continue;
                         }
