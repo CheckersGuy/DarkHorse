@@ -109,7 +109,7 @@ std::string describe_database(const std::string &path, bool aux) {
          std::to_string(max_pieces) + " pieces in " + path;
 }
 
-TB_RESULT TableBase::probe(Position pos) {
+TB_RESULT TableBase::probe(Position pos, bool cached_only) {
   // the kingsrow wld database does not have a valid value for any positions
   // where side-to-move can capture the kingsrow database only has valid
   // values for positions with at most 5 pieces on one side (6 in the 12-piece database)
@@ -134,7 +134,7 @@ TB_RESULT TableBase::probe(Position pos) {
   EGDB_BITBOARD normal;
   normal.normal = board;
   auto val = handle->lookup(
-      handle, &normal, ((pos.color == BLACK) ? EGDB_BLACK : EGDB_WHITE), 0);
+      handle, &normal, ((pos.color == BLACK) ? EGDB_BLACK : EGDB_WHITE), cached_only ? 1 : 0);
 
   if (val == EGDB_UNKNOWN)
     return TB_RESULT::UNKNOWN;

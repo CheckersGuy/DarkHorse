@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -84,6 +85,19 @@ void set_num_threads(int n);
 int get_num_threads();
 
 ThreadData &main_td();
+
+// Runs job(1) .. job(n) on helper threads while the caller does its own part. The helpers stay
+// alive between the searches (creating 23 threads takes ~2 ms, much of a 10 ms move) and end
+// after HELPER_IDLE_SECONDS without work. The destructor waits until all jobs have returned.
+constexpr int HELPER_IDLE_SECONDS = 5;
+class HelperJobs {
+public:
+  HelperJobs(int n, std::function<void(int)> job);
+  ~HelperJobs() { wait(); }
+  HelperJobs(const HelperJobs &) = delete;
+  HelperJobs &operator=(const HelperJobs &) = delete;
+  void wait();
+};
 
 uint64_t total_nodes();
 

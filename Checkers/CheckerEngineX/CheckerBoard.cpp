@@ -69,15 +69,21 @@ static void ensure_book() {
 }
 Board game_board;
 
+// the position of the last search with its history (game_board: the same after the engine's move)
+static Board search_board;
+// the last positions of this game, newest last: per search the position and the one after the
+// engine's move (the last five moves of a game)
+static std::vector<Position> recent;
+
 int num_draw_scores = 0;
 Position previous;
 // embedded nets, compressed: .dhn = NetPack (netpack_tool.cpp) of the .quant
 // files of the same name, decoded and verified at startup (NetPack.h)
 INCBIN(mlh_net, "sharing_mlh_25.dhn");
 INCBIN(mlh_perm, "sharing_mlh_25.perm"); // neuron permutation (sparsity)
-INCBIN(network, "value2048_res8_4b.dhn");
+INCBIN(network, "value2048_res8_rel40.dhn");
 INCBIN(network_perm,
-       "value2048_res8_4b.perm"); // neuron permutation (sparsity)
+       "value2048_res8_rel40.perm"); // neuron permutation (sparsity)
 INCBIN(policy, "policy_ft8_1B40_998.5M-ema_39.dhn");
 INCBIN(policy_perm, "policy_ft8_1B40_998.5M-ema_39.perm"); // neuron permutation (sparsity)
 
@@ -251,6 +257,26 @@ extern "C" DH_EXPORT int dh_bench(int depth, char reply[1024]) {
   return 1;
 }
 
+// the moves (at most `plies`) that lead from one position to another; false if there are none
+static bool find_line(const Position &from, const Position &to, int plies, std::vector<Move> &line) {
+  if (from == to)
+    return true;
+  if (plies == 0 || to.piece_count() > from.piece_count())
+    return false;
+  Position p = from;
+  MoveListe liste;
+  get_moves(p, liste);
+  for (auto m : liste) {
+    Position next = from;
+    next.make_move(m);
+    line.push_back(m);
+    if (find_line(next, to, plies - 1, line))
+      return true;
+    line.pop_back();
+  }
+  return false;
+}
+
 extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
                                  char str[1024], int *playnow, int info,
                                  int moreinfo, struct CBmove *move) {
@@ -273,23 +299,6 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
   std::unique_lock<std::mutex> engine_lock(engine_mutex);
   if (!setup_done || config_dirty)
     apply_config();
-
-  // new game: clear the TT (entries carried over from the previous game misled
-  // the first move of a game in a CheckerBoard match). The reset flag and the
-  // new-position check below usually both fire; clear once (128 MB ~ 11 ms)
-  bool cleared = false;
-  auto clear_tt = [&]() {
-    if (cleared)
-      return;
-    TT.clear();
-    TT.age_counter = 0;
-    cleared = true;
-  };
-  if ((info & CB_RESET_MOVES)) {
-    game_board = Board(Position::get_start_position());
-    clear_tt();
-    num_draw_scores = 0;
-  }
 
   glob.playnow = playnow;
   glob.reply = str;
@@ -321,23 +330,54 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
     }
   }
   temp.color = (color == CB_BLACK) ? BLACK : WHITE;
-  // CheckerBoard Bug
-  auto m = Position::get_move(game_board.get_position(), temp);
 
-  if (temp.piece_count() > game_board.get_position().piece_count()) {
-    clear_tt(); // new game
-    game_board = Board(temp);
+  // Which game is this? CheckerBoard passes only a position, and sets CB_RESET_MOVES not only for a
+  // new game but also after every step back or forward ("Analyze Game" goes back one move before each
+  // search), so the flag alone says nothing about the hash table. The position belongs to the game of
+  // the last searches if it is
+  // - the engine's last move or a reply to it (a game; the engine playing both sides),
+  // - the last position itself or at most two plies after it (analysis: CheckerBoard does not play
+  //   the engine's move there),
+  // - one of the last positions or one ply after it (moves taken back, another one played), or
+  // - at most two plies before the last position (steps back, "Analyze Game").
+  // Then the table is kept; it is cleared at a new game (entries of the previous game misled the
+  // first move of a game in a match: 21-17 instead of 27-24 against Kingsrow).
+  const bool reset = (info & CB_RESET_MOVES) != 0;
+  bool same_game = false, known_line = false; // known_line: with the moves before the position
+  if (!recent.empty() && !(reset && temp == Position::get_start_position())) {
+    std::vector<Move> line;
+    if (find_line(game_board.get_position(), temp, 1, line)) {
+      known_line = true;
+    } else if (find_line(search_board.get_position(), temp, 2, line)) {
+      game_board = search_board;
+      known_line = true;
+    }
+    for (auto m : line)
+      game_board.play_move(m);
+    line.clear();
+    same_game = known_line || find_line(temp, search_board.get_position(), 2, line);
+    for (size_t i = recent.size(); !same_game && i-- > 0;)
+      same_game = find_line(recent[i], temp, 1, line);
+  }
+  // (a position further away without the flag and without more pieces is a later one of the same
+  // game: moves made by the user while the engine was idle)
+  if (!same_game && (reset || recent.empty() ||
+                     temp.piece_count() > game_board.get_position().piece_count())) {
+    TT.clear();
+    recent.clear();
+  } else {
+    // one more than the search's own step per move, as before (at least as good as one step)
+    TT.age_counter = (TT.age_counter + 1) & 63;
+  }
+  if (!known_line || reset) {
+    game_board = Board(temp); // no moves before it (repetitions)
     num_draw_scores = 0;
     last_eval = -INFINITE; // external variable here
-  } else if (m.has_value()) {
-    TT.age_counter = (TT.age_counter + 1) & 63;
-    game_board.play_move(m.value());
-  } else {
-    game_board = Board(temp);
-    TT.age_counter = 0;
-    num_draw_scores = 0;
-    last_eval = -INFINITE;
   }
+  search_board = game_board;
+  if (recent.size() >= 10)
+    recent.erase(recent.begin(), recent.begin() + 2);
+  recent.push_back(temp);
 
   // a book not loaded yet (a file chosen since the set-up): its loading time counts as used, too
   if (active.book_level > 0)
@@ -391,6 +431,7 @@ extern "C" DH_EXPORT int getmove(int board[8][8], int color, double maxtime,
 
   game_board.play_move(best);
   Position c = game_board.get_position();
+  recent.push_back(c);
   for (auto i = 0; i < 32; ++i) {
     const uint32_t mask = 1u << i;
     size_t cb_index = To64[i];
@@ -467,7 +508,7 @@ extern "C" DH_EXPORT int enginecommand(char str[256], char reply[1024]) {
     start_setup();
 // version from CMakeLists.txt (DARKHORSE_VERSION)
 #ifndef DARKHORSE_VERSION
-#define DARKHORSE_VERSION "1.1.1"
+#define DARKHORSE_VERSION "1.2"
 #endif
 #if defined(__AVX512BW__)
   if (strcmp(command, "name") == 0) {

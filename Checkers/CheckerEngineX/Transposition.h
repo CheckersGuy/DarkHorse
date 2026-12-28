@@ -56,11 +56,11 @@ struct Cluster {
 };
 static_assert(sizeof(Cluster) == 48);
 #else
-// one cache line per cluster: 5 entries (60 bytes) + 4 bytes padding
+// one cache line per cluster: 5 entries (60 bytes) + the clear() count it was last written at
 constexpr size_t bucket_size = 5;
 struct alignas(64) Cluster {
   std::array<Entry, bucket_size> ent;
-  uint8_t pad[4]{};
+  uint32_t generation{0};
 };
 static_assert(sizeof(Cluster) == 64);
 #endif
@@ -71,6 +71,7 @@ public:
   size_t hashHit{0u};
   uint8_t age_counter{0};
   size_t capacity{0};
+  uint32_t generation{0}; // +1 per clear(): clusters of an older one count as empty
   std::unique_ptr<Cluster[], AlignedFree> entries;   // 2 MB pages on Linux (alloc_huge)
 
 public:

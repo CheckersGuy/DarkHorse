@@ -9,6 +9,7 @@
 #include "LinearSparse.h"
 #include "Position.h"
 #include "types.h"
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -68,8 +69,65 @@ constexpr static size_t ALIGNMENT = 64;
 // forces the int16 path (check).
 inline bool g_ft8_allowed = true;
 
+// the vector operations of the accumulator update, 512 or 256 bit
+namespace AccSimd {
+#if defined(__AVX512BW__)
+using V = __m512i;
+constexpr int VN = 32;      // int16 per register
+constexpr int ACC_REGS = 8; // registers per half and chunk (2 x 8 of 32)
+inline V load(const void *p) { return _mm512_load_si512(p); }
+inline void store(void *p, V v) { _mm512_store_si512(p, v); }
+inline V set8(int x) { return _mm512_set1_epi8(static_cast<char>(x)); }
+inline V set16(int x) { return _mm512_set1_epi16(static_cast<short>(x)); }
+inline V add(V a, V b) { return _mm512_add_epi16(a, b); }
+inline V sub(V a, V b) { return _mm512_sub_epi16(a, b); }
+inline V xor_(V a, V b) { return _mm512_xor_si512(a, b); }
+inline V maddubs(V a, V b) { return _mm512_maddubs_epi16(a, b); }
+inline V unpacklo(V a, V b) { return _mm512_unpacklo_epi8(a, b); }
+inline V unpackhi(V a, V b) { return _mm512_unpackhi_epi8(a, b); }
+inline V max16(V a, V b) { return _mm512_max_epi16(a, b); }
+inline V min16(V a, V b) { return _mm512_min_epi16(a, b); }
+inline V mullo(V a, V b) { return _mm512_mullo_epi16(a, b); }
+inline V srai7(V a) { return _mm512_srai_epi16(a, 7); }
+inline V packus(V a, V b) { return _mm512_packus_epi16(a, b); }
+#else
+using V = __m256i;
+constexpr int VN = 16;
+constexpr int ACC_REGS = 4; // 2 x 4 of 16
+inline V load(const void *p) { return _mm256_load_si256(static_cast<const V *>(p)); }
+inline void store(void *p, V v) { _mm256_store_si256(static_cast<V *>(p), v); }
+inline V set8(int x) { return _mm256_set1_epi8(static_cast<char>(x)); }
+inline V set16(int x) { return _mm256_set1_epi16(static_cast<short>(x)); }
+inline V add(V a, V b) { return _mm256_add_epi16(a, b); }
+inline V sub(V a, V b) { return _mm256_sub_epi16(a, b); }
+inline V xor_(V a, V b) { return _mm256_xor_si256(a, b); }
+inline V maddubs(V a, V b) { return _mm256_maddubs_epi16(a, b); }
+inline V unpacklo(V a, V b) { return _mm256_unpacklo_epi8(a, b); }
+inline V unpackhi(V a, V b) { return _mm256_unpackhi_epi8(a, b); }
+inline V max16(V a, V b) { return _mm256_max_epi16(a, b); }
+inline V min16(V a, V b) { return _mm256_min_epi16(a, b); }
+inline V mullo(V a, V b) { return _mm256_mullo_epi16(a, b); }
+inline V srai7(V a) { return _mm256_srai_epi16(a, 7); }
+inline V packus(V a, V b) { return _mm256_packus_epi16(a, b); }
+#endif
+} // namespace AccSimd
+
+// Order of the accumulator values: within blocks of 2 registers (64 int16 with AVX-512, 32 with
+// AVX2) the values lie as unpacklo / unpackhi_epi8 of the bytes would leave them. packus_epi16 of
+// the two registers is the exact inverse, so the activation needs no permutation, and the int8
+// weights (natural order) can be widened and added two features at a time (AccumulatorState::apply).
+// Biases and int16 weights are brought into this order when they are loaded.
+// natural index of the value at position i of the accumulator
+constexpr int acc_index(int i) {
+  constexpr int ACC_BLOCK = 2 * AccSimd::VN;
+  const int in_block = i % ACC_BLOCK, half = ACC_BLOCK / 2;
+  const int hi = in_block / half, lane = (in_block % half) / 8;
+  return i - in_block + lane * 16 + hi * 8 + in_block % 8;
+}
+
 template <int OutDim> struct Accumulator {
   constexpr static int out_dimension = OutDim;
+  static_assert(OutDim % (4 * AccSimd::VN) == 0);
   static inline uint32_t num_trials = 0; // used to compute the average
   static inline uint32_t num_nnz =
       0; // used to keep track of the number of nonzero activatios
@@ -94,18 +152,25 @@ template <int OutDim> struct Accumulator {
 
 // Incrementally updated accumulator values: one per search thread.
 template <int OutDim> struct alignas(64) AccumulatorState {
-  alignas(64) int16_t black_acc[OutDim];
-  alignas(64) int16_t white_acc[OutDim];
-  Position previous_black_flipped, previous_white;
-  std::array<int, 32> removed_features;
-  std::array<int, 32> active_features;
+  // Per perspective the accumulators of the last evaluated positions: the update starts from the one
+  // with fewer changed pieces and overwrites the other. Two for the value net (-12 % changed pieces,
+  // +2 % nodes/s); for the policy net two gained nothing, and four are too much for the L1 cache.
+  static constexpr int KEEP = OutDim > 2048 ? 2 : 1;
+  struct Kept {
+    alignas(64) int16_t acc[KEEP][OutDim];
+    Position pos[KEEP]; // from the perspective's view (black: flipped)
+  };
+  Kept kept[2]; // black, white
+  static constexpr int SURE = 4; // indices taken from a word without looking at the count (apply)
+  std::array<int, 32 + SURE> removed_features;
+  std::array<int, 32 + SURE> active_features;
 
-  void update(const Accumulator<OutDim> &w, Color per, Position after);
+  // brings one perspective to the position `after` and writes the activated accumulator (OutDim / 2
+  // bytes) to `activated`
+  void update(const Accumulator<OutDim> &w, Color per, Position after, uint8_t *activated);
 
-  void update(const Accumulator<OutDim> &w, Position after);
-
-  void apply(const Accumulator<OutDim> &w, Color color, Position before,
-             Position after);
+  void apply(const Accumulator<OutDim> &w, const int16_t *input, int16_t *output, Position before,
+             Position after, uint8_t *activated);
 
   void refresh(const Accumulator<OutDim> &w);
 
@@ -297,6 +362,18 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false, i
     return st.out_buffer;
   }
 
+  // the same for a list of quiet moves (128 outputs): logit[k] = output of liste[k]
+  template <typename List> void eval_list(State &st, Position pos, const List &liste, int32_t *logit) const {
+    static_assert(Out == 128 && !RES && !DUAL, "policy net only");
+    const int bucket_index = pos.bucket_index<NUM_BUCKETS>();
+    uint8_t *out = st.acc.forward(accumulator, st.input, pos);
+    out = first_layer.forward(out, bucket_index, st.first_buffer, st.nnz);
+    out = second_layer.forward(out, bucket_index, st.second_buffer);
+    const bool flip = pos.color == BLACK;
+    for (int k = 0; k < liste.length(); ++k)
+      logit[k] = out_layer.forward_one(out, bucket_index, liste[k].policy_index(flip));
+  }
+
   // Convenience for single-threaded callers (tools, book code): a lazily
   // initialised state per OS thread. The search uses its own per-thread State.
   State &default_state() const {
@@ -316,12 +393,11 @@ template <int L1, int L2, int L3, int Out, int NUM_BUCKETS, bool DUAL = false, i
 
 template <int OutDim>
 void AccumulatorState<OutDim>::refresh(const Accumulator<OutDim> &w) {
-  for (auto i = 0; i < OutDim; ++i) {
-    white_acc[i] = w.ft_biases[i];
-    black_acc[i] = w.ft_biases[i];
-  }
-  previous_black_flipped = Position{};
-  previous_white = Position{};
+  for (Kept &h : kept)
+    for (int k = 0; k < KEEP; ++k) {
+      std::memcpy(h.acc[k], w.ft_biases, sizeof(h.acc[k]));
+      h.pos[k] = Position{};
+    }
 }
 
 template <int OutDim>
@@ -363,9 +439,6 @@ void Accumulator<OutDim>::load_weights(std::istream &stream,
     ft_biases[i] = buffer_biases[permutation[i]];
   }
 
-  free(col_buffer);
-  free(buffer_biases);
-
   bool fits8 = true;
   for (size_t i = 0; i < size_t(120) * OutDim && fits8; ++i)
     fits8 = ft_weights[i] >= -128 && ft_weights[i] <= 127;
@@ -374,6 +447,19 @@ void Accumulator<OutDim>::load_weights(std::istream &stream,
     for (size_t i = 0; i < size_t(120) * OutDim; ++i)
       ft_weights8[i] = static_cast<int8_t>(ft_weights[i]);
   }
+
+  // int16 weights and biases: accumulator order (acc_index); the int8 copy keeps the natural one
+  for (int col = 0; col < 120; ++col) {
+    int16_t *w = ft_weights + size_t(col) * OutDim;
+    std::memcpy(col_buffer, w, OutDim * sizeof(int16_t));
+    for (int i = 0; i < OutDim; ++i)
+      w[i] = col_buffer[acc_index(i)];
+  }
+  std::memcpy(buffer_biases, ft_biases, OutDim * sizeof(int16_t));
+  for (int i = 0; i < OutDim; ++i)
+    ft_biases[i] = buffer_biases[acc_index(i)];
+  free(col_buffer);
+  free(buffer_biases);
 }
 
 template <int OutDim> Accumulator<OutDim>::~Accumulator() {
@@ -384,88 +470,39 @@ template <int OutDim> Accumulator<OutDim>::~Accumulator() {
 
 
 template <int OutDim>
-void AccumulatorState<OutDim>::apply(const Accumulator<OutDim> &w, Color perp,
-                                     Position before, Position after) {
+void AccumulatorState<OutDim>::apply(const Accumulator<OutDim> &w, const int16_t *input, int16_t *output,
+                                     Position before, Position after, uint8_t *activated) {
   // assert(before.is_legal());
   // assert(after.is_legal());
-  int16_t *input = ((perp == BLACK) ? black_acc : white_acc);
 
-  auto WP_O =
-      after.get_pieces<WHITE, PAWN>() & (~before.get_pieces<WHITE, PAWN>());
-  auto BP_O =
-      after.get_pieces<BLACK, PAWN>() & (~before.get_pieces<BLACK, PAWN>());
-  auto WK_O =
-      after.get_pieces<WHITE, KING>() & (~before.get_pieces<WHITE, KING>());
-  auto BK_O =
-      after.get_pieces<BLACK, KING>() & (~before.get_pieces<BLACK, KING>());
-
-  auto WP_Z =
-      (~after.get_pieces<WHITE, PAWN>()) & (before.get_pieces<WHITE, PAWN>());
-  auto BP_Z =
-      (~after.get_pieces<BLACK, PAWN>()) & (before.get_pieces<BLACK, PAWN>());
-  auto WK_Z =
-      (~after.get_pieces<WHITE, KING>()) & (before.get_pieces<WHITE, KING>());
-  auto BK_Z =
-      (~after.get_pieces<BLACK, KING>()) & (before.get_pieces<BLACK, KING>());
-
-  int offset = 0;
-  int num_active = 0;
-  int num_removed = 0;
-  while (WP_O) {
-    auto index = Bits::bitscan_foward(WP_O) - 4 + offset;
-    active_features[num_active++] = index;
-    WP_O &= WP_O - 1;
-  }
-  offset += 28;
-
-  while (BP_O) {
-    auto index = Bits::bitscan_foward(BP_O) + offset;
-    active_features[num_active++] = index;
-    BP_O &= BP_O - 1;
-  }
-  offset += 28;
-
-  while (WK_O) {
-    auto index = Bits::bitscan_foward(WK_O) + offset;
-    active_features[num_active++] = index;
-    WK_O &= WK_O - 1;
-  }
-  offset += 32;
-
-  while (BK_O) {
-    auto index = Bits::bitscan_foward(BK_O) + offset;
-    active_features[num_active++] = index;
-    BK_O &= BK_O - 1;
-  }
-
-  offset = 0;
-
-  while (WP_Z) {
-    auto index = Bits::bitscan_foward(WP_Z) - 4 + offset;
-    removed_features[num_removed++] = index;
-    WP_Z &= WP_Z - 1;
-  }
-  offset += 28;
-
-  while (BP_Z) {
-    auto index = Bits::bitscan_foward(BP_Z) + offset;
-    removed_features[num_removed++] = index;
-    BP_Z &= BP_Z - 1;
-  }
-  offset += 28;
-
-  while (WK_Z) {
-    auto index = Bits::bitscan_foward(WK_Z) + offset;
-    removed_features[num_removed++] = index;
-    WK_Z &= WK_Z - 1;
-  }
-  offset += 32;
-
-  while (BK_Z) {
-    auto index = Bits::bitscan_foward(BK_Z) + offset;
-    removed_features[num_removed++] = index;
-    BK_Z &= BK_Z - 1;
-  }
+  // The 120 features as bits of two words: own men 0..27, opponent's men 28..55, own kings 56..87,
+  // opponent's kings 88..119. A fixed number of indices is taken from each word without a branch
+  // (the counts change from update to update, a loop end is mispredicted most of the time).
+  struct Bits128 {
+    uint64_t lo, hi;
+  };
+  const auto features = [](const Position &p) {
+    const uint32_t wk = p.WP & p.K, bk = p.BP & p.K;
+    return Bits128{uint64_t((p.WP & ~p.K) >> 4) | uint64_t(p.BP & ~p.K) << 28 | uint64_t(wk) << 56,
+                   uint64_t(wk >> 8) | uint64_t(bk) << 24};
+  };
+  const auto indices = [](uint64_t bits, int first, int *out) __attribute__((always_inline)) {
+    const int n = std::popcount(bits);
+    for (int k = 0; k < SURE; ++k) {
+      out[k] = first + int(std::countr_zero(bits));
+      bits &= bits - 1;
+    }
+    for (int k = SURE; k < n; ++k) {
+      out[k] = first + int(std::countr_zero(bits));
+      bits &= bits - 1;
+    }
+    return n;
+  };
+  const Bits128 old_f = features(before), new_f = features(after);
+  int num_active = indices(new_f.lo & ~old_f.lo, 0, active_features.data());
+  num_active += indices(new_f.hi & ~old_f.hi, 64, active_features.data() + num_active);
+  int num_removed = indices(old_f.lo & ~new_f.lo, 0, removed_features.data());
+  num_removed += indices(old_f.hi & ~new_f.hi, 64, removed_features.data() + num_removed);
 
 #ifdef ACC_STATS
   // profiling statistics (never compiled into the normal build):
@@ -493,144 +530,124 @@ void AccumulatorState<OutDim>::apply(const Accumulator<OutDim> &w, Color perp,
     }
   }
 #endif
-#if defined(__AVX512BW__)
-  // 512-bit path (MainEngine-avx512): 32 int16 per register
-  {
-    constexpr int regs512 = OutDim / 32 >= 16 ? 16 : OutDim / 32;
-    if (w.use_int8()) {
-      for (int k = 0; k < OutDim / 32; k += regs512) {
-        __m512i r[regs512];
-        for (int i = 0; i < regs512; ++i)
-          r[i] = _mm512_load_si512(input + (k + i) * 32);
-        for (int f = 0; f < num_active; ++f) {
-          const int8_t *col = w.ft_weights8 + OutDim * active_features[f] + k * 32;
-          for (int i = 0; i < regs512; ++i)
-            r[i] = _mm512_add_epi16(
-                r[i], _mm512_cvtepi8_epi16(_mm256_load_si256((const __m256i *)(col + i * 32))));
-        }
-        for (int f = 0; f < num_removed; ++f) {
-          const int8_t *col = w.ft_weights8 + OutDim * removed_features[f] + k * 32;
-          for (int i = 0; i < regs512; ++i)
-            r[i] = _mm512_sub_epi16(
-                r[i], _mm512_cvtepi8_epi16(_mm256_load_si256((const __m256i *)(col + i * 32))));
-        }
-        for (int i = 0; i < regs512; ++i)
-          _mm512_store_si512(input + (k + i) * 32, r[i]);
-      }
-      return;
-    }
-    for (int k = 0; k < OutDim / 32; k += regs512) {
-      __m512i r[regs512];
-      for (int i = 0; i < regs512; ++i)
-        r[i] = _mm512_load_si512(input + (k + i) * 32);
-      for (int f = 0; f < num_active; ++f) {
-        const int16_t *col = w.ft_weights + OutDim * active_features[f] + k * 32;
-        for (int i = 0; i < regs512; ++i)
-          r[i] = _mm512_add_epi16(r[i], _mm512_load_si512(col + i * 32));
-      }
-      for (int f = 0; f < num_removed; ++f) {
-        const int16_t *col = w.ft_weights + OutDim * removed_features[f] + k * 32;
-        for (int i = 0; i < regs512; ++i)
-          r[i] = _mm512_sub_epi16(r[i], _mm512_load_si512(col + i * 32));
-      }
-      for (int i = 0; i < regs512; ++i)
-        _mm512_store_si512(input + (k + i) * 32, r[i]);
-    }
-    return;
-  }
-#endif
-  auto *accu = reinterpret_cast<__m256i *>(input);
-  constexpr int num_regs = 16; // number of available avx2 registers
-  constexpr int OutRegisters = OutDim / 16; // each register can hold 16 int16_t
-  constexpr int num_chunks =
-      OutRegisters / num_regs; // we have 16 avx2 registers
-
-  if (w.use_int8()) {
-    // int8 weights: 16 int8 per 128-bit load, widened to 16 int16
-    for (auto k = 0; k < num_chunks; ++k) {
-      __m256i regs[num_regs];
-      for (auto i = 0; i < num_regs; ++i)
-        regs[i] = _mm256_load_si256(accu + i + k * num_regs);
-      const int8_t *chunk_weights = w.ft_weights8 + k * num_regs * 16;
-      for (auto i = 0; i < num_active; ++i) {
-        const __m128i *weights = reinterpret_cast<const __m128i *>(
-            chunk_weights + OutDim * active_features[i]);
-        for (auto j = 0; j < num_regs; ++j)
-          regs[j] = _mm256_add_epi16(_mm256_cvtepi8_epi16(_mm_load_si128(weights + j)), regs[j]);
-      }
-      for (auto i = 0; i < num_removed; ++i) {
-        const __m128i *weights = reinterpret_cast<const __m128i *>(
-            chunk_weights + OutDim * removed_features[i]);
-        for (auto j = 0; j < num_regs; ++j)
-          regs[j] = _mm256_sub_epi16(regs[j], _mm256_cvtepi8_epi16(_mm_load_si128(weights + j)));
-      }
-      for (auto i = 0; i < num_regs; ++i)
-        _mm256_store_si256(accu + i + k * num_regs, regs[i]);
-    }
-    return;
-  }
-
-  for (auto k = 0; k < num_chunks; ++k) {
-    __m256i regs[num_regs];
-
-    for (auto i = 0; i < num_regs; ++i) {
-      regs[i] = _mm256_load_si256(accu + i + k * num_regs);
-    }
-    // one base pointer per feature and chunk: the 16 loads use constant
-    // displacements instead of 16 separately kept (partly spilled) offsets
-    const int16_t *chunk_weights = w.ft_weights + k * num_regs * 16;
-    for (auto i = 0; i < num_active; ++i) {
-      const __m256i *weights = reinterpret_cast<const __m256i *>(
-          chunk_weights + OutDim * active_features[i]);
-      for (auto j = 0; j < num_regs; ++j) {
-        regs[j] = _mm256_add_epi16(_mm256_load_si256(weights + j), regs[j]);
+  // Update and activation in one pass: chunks of R registers from both halves of the accumulator
+  // (the activation multiplies the halves). Two int8 features per step: the bytes of both columns
+  // interleaved, then maddubs with 1 adds them as int16 (a sum of two int8 cannot saturate). An
+  // added and a removed feature left over are paired as a + ~r = a - r - 1, with 1 added first.
+  using namespace AccSimd;
+  constexpr int HALF = OutDim / 2, R = std::min(ACC_REGS, HALF / VN);
+  static_assert(HALF % (R * VN) == 0 && R % 2 == 0);
+  const bool int8 = w.use_int8();
+  const bool odd_a = num_active & 1, odd_r = num_removed & 1;
+  const V ones = set8(1), all = set8(-1), zero = set16(0), max_val = set16(127);
+  const V fix = set16(int8 && odd_a && odd_r ? 1 : 0);
+  const auto lo = [&](V a, V b) __attribute__((always_inline)) { return maddubs(ones, unpacklo(a, b)); };
+  const auto hi = [&](V a, V b) __attribute__((always_inline)) { return maddubs(ones, unpackhi(a, b)); };
+  const auto change8 = [&](V *r, const int8_t *base) __attribute__((always_inline)) {
+    for (int f = 0; f + 1 < num_active; f += 2) {
+      const int8_t *c0 = base + OutDim * active_features[f], *c1 = base + OutDim * active_features[f + 1];
+      for (int i = 0; i < R; i += 2) {
+        const V a = load(c0 + i * VN), b = load(c1 + i * VN);
+        r[i] = add(r[i], lo(a, b));
+        r[i + 1] = add(r[i + 1], hi(a, b));
       }
     }
-
-    for (auto i = 0; i < num_removed; ++i) {
-      const __m256i *weights = reinterpret_cast<const __m256i *>(
-          chunk_weights + OutDim * removed_features[i]);
-      for (auto j = 0; j < num_regs; ++j) {
-        regs[j] = _mm256_sub_epi16(regs[j], _mm256_load_si256(weights + j));
+    for (int f = 0; f + 1 < num_removed; f += 2) {
+      const int8_t *c0 = base + OutDim * removed_features[f], *c1 = base + OutDim * removed_features[f + 1];
+      for (int i = 0; i < R; i += 2) {
+        const V a = load(c0 + i * VN), b = load(c1 + i * VN);
+        r[i] = sub(r[i], lo(a, b));
+        r[i + 1] = sub(r[i + 1], hi(a, b));
       }
     }
-    for (auto i = 0; i < num_regs; ++i) {
-      _mm256_store_si256(accu + i + k * num_regs, regs[i]);
+    if (odd_a && odd_r) {
+      const int8_t *c0 = base + OutDim * active_features[num_active - 1];
+      const int8_t *c1 = base + OutDim * removed_features[num_removed - 1];
+      for (int i = 0; i < R; i += 2) {
+        const V a = load(c0 + i * VN), b = xor_(load(c1 + i * VN), all);
+        r[i] = add(r[i], lo(a, b));
+        r[i + 1] = add(r[i + 1], hi(a, b));
+      }
+    } else if (odd_a) {
+      const int8_t *c0 = base + OutDim * active_features[num_active - 1];
+      for (int i = 0; i < R; i += 2) {
+        const V a = load(c0 + i * VN);
+        r[i] = add(r[i], lo(a, zero));
+        r[i + 1] = add(r[i + 1], hi(a, zero));
+      }
+    } else if (odd_r) {
+      const int8_t *c0 = base + OutDim * removed_features[num_removed - 1];
+      for (int i = 0; i < R; i += 2) {
+        const V a = load(c0 + i * VN);
+        r[i] = sub(r[i], lo(a, zero));
+        r[i + 1] = sub(r[i + 1], hi(a, zero));
+      }
     }
+  };
+  const auto change16 = [&](V *r, const int16_t *base) __attribute__((always_inline)) {
+    for (int f = 0; f < num_active; ++f) {
+      const int16_t *col = base + OutDim * active_features[f];
+      for (int i = 0; i < R; ++i)
+        r[i] = add(r[i], load(col + i * VN));
+    }
+    for (int f = 0; f < num_removed; ++f) {
+      const int16_t *col = base + OutDim * removed_features[f];
+      for (int i = 0; i < R; ++i)
+        r[i] = sub(r[i], load(col + i * VN));
+    }
+  };
+  for (int k = 0; k < HALF; k += R * VN) {
+    V a[R], b[R];
+    for (int i = 0; i < R; ++i) {
+      a[i] = add(load(input + k + i * VN), fix);
+      b[i] = add(load(input + HALF + k + i * VN), fix);
+    }
+    if (int8) {
+      change8(a, w.ft_weights8 + k);
+      change8(b, w.ft_weights8 + HALF + k);
+    } else {
+      change16(a, w.ft_weights + k);
+      change16(b, w.ft_weights + HALF + k);
+    }
+    for (int i = 0; i < R; ++i) {
+      store(output + k + i * VN, a[i]);
+      store(output + HALF + k + i * VN, b[i]);
+    }
+    // clamp to [0, 127], product of the halves / 128; the pack undoes the accumulator order
+    const auto product = [&](int i) __attribute__((always_inline)) {
+      const V x = min16(max16(a[i], zero), max_val), y = min16(max16(b[i], zero), max_val);
+      return srai7(mullo(x, y));
+    };
+    for (int i = 0; i < R; i += 2)
+      store(activated + k + i * VN, packus(product(i), product(i + 1)));
   }
 }
 
 template <int OutDim>
 void AccumulatorState<OutDim>::update(const Accumulator<OutDim> &w, Color perp,
-                                      Position after) {
-  if (perp == BLACK) {
-    const Position after_flipped = after.get_color_flip();
-    apply(w, perp, previous_black_flipped, after_flipped);
-    previous_black_flipped = after_flipped;
-  } else {
-    apply(w, perp, previous_white, after);
-    previous_white = after;
+                                      Position after, uint8_t *activated) {
+  Kept &h = kept[perp == WHITE];
+  if (perp == BLACK)
+    after = after.get_color_flip();
+  int from = 0, to = 0;
+  if constexpr (KEEP > 1) {
+    const uint32_t kw = after.WP & after.K, kb = after.BP & after.K;
+    const auto changed = [&](const Position &p) {
+      const uint32_t pw = p.WP & p.K, pb = p.BP & p.K;
+      return std::popcount(uint64_t(kw ^ pw) << 32 | (kb ^ pb)) +
+             std::popcount(uint64_t((after.WP ^ kw) ^ (p.WP ^ pw)) << 32 | ((after.BP ^ kb) ^ (p.BP ^ pb)));
+    };
+    from = changed(h.pos[1]) < changed(h.pos[0]);
+    to = 1 - from;
   }
-}
-
-template <int OutDim>
-void AccumulatorState<OutDim>::update(const Accumulator<OutDim> &w,
-                                      Position after) {
-  update(w, BLACK, after);
-  update(w, WHITE, after);
+  apply(w, h.acc[from], h.acc[to], h.pos[from], after, activated);
+  h.pos[to] = after;
 }
 
 template <int OutDim>
 uint8_t *AccumulatorState<OutDim>::forward(const Accumulator<OutDim> &w,
                                            uint8_t *in, const Position &next) {
-  int16_t *z_previous;
-  if (next.color == BLACK) {
-    z_previous = black_acc;
-  } else {
-    z_previous = white_acc;
-  }
-  update(w, next.color, next);
-  Simd::accum_activation8<OutDim>(z_previous, in);
+  update(w, next.color, next, in);
 #ifdef SPARSEOPT
   for (auto i = 0; i < OutDim / 2; ++i) {
     Accumulator<OutDim>::num_nnz += (in[i] != 0);

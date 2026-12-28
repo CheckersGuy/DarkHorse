@@ -90,6 +90,12 @@ inline std::vector<TuneParam> &tune_params() {
       // --NAME but not tuned by spsa.py; test concrete values with SPRT.
       {"RFP_MAX_DEPTH", &RFP_MAX_DEPTH, 1, 1000, 0},
       // switches under test (types.h), not tuned by SPSA
+      {"SMP_DEFER", &SMP_DEFER, 0, 99, 0},
+      {"TB_READ_DEPTH", &TB_READ_DEPTH, 0, 999, 0},
+      {"TB_READ_DEPTH_HELPERS", &TB_READ_DEPTH_HELPERS, 0, 999, 0},
+      {"TB_CONVERT", &TB_CONVERT, 0, 1, 0},
+      {"SMP_CUTCHECK", &SMP_CUTCHECK, 0, 99, 0},
+      {"SMP_SE_TT_DEPTH_MARGIN", &SMP_SE_TT_DEPTH_MARGIN, 1, 8, 0},
       {"PC_EXCL_FIX", &PC_EXCL_FIX, 0, 1, 0},
       {"FORCING_LMP", &FORCING_LMP, 0, 1, 0},
       {"QS_THREAT_PLIES", &QS_THREAT_PLIES, 0, 8, 0},

@@ -46,6 +46,9 @@ public:
 
   uint64_t get_current_key() const;
 
+  // key of the position after a legal move (hash table prefetch)
+  uint64_t get_key_after(Move move) const;
+
   bool is_repetition() const;
 
   Color get_mover() const;

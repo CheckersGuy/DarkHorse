@@ -38,9 +38,9 @@
 // files of the same name, decoded and verified at startup (NetPack.h)
 INCBIN(mlh_net, "sharing_mlh_25.dhn");
 INCBIN(mlh_perm, "sharing_mlh_25.perm"); // neuron permutation (sparsity)
-INCBIN(network, "value2048_res8_4b.dhn");
+INCBIN(network, "value2048_res8_rel40.dhn");
 INCBIN(network_perm,
-       "value2048_res8_4b.perm"); // neuron permutation (sparsity)
+       "value2048_res8_rel40.perm"); // neuron permutation (sparsity)
 INCBIN(policy, "policy_ft8_1B40_998.5M-ema_39.dhn");
 INCBIN(policy_perm, "policy_ft8_1B40_998.5M-ema_39.perm"); // neuron permutation (sparsity)
 
@@ -1024,6 +1024,11 @@ int main(int argl, const char **argc) {
     num_threads = 1;
   }
   set_num_threads(num_threads);
+
+  // labels and book scores: exact database results at every depth, independent of the driver's cache
+  for (const char *mode : {"generate", "eval-loop", "book_worker", "expand", "book"})
+    if (parser.has_option(mode))
+      TB_READ_DEPTH = TB_READ_DEPTH_HELPERS = TB_CONVERT = 0;
 
   // tunable search parameters: --<NAME> <value> (--list_params is handled
   // before the net checks)

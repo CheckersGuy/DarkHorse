@@ -64,29 +64,29 @@ uint64_t current_nps() {
   return static_cast<uint64_t>(total_nodes() / elapsed_sec);
 }
 
-void SearchGlobal::new_move() {
-#ifdef CHECKERBOARD
+static bool convert_on = false; // the root is a database win (TB_CONVERT, below)
+
+// CheckerBoard's status line
+[[maybe_unused]] static void write_status(char *reply) {
   if (reply == nullptr)
     return;
   last_nodes_per_second = current_nps();
-  snprintf(reply, 1024, "depth %d/%d score %d nodes %llu KN's %llu PV: %s",
+  snprintf(reply, 1024, "%sdepth %d/%d score %d nodes %llu KN's %llu PV: %s", convert_on ? "database win, " : "",
            main_td().root_depth, main_td().sel_depth, glob_current_score,
            (unsigned long long)total_nodes(),
            (unsigned long long)(last_nodes_per_second / 1000),
            main_td().main_pv.toString(20).c_str());
+}
+
+void SearchGlobal::new_move() {
+#ifdef CHECKERBOARD
+  write_status(reply);
 #endif
 }
 
 void SearchGlobal::score_update() {
 #ifdef CHECKERBOARD
-  if (reply == nullptr)
-    return;
-  last_nodes_per_second = current_nps();
-  snprintf(reply, 1024, "depth %d/%d score %d nodes %llu KN's %llu PV: %s",
-           main_td().root_depth, main_td().sel_depth, glob_current_score,
-           (unsigned long long)total_nodes(),
-           (unsigned long long)(last_nodes_per_second / 1000),
-           main_td().main_pv.toString(20).c_str());
+  write_status(reply);
 #endif
 }
 
@@ -182,8 +182,28 @@ static void log_eval(Position pos, Value eval) {
 
 int MATERIAL_EVAL_KING = 0;
 
+// TB_CONVERT: the root is a win in the WLD database, which knows no distance: searching with it makes no progress.
+// Only the moves that keep the win are searched, and positions still won for the root side count as unknown, i.e. they
+// are searched and evaluated as without a database. Draws and losses are used as always.
+// Set before the threads start, cleared after they have stopped.
+static Color convert_side = WHITE;       // the winning side
+static std::vector<Move> convert_moves; // the moves that keep the win
+
+static TB_RESULT search_probe(const Position &pos, bool cached_only) {
+  const TB_RESULT result = tablebase.probe(pos, cached_only);
+  if (convert_on && result == (pos.color == convert_side ? TB_RESULT::WIN : TB_RESULT::LOSS))
+    return TB_RESULT::UNKNOWN;
+  return result;
+}
+
+// TT lookup of the search: database scores of earlier searches are not used while converting
+static bool find_tt(uint64_t key, NodeInfo &info) {
+  return TT.find_hash(key, info) && !(convert_on && isEval(info.score) && std::abs(info.score) >= TB_WIN_MAX_PLY &&
+                                      !isMateVal(info.score));
+}
+
 template <typename NetFn, typename MlhFn>
-static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn) {
+static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn, bool cached_only = false) {
   const auto piece_count = pos.piece_count();
   if (pos.BP == 0 && pos.color == BLACK) {
     return loss(ply);
@@ -194,7 +214,7 @@ static Value evaluate_impl(Position pos, Ply ply, NetFn net_fn, MlhFn mlh_fn) {
   }
 
   Value eval;
-  const auto result = tablebase.loaded() ? tablebase.probe(pos) : TB_RESULT::UNKNOWN;
+  const auto result = tablebase.loaded() ? search_probe(pos, cached_only) : TB_RESULT::UNKNOWN;
 
   // should probably add the mlh estimate here as well
 
@@ -233,7 +253,8 @@ Value evaluate(ThreadData &td, Position pos, Ply ply) {
       [&](Position p, Ply pl) {
         return network.evaluate(td.net_state, p, pl, 0);
       },
-      [&](Position p) { return get_mlh_estimate(td, p); });
+      [&](Position p) { return get_mlh_estimate(td, p); },
+      (td.id == 0 ? TB_READ_DEPTH : TB_READ_DEPTH_HELPERS) > 0);
 }
 
 Value evaluate(Position pos, Ply ply) {
@@ -251,11 +272,12 @@ void set_root_filter(const std::vector<Move> &moves) { root_filter = moves; }
 
 // keeps only the filtered root moves; unchanged if none of them is legal
 static void apply_root_filter(MoveListe &liste) {
-  if (root_filter.empty())
+  const std::vector<Move> &filter = convert_on ? convert_moves : root_filter;
+  if (filter.empty())
     return;
   MoveListe kept;
   for (int idx = 0; idx < liste.length(); ++idx)
-    if (std::find(root_filter.begin(), root_filter.end(), liste[idx]) != root_filter.end())
+    if (std::find(filter.begin(), filter.end(), liste[idx]) != filter.end())
       kept.add_move(liste[idx]);
   if (kept.length() > 0)
     liste = kept;
@@ -515,6 +537,35 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
     }
   }
 
+  struct ConvertOff { // also when the search ends with an exception
+    ~ConvertOff() { convert_on = false; }
+  } convert_off;
+  if (TB_CONVERT && tablebase.loaded() && numPV == 1 && root_filter.empty() && label_finish_pct == 0) {
+#ifdef CHECKERBOARD
+    const int *stop = glob.playnow;
+#else
+    const int *stop = nullptr;
+#endif
+    const DbKeep keep = db_keep_moves(tablebase, board.get_position(), std::clamp<uint32_t>(time / 2, 1, 200), stop);
+    if (keep.result == TB_RESULT::WIN && !keep.moves.empty()) {
+      convert_side = board.get_position().color;
+      convert_moves = keep.moves;
+      convert_on = true;
+      apply_root_filter(rootList);
+      if (rootList.length() == 1) { // a single move keeps the win
+        RootMove root;
+        root.move = rootList[0];
+        root.pv.addMove(rootList[0]);
+        root.score = -tbloss(0);
+#ifdef CHECKERBOARD
+        if (glob.reply != nullptr)
+          snprintf(glob.reply, 1024, "database win, only move that keeps it");
+#endif
+        return {root};
+      }
+    }
+  }
+
   const int actualPV = std::min(numPV, rootList.length());
   if (actualPV <= 0) {
     return {};
@@ -525,19 +576,15 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
 
   // Lazy SMP: helpers run the same search on their own board copies and only
   // share the TT; the main thread's result is the one that gets played.
-  std::vector<std::thread> helpers;
-  for (size_t i = 1; i < threads.size(); ++i) {
-    helpers.emplace_back([&, i] {
-      iterative_deepening(*threads[i], actualPV, depth, false, stream);
-    });
-  }
+  HelperJobs helpers(static_cast<int>(threads.size()) - 1, [&](int i) {
+    iterative_deepening(*threads[i], actualPV, depth, false, stream);
+  });
 
   root_diag = RootDiag{};
   iterative_deepening(td, actualPV, depth, print, stream);
 
   stop_search.store(true, std::memory_order_relaxed);
-  for (auto &h : helpers)
-    h.join();
+  helpers.wait();
 
   std::vector<RootMove> &results = td.results;
   for (int k = 0; k < (int)results.size(); ++k) {
@@ -558,6 +605,8 @@ std::vector<RootMove> searchValueMultiPV(Board root_board, int numPV, int depth,
       }
     }
   }
+  if (convert_on && !isMateVal(results[0].score))
+    results[0].score = -tbloss(0); // the proven result, not the search's estimate
   last_eval = results[0].score;
   root_diag.returned_score = results[0].score;
   root_diag.nodes = td.nodes.load(std::memory_order_relaxed);
@@ -629,6 +678,34 @@ static inline int fp_whole(int fp) {
                  : -((-fp + LMR_ONE / 2) / LMR_ONE);
 }
 
+// SMP_DEFER: the moves being searched right now by any thread (key of position and move), 8 per
+// bucket; a full bucket or a race only costs a deferral
+struct alignas(64) BusyBucket { std::atomic<uint64_t> k[8]; };
+static BusyBucket busy[4096];
+static inline BusyBucket &busy_bucket(uint64_t key) { return busy[(key >> 20) & 4095]; }
+static inline bool is_busy(uint64_t key) {
+  for (auto &e : busy_bucket(key).k)
+    if (e.load(std::memory_order_relaxed) == key)
+      return true;
+  return false;
+}
+struct BusyMark { // marks a move for the time of its search, also when the search is stopped by an exception
+  std::atomic<uint64_t> *slot = nullptr;
+  void set(uint64_t k) {
+    for (auto &e : busy_bucket(k).k) {
+      uint64_t none = 0;
+      if (e.load(std::memory_order_relaxed) == 0 && e.compare_exchange_strong(none, k, std::memory_order_relaxed)) {
+        slot = &e;
+        return;
+      }
+    }
+  }
+  ~BusyMark() {
+    if (slot)
+      slot->store(0, std::memory_order_relaxed);
+  }
+};
+
 template <NodeType type>
 Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
              Value alpha, Value beta, Depth depth, Move excluded,
@@ -655,6 +732,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   Value best_score = -EVAL_INFINITE;
   NodeInfo info;
   Move tt_move;
+  const bool smp = threads.size() > 1; // several search threads (Lazy SMP)
   Move sing_move;
   Move best_move;
   Value tt_value = -EVAL_INFINITE;
@@ -710,9 +788,9 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   }
 
   auto key = board.get_current_key();
-  const int tab_pieces = tablebase.num_pieces; // 0 without a database
+  const int tab_pieces = convert_on ? 0 : tablebase.num_pieces; // 0 without a database
 
-  bool found_hash = TT.find_hash(key, info);
+  bool found_hash = find_tt(key, info);
   bool is_tt_pv = false;
 
   Value static_eval = -EVAL_INFINITE;
@@ -749,7 +827,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
   if (found_hash && liste.length() > 1 && !tt_move.is_empty() &&
       depth >= SE_MIN_DEPTH && info.flag != Flag::None && !is_sing_search &&
-      info.depth >= depth - SE_TT_DEPTH_MARGIN && info.flag != TT_UPPER &&
+      info.depth >= depth - (smp ? SMP_SE_TT_DEPTH_MARGIN : SE_TT_DEPTH_MARGIN) && info.flag != TT_UPPER &&
       isEval(info.score) && !isWinningEval(info.score)) {
     sing_move = tt_move;
     sing_value = tt_value;
@@ -761,7 +839,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
   auto tb_cutoff = [&]() -> std::optional<Value> {
     if (!tablebase.loaded() || is_root || !excluded.is_empty())
       return std::nullopt;
-    const TB_RESULT result = tablebase.probe(board.get_position());
+    const TB_RESULT result =
+        search_probe(board.get_position(), depth < (td.id == 0 ? TB_READ_DEPTH : TB_READ_DEPTH_HELPERS));
     if (result == TB_RESULT::UNKNOWN)
       return std::nullopt;
     const Value tb_value = (result == TB_RESULT::WIN)    ? -tbloss(ply)
@@ -781,7 +860,11 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       return *tb;
   }
 
-  if (!board.get_position().has_jumps(board.get_mover())) {
+  // the moves of a node are all captures or all quiet
+  const bool own_jumps = liste[0].is_capture();
+  const auto opponent_jumps = [&] { return board.get_position().has_jumps(~board.get_mover()); };
+
+  if (!own_jumps) {
     if (found_hash && std::abs(info.static_eval) < EVAL_INFINITE) {
       static_eval = value_from_tt(info.static_eval, ply, board.get_position());
     } else {
@@ -789,10 +872,9 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     }
   }
   // data generation (--generate): sample quiet search-tree positions
-  if (reservoir.enabled && isEval(static_eval) &&
-      !board.get_position().has_jumps(board.get_mover())) {
+  if (reservoir.enabled && isEval(static_eval) && !own_jumps) {
     reservoir.add_sample(board.get_position(), static_eval);
-  } else if (capture_reservoir.enabled && board.get_position().has_jumps(board.get_mover())) {
+  } else if (capture_reservoir.enabled && own_jumps) {
     capture_reservoir.add_sample(board.get_position(), 0);
   }
 
@@ -814,21 +896,22 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       return *tb;
   }
 
-  if (!is_tt_pv && depth <= RFP_MAX_DEPTH && static_eval >= beta &&
+  // not in a singular verification: it asks about the other moves, not whether the position is good
+  if (!is_tt_pv && excluded.is_empty() && depth <= RFP_MAX_DEPTH && static_eval >= beta &&
       tt_move.is_empty() &&
       board.get_position().piece_count() > tab_pieces &&
-      !board.get_position().has_jumps() && !isWinningEval(static_eval) &&
+      !own_jumps && !isWinningEval(static_eval) &&
       (static_eval - RFP_BASE -
            (4 * RFP_SLOPE - RFP_IMPROVING_X4 * improving) * depth / 4 >=
-       beta)) {
+       beta) && !opponent_jumps()) {
     return RFP_BLEND ? (RFP_BLEND_W * static_eval + (1024 - RFP_BLEND_W) * beta) /
                            1024
                      : static_eval;
   }
 
+  // also when the opponent threatens a capture: that only makes a hopeless position worse
   if (!in_pv && depth <= RAZOR_MAX_DEPTH && isEval(static_eval) &&
-      static_eval + RAZOR_BASE + RAZOR_QUAD_X4 * depth * depth / 4 <= alpha &&
-      !board.get_position().has_jumps()) {
+      static_eval + RAZOR_BASE + RAZOR_QUAD_X4 * depth * depth / 4 <= alpha && !own_jumps) {
     return static_eval;
   }
 
@@ -885,17 +968,45 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
       value_from_tt(info.score, ply, board.get_position()) < prob_beta;
 
   float searched_mass = 0.0f;
+  // late move pruning: the policy mass to search first; not improving: twice the tail is skipped
+  float lmp_limit = depth >= 0 && depth < (int)LMP_MASS.size() ? LMP_MASS[depth] : 2.0f;
+  if (!improving)
+    lmp_limit = 1.0f - 2.0f * (1.0f - lmp_limit);
+  bool prefetched = false; // the hash entries of the moves from start_index on
 
-  for (auto i = 0; i < liste.length(); ++i) {
-    if (i == start_index) {
-      liste.sort(board.get_position(), depth, ply, tt_move, start_index,
-                 oracle);
+  const bool may_defer = smp && SMP_DEFER && depth >= SMP_DEFER && liste.length() > 1;
+  std::array<uint8_t, MAX_MOVES> deferred; // indices of the moves left for a second pass
+  int num_deferred = 0;
+
+  for (int n = 0; n < liste.length() + num_deferred; ++n) {
+    const bool second_pass = n >= liste.length();
+    const int i = second_pass ? deferred[n - liste.length()] : n;
+    if (i == start_index && !second_pass) {
+      // the policy net runs now: time to fetch the hash entries of the children
+      if (liste.length() - start_index > 1) {
+        for (int k = start_index; k < liste.length(); ++k)
+          TT.prefetch(board.get_key_after(liste[k]));
+        prefetched = true;
+      }
+      std::array<int, MAX_MOVES> logit; // policy outputs in list order
+      if constexpr (DH_POLICY_RES == 0 && !POLICY_HAS_CAPTURES) {
+        if (liste.length() - start_index > 1 && !liste[0].is_capture() && !MATERIAL_EVAL_KING) {
+          policy.eval_list(td.policy_state, board.get_position(), liste, logit.data());
+          liste.sort_by(logit.data(), start_index);
+          computed = true;
+        }
+      }
+      if (!computed) {
+        liste.sort(board.get_position(), depth, ply, tt_move, start_index, oracle);
+        if (computed && !liste[0].is_capture())
+          for (int k = 0; k < liste.length(); ++k)
+            logit[k] = out[policy_slot(liste[k], board.get_position().color == BLACK)];
+      }
 
       if (computed && !liste[0].is_capture()) {
-        const bool flip = board.get_position().color == BLACK;
         float max_l = -1e9f;
         for (int k = 0; k < liste.length(); ++k) {
-          move_prob[k] = out[policy_slot(liste[k], flip)] / 127.0f * POLICY_SCALE;
+          move_prob[k] = logit[k] / 127.0f * POLICY_SCALE;
           max_l = std::max(max_l, move_prob[k]);
         }
         float sum = 0.0f;
@@ -919,6 +1030,16 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
                                        : p.creates_shot<WHITE>(move.from, move.to);
     }
 
+    // another thread may have finished this node meanwhile
+    if (smp && SMP_CUTCHECK && n > 0 && !in_pv && depth >= SMP_CUTCHECK && excluded.is_empty()) {
+      NodeInfo now;
+      if (find_tt(key, now) && now.depth >= depth && now.flag != Flag::None && isEval(now.score)) {
+        const Value v = value_from_tt(now.score, ply, board.get_position());
+        if ((now.flag == TT_LOWER && v >= beta) || (now.flag == TT_UPPER && v <= alpha) || now.flag == TT_EXACT)
+          return v;
+      }
+    }
+
     const auto kings = board.get_position().K;
     // extension in 1/1024 ply; `extension` keeps only its sign for the
     // pruning/LMR decisions below
@@ -939,9 +1060,19 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
         move == sing_move) {
       const Value s_beta = sing_value - SE_MARGIN_X16 * depth / 16;
       Line s_line;
-      const Value s = search<NONPV>(td, cutnode, board, ply, s_line, s_beta - 1,
-                                    s_beta, (depth - 1) * SE_DEPTH_FP / 1024, move,
-                                    true);
+      const Depth s_depth = (depth - 1) * SE_DEPTH_FP / 1024;
+      Value s = SCORE_INFINITE;
+      // the result of an earlier verification of this move, with several threads often another one's
+      const uint64_t s_key = key ^ ((uint64_t(move.from) << 32 | move.to) * 0x9E3779B97F4A7C15ull);
+      NodeInfo x;
+      if (find_tt(s_key, x) && x.depth >= s_depth && isEval(x.score) &&
+          (x.score >= s_beta ? x.flag == TT_LOWER : x.flag == TT_UPPER))
+        s = x.score;
+      if (s == SCORE_INFINITE) {
+        s = search<NONPV>(td, cutnode, board, ply, s_line, s_beta - 1, s_beta, s_depth, move, true);
+        if (isEval(s) && !isDecesive(s))
+          TT.store_hash(false, s, static_eval, s_key, s >= s_beta ? TT_LOWER : TT_UPPER, s_depth, Move{}, false);
+      }
       // se_tried++;
       if (s < s_beta) { // stage 1: plain extension
         ext_fp = SE_EXT_FP;
@@ -959,10 +1090,23 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
     }
     const int extension = (ext_fp > 0) - (ext_fp < 0);
 
-    if (!in_pv && have_prob && i >= LMP_MIN_INDEX && extension == 0 && !move.is_capture() &&
-        depth < LMP_MASS.size() && searched_mass >= LMP_MASS[depth] &&
+    if (!second_pass && !is_root && have_prob && i >= LMP_MIN_INDEX && extension == 0 && !move.is_capture() &&
+        depth < LMP_MASS.size() && searched_mass >= lmp_limit &&
         !(FORCING_LMP && gives_capture)) {
       continue; // note: searched_mass is not updated for skipped moves
+    }
+
+    BusyMark mark;
+    if (may_defer) {
+      const uint64_t child = key ^ ((uint64_t(move.from) << 32 | move.to) * 0x9E3779B97F4A7C15ull) ^
+                             (move.captures * 0xD6E8FEB86659FD93ull);
+      if (n > 0 && !second_pass && is_busy(child)) {
+        deferred[num_deferred++] = i;
+        if (have_prob)
+          searched_mass += move_prob[i]; // it will be searched: later moves are pruned as without deferring
+        continue;
+      }
+      mark.set(child);
     }
 
     Line local_pv;
@@ -989,7 +1133,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
     reduction = (extension > 0 || reduction < 0) ? 0 : reduction;
     board.make_move(move);
-    TT.prefetch(board.get_current_key());
+    if (!prefetched)
+      TT.prefetch(board.get_current_key());
 
     if (!in_pv && !isWinningEval(beta) && depth >= PROBCUT_MIN_DEPTH &&
         board.get_position().piece_count() > tab_pieces && !tt_blocks) {
@@ -1020,6 +1165,8 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
     const int child_acc = node_acc + ext_fp;
     Depth new_depth = std::max(0, depth - 1 + fp_whole(child_acc));
+    if (in_pv && !tt_move.is_empty() && move == tt_move)
+      new_depth = std::max(new_depth, 1); // the hash move of a PV node never drops straight into the quiescence search
     td.ext_acc[ply + 1] = child_acc - fp_whole(child_acc) * LMR_ONE;
 
     if (reduction != 0) {
@@ -1049,7 +1196,7 @@ Value search(ThreadData &td, bool cutnode, Board &board, Ply ply, Line &pv,
 
     board.undo_move();
 
-    if (have_prob) {
+    if (have_prob && !second_pass) {
       searched_mass += move_prob[i];
     };
 
@@ -1159,7 +1306,7 @@ Value qs(ThreadData &td, Board &board, Ply ply, Line &pv, Value alpha,
   const auto key = board.get_current_key();
 
   NodeInfo info;
-  bool found_hash = TT.find_hash(key, info);
+  bool found_hash = find_tt(key, info);
 
   bool is_tt_pv = in_pv || (found_hash && info.ttPv);
   if (!in_pv && info.depth >= 0 && found_hash && info.flag != Flag::None &&

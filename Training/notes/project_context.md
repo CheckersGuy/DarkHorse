@@ -49,7 +49,8 @@ training data and nets. Detailed history, SPRT results and all decisions:
 - Engine: `Checkers/CheckerEngineX/` (main.cpp = CLI, `MainEngine --help` lists every
   option). CMake from the repo root: `cmake . && cmake --build . --target MainEngine
   MainEngine-vnni Train` -> binaries in `cmake-build-debug/`. Bench signature:
-  `MainEngine --bench` -> `bench nodes 1842465` (must stay identical for refactors; since the engine review of
+  `MainEngine --bench` -> `bench nodes 3238808` (must stay identical for refactors; since the net rel40 and its
+  tune of 2026-12-28; 1526704 since the five search ideas of 2026-12-27; 1848272 with razoring despite a capture threat, 2026-12-27; 1842465 since the engine review of
   2026-12-10, whose fix of duplicate king captures changed it; 1842407 since the policy net
   policy_ft8_1B40 + its policy-parameter tune were embedded on 2026-12-08; 1744095 since the 4B net + its tune
   `full_4b` were embedded on 2026-12-07; 3400119 with the rehearsal net + `full_rehearsal` (2026-12-07); 2058299 since the residual value net was embedded on 2026-12-06; 1444082 before, reproducible with `MainEngine-avx512-plain
@@ -1155,3 +1156,99 @@ decay against cosine), SOAP against Muon, board mixing, value weight (not re-tun
   WLD files hold many slices for one side to move only; the root moves (and the policy players' draw rule) gave up there,
   now `DtwProbe::wld` gets such a result from the moves (up to 4 such steps).
 - 12 pieces: `TableBase::probe` allows 6 pieces a side for the version-3 WLD; never run on real files.
+
+## Speed and thread work from the 2026-12-25/27 handoff (tested 2026-12-27)
+
+- **Taken over, same search tree:** faster accumulator update (two int8 features per step, activation in the same pass), four
+  sums in the first hidden layer, child hash prefetch before the policy net, two kept accumulators per colour for the value
+  net, new neuron orders (.perm) of all three nets, clear() of the hash table only counts a generation up. 9800X3D, PGO: one
+  engine AVX-512 +3.4 %, AVX2 +8.7 %, VNNI +9.1 % nodes/s; 14 engines in parallel AVX-512 +18 %, AVX2 +16 %. 4,000 positions at
+  20k nodes with and without the 8-piece database: identical scores. SPRT 20 ms [0, 2]: **H1 +5.3 +- 3.3** (2,756 games).
+- **Razoring also when only the opponent can capture** (default, no switch): SPRT 20 ms [0, 2] **H1 +3.1 +- 2.3** (5,775 games).
+- **Removed / not taken over:** NET_SKIP_VALUE=2 + EVAL_SKIP_THREAT=1 (ignore tiny activations, no static eval at depth 1 under a
+  capture threat): non-regression [-3, 1] **H0 -4.8 +- 4.4** (2,270 games). TB_TT (database results in the hash table): ~+2 %
+  time with one thread, nothing clear with 4 to 16. SMP_FRONTIER / SPREAD / PVCUT: more depth, not better results.
+- **Lazy SMP, default since 2026-12-27 (owner), only with two or more threads (one thread: bench unchanged):** SMP_DEFER=3 (a move
+  another thread is searching comes last), SMP_CUTCHECK=4 (hash table looked up again before later moves), singular verification
+  results in the hash table (now also with one thread, see below), SMP_SE_TT_DEPTH_MARGIN=4 (instead of SE_TT_DEPTH_MARGIN 2). Match with 8
+  threads each, 20 ms, one game at a time: +0.5 +- 3.8 (1,408 games, stopped by the owner without a decision), so no gain
+  proven. Cost in nodes/s (measured with a training beside it): -9 / 0 / -3 / -10 % at 2 / 4 / 8 / 16 threads, idle -14 % at 8.
+  Simulated gain grows with the threads (1.35x at 8, 1.62x at 24): to be tested at 24 threads on a rented machine (a user
+  reports much worse scaling than Kingsrow there). With 8 threads the endgame database also costs a good part of the nodes/s.
+- **CheckerBoard DLL:** the hash table is kept in "Analyze Game", steps back / forward and take back (CheckerBoard sets its reset
+  flag there too), cleared only at a new game. Real test DLLs, 100 ms, a 40-move game walked backwards: mean depth 29.4 -> 39.1;
+  first move at "Instant" (10 ms) with a 1,024 MB table 99.8 -> 10.2 ms.
+- **`train_value.py --threat-keep P`** (training loader): keeps only the share P of the positions in which the opponent could
+  capture: 20.6 % of the training positions (9+ pieces), 11.4 % of the net evaluations in the search. `--extra-val NAME=FILE`:
+  further validation files.
+- **Helper threads stay alive between the searches** (Thread.cpp `HelperJobs`): they end after 5 s without work; on Windows each
+  holds a reference to the DLL, so CheckerBoard can unload it safely (tested). 10 ms moves, 8 threads: 10.50 -> 10.34 ms.
+
+## Search ideas screened with deep reference searches (2026-12-27)
+
+- Method: `score_error.py` (|score - score of a 10x deeper search| on 8,000 critical positions, in time doublings, +- 0.04..0.07 per
+  variant), 55 new ideas + 86 past ones (failed SPRTs) one by one, then 48 random mixes of the 26 best on 8,000 fresh positions
+  (effect of each idea with others on, +- 0.03), then `move_quality.py` (chosen moves, 40,000 nodes, 2 x 40,000 positions), then ONE
+  SPRT for the set. Files: `Training/experiments/2026-12-27/screening/`.
+- **SPRT of the set (20 ms, [0, 2]): H1 +3.1 +- 2.3** (7,888 games). Default, no switches; bench -17 % nodes. The five: singular
+  verification results in the hash table; the hash move of a PV node is searched at least one ply deep; late move pruning at PV nodes
+  too (not at the root); not improving: twice the LMP tail; no reverse futility inside a singular verification. The hash move
+  rule alone had failed two SPRTs and gains nothing alone in the move test either.
+- Clearly worse: reverse futility at capture nodes (-0.11..-0.23 doublings), no extensions in long lines, less strict null-window
+  LMR at cut nodes without a hash move (cutnott), captures first (capfirst3), npc_d8, npa10, fail-low blend (flb4). Above their error
+  bars alone but not in the mixes: ProbCut at 45 % depth, IIR, gradual singular extension, less LMR for forcing moves, correction history.
+
+## Database reads only at depth (2026-12-27, owner's idea)
+
+- The driver (egdb_tunstall.h) is lock-free only for files it holds in memory completely; every other lookup takes one global lock, and
+  a missing block is read from the disk while holding it. `TB_READ_DEPTH` 4 (main thread) and `TB_READ_DEPTH_HELPERS` 8: below these depths
+  (and in the static / quiescence evaluation) only what is in the driver's cache is used (conditional lookup). Off (0) in
+  the label and book modes (eval-loop, generate, book, book_worker, expand): their results must not depend on the cache.
+- 8 threads, 20 ms, 8 pieces, 64 MB cache, endgame positions: files not in memory 15M -> 61M nodes (depth 4 for all threads: 42M), time
+  overrun 95 % 27 -> 22 ms; files in memory +3..4 %, with a 1,000 MB cache +1..2 %. Non-regression SPRT of depth 4 with one thread
+  (20 ms, [-3, 1]): **H1 -0.2 +- 2.0** (7,967 games). Helper depth 8 has no strength test of its own.
+
+## Converting database wins (TB_CONVERT, 2026-12-28)
+
+- Finding: with the WLD database (no distances) the engine converted won endgames WORSE than without a database: 400 won
+  positions with <= 8 pieces, 20k nodes per move, longest defence from the DTW database: 92.2 % won, 46 plies longer than the
+  shortest win; without a database 98.0 %, 22 plies. Database wins were scored by the moves-left estimate only, and two pruning
+  rules are off there.
+- `TB_CONVERT` (default 1; 0 in the label and book modes): at a root that is a database win only the moves that keep the win are
+  searched, and positions still won for the root side count as unknown (searched and evaluated as without a database); draws and
+  losses are used as always; database scores of earlier searches in the hash table are ignored. Returned score 10000 (or the mate
+  score); CheckerBoard's status line starts with "database win". A DTW / MTC database still goes first (`db_root_move`).
+- 98.0 % won, 20 plies longer (400 positions, 20k nodes); 99.3 % against 94.3 % (300 other positions, 60k nodes). Bench 1526704.
+  SPRT with games played to the end (20 ms, [0, 2], 8-piece WLD search for both, no adjudication): **H1 +13.5 +- 5.6** (1,301
+  games, W-L-D 223-170-908, penta [0 34 528 84 0]). SPRTs with tablebase adjudication end at 8 pieces and cannot see it.
+- Test DLLs: DH_TEST_REGISTRY must be a compiler define (`-DCMAKE_CXX_FLAGS=-DDH_TEST_REGISTRY`); as a CMake variable it does nothing
+  for the alpha-beta DLL and "set" commands would write to the real registry (check: no "RegSetValue" in the DLL).
+- New moves-left nets (exact DTW labels, plus a loss on the order of the moves; `train_mlh_rank.py`): better on paper (fastest win
+  found 63.9 % against 57.0 %; 256 wide 64.4 %), no better in played endgames, with or without TB_CONVERT. Dropped (owner).
+- Kingsrow match of the 1.2 beta (577 games, +26 -0 =551): no drawn game contained a 10-piece database win for either side
+  (`experiments/2026-12-28/missed_wins.py`).
+
+## Value net rel40 and its search tune (2026-12-27/28, embedded, version 1.2)
+
+- **`value2048_res8_rel40`**: 40 epochs on the relabelled data (989.4M positions), the 4B recipe plus `--block-penalty 0.00015` and
+  `--hl-bins 101` (rented 5090, ~7 min per epoch); SWA of epoch 39: loss 0.008765 on val4b_9plus against 0.008839 for the rehearsal net of
+  6 December (same recipe without the two options, but the old 1B data and labels). `VALUE_SCALE_X100` 100 -> 87 (tune, 600 rounds).
+- **`--block-penalty`** (training): pushes whole blocks of four accumulator outputs to zero, which the engine then skips. Non-zero blocks
+  after sorting 47.6 of 512 against 93.8 for the old net; speed AVX-512 +5.2 %, AVX2 +4.8 % nodes/s. `--block-sat` levels it off.
+- **`--hl-bins N`** (training only): second, categorical output, dropped at the export. Muon as the optimiser failed; `--threat-keep`
+  gained nothing.
+- **Neuron order**: `Training/tools/sort_neurons.cpp` (replaces compute_permutation.py: about 12 % fewer non-zero blocks). Fit it on positions
+  the search evaluates (`--log_evals`); usage in its header. It needs the .quant file and gives the .perm.
+- **SPRTs (20 ms, [0, 2])**: net + scale 87 against the old net, unchanged search values: **H1 +2.5 +- 2.0** (10,514 games). Full tune
+  with the new net (63 values, 10 ms, stopped by the owner after 6,869 of 8,000 rounds), tuned against untuned values, both with the new
+  net: **H1 +6.0 +- 3.6** (2,657 games). Largest moves: LMR_FACTOR_X100 54 -> 44, LMR_BASE_X100 58 -> 49, SE_MIN_DEPTH 4 -> 3.
+- **The deep test did not predict this:** against 50k-node labels the new net is 3.5 +- 0.5 % worse than the old one, and it won.
+- Refit of the last layer alone on deep labels: -0.2 % (new), -0.7 % (old net), no more than a change of scale. Not used.
+- **1.2 against 1.1** (10 ms, mixed_40_100, 8-piece database for both, games played to the end): **+8.1 +- 3.0** (6,100 games, W-L-D
+  1,124-981-3,995, penta [0 289 2330 430 1], stopped by the owner).
+- **Threads:** 24 simulated threads are worth 6.4 times the nodes of one before 27 December, 8.7 now. Better division of work between
+  the threads (SMP_FREE_FIRST, SMP_SE_BUSY): 9.0 in the simulation, but -1.4 +- 2.3 with 8 threads each (3,204 games): dropped (owner).
+  `experiments/2026-12-28/smp24/`.
+- Kingsrow match of the beta at CheckerBoard's "Instant" setting: +83 -4 =684 (+35.8 Elo).
+- **Control page:** engine 1 with a residual net gets the build `cmake-build-debug/MainEngine-avx512-res8`. Copy MainEngine-avx512 there after
+  every engine build, or the SPRT compares two different programs (happened on 2026-12-28; check the md5 of both engine copies).

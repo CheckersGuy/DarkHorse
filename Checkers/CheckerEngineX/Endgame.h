@@ -60,7 +60,8 @@ struct TableBase {
   bool fits(const Position &pos) const {
     return pos.piece_count() <= num_pieces && Bits::pop_count(pos.WP) <= max_side && Bits::pop_count(pos.BP) <= max_side;
   }
-  TB_RESULT probe(Position pos);
+  // cached_only: no disk read, UNKNOWN when the block is not in the driver's cache
+  TB_RESULT probe(Position pos, bool cached_only = false);
 
   // the stored distance to the end of the game in plies (DTW database), if the position has one
   std::optional<int> probe_dtw(Position pos);

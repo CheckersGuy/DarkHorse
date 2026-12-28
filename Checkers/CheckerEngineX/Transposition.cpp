@@ -4,6 +4,7 @@
 
 #include "Transposition.h"
 #include "types.h"
+#include <atomic>
 #include <cstdint>
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -38,6 +39,8 @@ void Transposition::resize(size_t capa) {
     throw std::bad_alloc{};
   capacity = capa;
   entries.reset(p);
+  std::fill(p, p + capacity, Cluster{});
+  generation = 0;
   clear();
 }
 
@@ -48,7 +51,14 @@ uint32_t Transposition::get_hash_hits() const { return hashHit; }
 void Transposition::clear() {
   hashHit = 0;
   age_counter = 0;
+#ifdef TT_CLUSTER48
   std::fill(entries.get(), entries.get() + capacity, Cluster{});
+#else
+  // No memory is written: a cluster is emptied when the first entry is stored in it, until then
+  // its entries are not found. Filling 128 MB took 11 ms and more, longer than a whole move at
+  // CheckerBoard's level "Instant" (10 ms). Same search as with a filled table.
+  ++generation;
+#endif
 }
 
 // does the entry hold this key (40-bit check, torn entries fail)?
@@ -66,6 +76,12 @@ void Transposition::store_hash(bool in_pv, Value value, Value static_eval,
   const auto index =
       reduce(static_cast<uint32_t>(key), static_cast<uint32_t>(get_capacity()));
   Cluster &cluster = this->entries[index];
+#ifndef TT_CLUSTER48
+  if (cluster.generation != generation) { // not written since the last clear()
+    cluster.ent.fill(Entry{});
+    cluster.generation = generation;
+  }
+#endif
   const uint32_t lock = (key >> 32u);
   const uint8_t lock8 = static_cast<uint8_t>(key);
   auto *replace = &cluster.ent[0];
@@ -120,16 +136,22 @@ bool Transposition::find_hash(uint64_t key, NodeInfo &info) const {
   key ^= TT_KEY_SALT;
   const auto index =
       reduce(static_cast<uint32_t>(key), static_cast<uint32_t>(get_capacity()));
+#ifndef TT_CLUSTER48
+  if (entries[index].generation != generation) // not written since the last clear()
+    return false;
+#endif
   const uint32_t lock = key >> 32u;
   const uint8_t lock8 = static_cast<uint8_t>(key);
   Cluster &cluster = this->entries[index];
   for (int i = 0; i < bucket_size; ++i) {
-    Entry &e = cluster.ent[i];
+    // check and read one copy: another thread may overwrite the entry in between
+    const Entry e = cluster.ent[i];
+    std::atomic_signal_fence(std::memory_order_seq_cst); // no second read by the compiler
     if (holds(e, lock, lock8)) {
       // no store (cache line traffic) when unchanged; age is a 6-bit field, the counter is not
       // masked everywhere (MainEngine increments it freely)
       if (e.age != (age_counter & 63))
-        e.age = age_counter;
+        cluster.ent[i].age = age_counter;
       info.tt_move = e.best_move.get_move();
       info.depth = e.depth;
       info.flag = e.flag;

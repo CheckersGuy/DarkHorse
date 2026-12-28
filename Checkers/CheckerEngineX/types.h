@@ -87,51 +87,51 @@ constexpr int LMR_MAX_MOVE_INDEX = 40; // MoveListe holds at most 40 moves
 
 // ---- tunable search parameters (see Params.h; --list_params, --NAME value)
 // Scaled integers so SPSA can treat every parameter the same way.
-inline int RFP_BASE = 29;      // RFP: eval - BASE - (SLOPE - IMPROVING*imp)*d
-inline int RFP_SLOPE = 45;
-inline int RFP_IMPROVING_X4 = 15;   // RFP margin per depth less when improving (x4)
+inline int RFP_BASE = 31;      // RFP: eval - BASE - (SLOPE - IMPROVING*imp)*d
+inline int RFP_SLOPE = 44;
+inline int RFP_IMPROVING_X4 = 16;   // RFP margin per depth less when improving (x4)
 // bundle of small search features (0 = off); SPRT H1 +4.3 on 2026-11-22
 // depth changes in 1/1024 ply (fractional parts are carried down the line)
-inline int ASP_FH_RED_FP = 977;      // root depth - this*fail_highs in aspiration
-inline int ALPHA_RAISE_RED_FP = 1979; // depth - this after alpha is raised
+inline int ASP_FH_RED_FP = 911;      // root depth - this*fail_highs in aspiration
+inline int ALPHA_RAISE_RED_FP = 2036; // depth - this after alpha is raised
 inline int RFP_BLEND = 1;             // RFP returns (eval + beta) / 2
-inline int TT_SHALLOW_MARGIN = 55;    // TT_LOWER cutoff at depth-1 if >= beta+this
+inline int TT_SHALLOW_MARGIN = 59;    // TT_LOWER cutoff at depth-1 if >= beta+this
 // bundle C (0 = off); SPRT H1 +2.3 on 2026-11-22
 inline int QS_BLEND = 1;       // qsearch fail-high blend
-inline int VALUE_SCALE_X100 = 100; // value-net output x VALUE_SCALE_X100/100 (100 = unchanged);
+inline int VALUE_SCALE_X100 = 87; // value-net output x VALUE_SCALE_X100/100 (100 = unchanged);
                                     // matches a new net's eval scale to the tuned search margins
 inline int TTPV_PROPAGATE = 1; // fail-low node inherits parent tt_pv
 inline int IMPROVING_BETA = 1; // improving |= static_eval >= beta
 inline int POLICY_CAPTURES = 0; // from-to policy net (build -pft): captures ordered by the policy
                                 // instead of by the captured material (no effect with 128 outputs)
 // bundle E; SPRT H1 +5.2 on 2026-11-22 (old behaviour: 1, 0, 0, alpha-raise 1)
-inline int SE_NEG_EXT_FP = 2295;    // negative singular extension
+inline int SE_NEG_EXT_FP = 2399;    // negative singular extension
 inline int SE_NEG_CUTNODE = 1;  // negative extension also at cut nodes
 // SPSA-tunable constants of accepted features (defaults = tested behaviour)
-inline int SE_NEG_CUT_EXT_FP = 2011; // negative extension at cut nodes
-inline int SE_EXT_FP = 1225;         // singular extension
-inline int SE_DOUBLE_EXT_FP = 2055;  // double extension
-inline int SINGLE_EXT_FP = 1108;     // only one legal move
-inline int PV_CAPTURE_EXT_FP = 941; // capture at a PV node
-inline int RECAPTURE_EXT_FP = 877;  // capture after the opponent could jump
-inline int RFP_BLEND_W = 491;       // RFP return: (W*eval + (1024-W)*beta)/1024
-inline int QS_BLEND_W = 497;        // qsearch fail-high blend weight of best
-inline int ALPHA_RAISE_MIN_D = 2;   // alpha-raise reduction for MIN < depth < MAX
-inline int ALPHA_RAISE_MAX_D = 15;
-inline int PROBCUT_IMP_RED_FP = 1045; // extra ProbCut reduction when improving
-inline int LMR_CARRY_PCT = 35;    // % of the fractional LMR remainder carried (0 = off); NR-SPRT [-3,1] H1 +2.0 +- 3.9 (2026-11-22)
+inline int SE_NEG_CUT_EXT_FP = 2002; // negative extension at cut nodes
+inline int SE_EXT_FP = 1280;         // singular extension
+inline int SE_DOUBLE_EXT_FP = 2159;  // double extension
+inline int SINGLE_EXT_FP = 1097;     // only one legal move
+inline int PV_CAPTURE_EXT_FP = 792; // capture at a PV node
+inline int RECAPTURE_EXT_FP = 789;  // capture after the opponent could jump
+inline int RFP_BLEND_W = 449;       // RFP return: (W*eval + (1024-W)*beta)/1024
+inline int QS_BLEND_W = 485;        // qsearch fail-high blend weight of best
+inline int ALPHA_RAISE_MIN_D = 1;   // alpha-raise reduction for MIN < depth < MAX
+inline int ALPHA_RAISE_MAX_D = 16;
+inline int PROBCUT_IMP_RED_FP = 1082; // extra ProbCut reduction when improving
+inline int LMR_CARRY_PCT = 32;    // % of the fractional LMR remainder carried (0 = off); NR-SPRT [-3,1] H1 +2.0 +- 3.9 (2026-11-22)
 // material scaling of the net eval: eval * (BASE + SLOPE*(pieces-12)) / 1024
-inline int RAZOR_BASE = 167;   // razoring: eval + BASE + QUAD*d*d <= alpha
-inline int RAZOR_QUAD_X4 = 34;      // razoring margin per depth^2 (x4)
+inline int RAZOR_BASE = 154;   // razoring: eval + BASE + QUAD*d*d <= alpha
+inline int RAZOR_QUAD_X4 = 31;      // razoring margin per depth^2 (x4)
 inline int PROBCUT_IMPROVING = 15; // prob_beta = beta + prob_cut + this*imp
-inline int LMR_BASE_X100 = 58;     // LMR: BASE/100 + FACTOR/100 * ln d * ln m
-inline int LMR_FACTOR_X100 = 54;
-inline int LMR_PROB_FLOOR_X1000 = 25; // policy probability floor in reduce()
-inline int ASP_SLOPE_FP = 141;        // aspiration: wind + (|s|-THRESHOLD)*SLOPE/1024
-inline int ASP_THRESHOLD = 277;       // aspiration widening starts here
-inline int ASP_GROWTH_X100 = 167;     // window growth per re-search (x100)
-inline int MLH_RAMP_LO = 259;         // eval blend with moves-left estimate
-inline int MLH_BONUS = 227;           // bonus = t * max(0, MLH_BONUS - mlh)
+inline int LMR_BASE_X100 = 49;     // LMR: BASE/100 + FACTOR/100 * ln d * ln m
+inline int LMR_FACTOR_X100 = 44;
+inline int LMR_PROB_FLOOR_X1000 = 28; // policy probability floor in reduce()
+inline int ASP_SLOPE_FP = 148;        // aspiration: wind + (|s|-THRESHOLD)*SLOPE/1024
+inline int ASP_THRESHOLD = 272;       // aspiration widening starts here
+inline int ASP_GROWTH_X100 = 162;     // window growth per re-search (x100)
+inline int MLH_RAMP_LO = 254;         // eval blend with moves-left estimate
+inline int MLH_BONUS = 217;           // bonus = t * max(0, MLH_BONUS - mlh)
 // moves-left blend on/off. --eval-loop --no_mlh: the ROOT value is searched without
 // MLH (value-net label = pure search value; the engine adds the MLH bonus itself),
 // child searches (--children, policy labels) keep MLH: it separates the winning
@@ -151,26 +151,26 @@ inline void set_mlh(bool on) {
   USE_MLH = on;
   TT_KEY_SALT = on ? 0 : NO_MLH_TT_SALT;
 }
-inline int PROBCUT_MIN_DEPTH = 8;
-inline int PROBCUT_RED_FP = 4138;     // ProbCut verification depth = d - this
-inline int SE_TT_DEPTH_MARGIN = 2;    // SE needs tt depth >= depth - this
+inline int PROBCUT_MIN_DEPTH = 9;
+inline int PROBCUT_RED_FP = 4097;     // ProbCut verification depth = d - this
+inline int SE_TT_DEPTH_MARGIN = 3;    // SE needs tt depth >= depth - this
 inline int SE_DOUBLE_PLY_X10 = 23;    // double ext. only while 10*ply < X10*rd
 inline int RFP_MAX_DEPTH = 1000;      // 1000 = no limit (old behaviour)
 inline int RAZOR_MAX_DEPTH = 1000;    // 1000 = no limit (old behaviour)
-inline int TT_DEPTH_WEIGHT_X8 = 50;   // TT replacement: W_D*depth - W_A*age (both x8)
-inline int TT_AGE_WEIGHT_X8 = 52;
+inline int TT_DEPTH_WEIGHT_X8 = 54;   // TT replacement: W_D*depth - W_A*age (both x8)
+inline int TT_AGE_WEIGHT_X8 = 48;
 inline int TT_OVERWRITE_MARGIN = 4;   // same key overwritten if d+this > old
 
 // LMR in fixed point (1/1024 ply), rounded towards zero at the end. The
 // defaults (1024 = one ply) reproduce the old integer reductions exactly.
 constexpr int LMR_ONE = 1024;
-inline int LMR_TABLE_MAX_FP = 5945;    // cap of the table part (1/1024 ply)
-inline int LMR_PV_FP = 1096;           // less at PV nodes
-inline int LMR_NOT_IMPROVING_FP = 1236;
-inline int LMR_TTPV_FP = 552;         // tt_pv non-PV node: less by this
-inline int LMR_TTPV_ALPHA_FP = 1091;   //   + this if tt value > alpha
-inline int LMR_TTPV_DEPTH_FP = 1017;   //   + this if tt depth >= depth
-inline int LMR_CUTNODE_FP = 1106;      // more at cut nodes (not the tt move)
+inline int LMR_TABLE_MAX_FP = 6034;    // cap of the table part (1/1024 ply)
+inline int LMR_PV_FP = 1007;           // less at PV nodes
+inline int LMR_NOT_IMPROVING_FP = 1272;
+inline int LMR_TTPV_FP = 553;         // tt_pv non-PV node: less by this
+inline int LMR_TTPV_ALPHA_FP = 1097;   //   + this if tt value > alpha
+inline int LMR_TTPV_DEPTH_FP = 870;   //   + this if tt depth >= depth
+inline int LMR_CUTNODE_FP = 1123;      // more at cut nodes (not the tt move)
 
 // table entries in 1/1024 ply: floor(raw * 1024), clamped to [0, max plies]
 using LmrTable = std::array<std::array<int, LMR_MAX_MOVE_INDEX>, LMR_MAX_DEPTH>;
@@ -188,7 +188,7 @@ inline LmrTable compute_lmr_table(int base_x100, int factor_x100,
   }
   return table;
 }
-inline LmrTable LMR_TABLE_2D = compute_lmr_table(58, 54, 5945); // = LMR_BASE_X100, LMR_FACTOR_X100, LMR_TABLE_MAX_FP
+inline LmrTable LMR_TABLE_2D = compute_lmr_table(49, 44, 6034); // = LMR_BASE_X100, LMR_FACTOR_X100, LMR_TABLE_MAX_FP
 
 // Policy logits (out / 127) are multiplied by this before every softmax.
 // > 1 sharpens the move probabilities used by LMP, LMR and futility pruning;
@@ -217,7 +217,7 @@ inline int TM_MIN_DEPTH = 6;
 // tail per depth since 2026-12-07 (depths 6-8 shared LMP_TAIL_6 before). The defaults are the one literal
 // below; LMP_MASS is derived from them at compile time and recomputed by apply_params().
 inline constexpr int LMP_DEPTHS = 9;
-inline constexpr std::array<int, LMP_DEPTHS> LMP_TAIL_DEFAULT = {0, 973, 617, 392, 355, 246, 11, 10, 12};
+inline constexpr std::array<int, LMP_DEPTHS> LMP_TAIL_DEFAULT = {0, 1055, 610, 394, 347, 234, 22, 5, 27};
 inline std::array<int, LMP_DEPTHS> LMP_TAIL = LMP_TAIL_DEFAULT;
 constexpr std::array<float, LMP_DEPTHS> lmp_mass(const std::array<int, LMP_DEPTHS> &tail) {
   std::array<float, LMP_DEPTHS> m{};
@@ -238,20 +238,34 @@ inline int PROMO_EXT_FP = 0;     // quiet promotion whose king cannot be taken a
 // 10 since 2026-12-02: without it above 10 pieces +6.0 +- 6.0 (non-regression SPRT, owner)
 inline int MLH_MAX_PIECES = 10;
 
-inline int SE_MIN_DEPTH = 4;
-inline int SE_MARGIN_X16 = 30;    // s_beta = tt_value - SE_MARGIN_X16 * depth / 16
-inline int SE_DEPTH_FP = 498;     // singular search depth = (depth - 1) * this / 1024
-inline int PROBCUT_TT_DEPTH = 4;  // ProbCut skipped if a TT bound of depth >= depth - this blocks
+inline int SE_MIN_DEPTH = 3;
+inline int SE_MARGIN_X16 = 31;    // s_beta = tt_value - SE_MARGIN_X16 * depth / 16
+inline int SE_DEPTH_FP = 514;     // singular search depth = (depth - 1) * this / 1024
+inline int PROBCUT_TT_DEPTH = 5;  // ProbCut skipped if a TT bound of depth >= depth - this blocks
 inline int TT_SHALLOW_DEPTH = 1;  // TT_LOWER cutoff from an entry this many plies too shallow
 inline int LMP_MIN_INDEX = 2;     // LMP never prunes the first this many moves
-inline int FH_BLEND_K_X4 = 4;     // fail high: (4*best*depth + K4*beta) / (4*depth + K4); 0 = off
+inline int FH_BLEND_K_X4 = 5;     // fail high: (4*best*depth + K4*beta) / (4*depth + K4); 0 = off
                                   // (= FH_BLEND_K 1 before 2026-12-07, bit-exact)
-inline int ASP_MAX_RESEARCH = 5;  // aspiration re-searches before the full window
-inline int SE_DOUBLE_MARGIN = 30; // same scale as prob_cut
+inline int ASP_MAX_RESEARCH = 6;  // aspiration re-searches before the full window
+inline int SE_DOUBLE_MARGIN = 34; // same scale as prob_cut
 
-inline int prob_cut = 52; // tunable as PROBCUT_MARGIN
+inline int prob_cut = 47; // tunable as PROBCUT_MARGIN
 
-inline int asp_wind = 22; // tunable as ASP_WINDOW
+// The driver reads missing database blocks from the disk while it holds its lock: all threads wait. Only from
+// these depths on (main thread / helpers), else only what is in its cache. 0 = always (labels, book: main.cpp)
+inline int TB_READ_DEPTH = 4;
+inline int TB_READ_DEPTH_HELPERS = 8;
+// A won root position in the WLD database: search the moves that keep the win as without a database (GameLogic.cpp,
+// convert_on). 0 = off (labels, book: main.cpp)
+inline int TB_CONVERT = 1;
+// Lazy SMP: less repeated work between the threads. No effect with one thread
+inline int SMP_DEFER = 3;    // from this depth on, moves another thread is searching are searched
+                             // last (0 = off)
+inline int SMP_CUTCHECK = 4; // from this depth on, look for a TT cutoff again before every later
+                             // move (0 = off)
+inline int SMP_SE_TT_DEPTH_MARGIN = 4; // with several threads instead of SE_TT_DEPTH_MARGIN
+
+inline int asp_wind = 20; // tunable as ASP_WINDOW
 
 constexpr int MAX_ASP = 200;
 constexpr int MAX_EVAL = 500;

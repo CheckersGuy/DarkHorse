@@ -34,6 +34,9 @@ public:
   void sort(Position current, Depth depth, Ply ply, Move ttMove,
             int start_index, Oracle func);
 
+  // sorts the moves from start_index on by descending score (stable), scores move along
+  void sort_by(int *scores, int start_index);
+
   bool is_empty() const;
 
   const Move &operator[](int index) const;
@@ -97,6 +100,10 @@ void MoveListe::sort(Position current, Depth depth, Ply ply, Move ttMove,
     Move m = liste[i];
     scores[i] = oracle(m);
   }
+  sort_by(scores.data(), start_index);
+}
+
+inline void MoveListe::sort_by(int *scores, int start_index) {
   for (int i = start_index + 1; i < moveCounter; ++i) {
     const int tmp = scores[i];
     Move tmpMove = liste[i];

@@ -117,25 +117,33 @@ uint64_t hash(uint64_t x) {
   x ^= x >> 32;
   return x;
 }
-uint64_t Board::get_current_key() const {
-  const Position p = pStack[pCounter];
+static inline uint64_t position_key(const Position &p) {
   uint64_t first = static_cast<uint64_t>(p.BP & (~p.K)) |
                    (static_cast<uint64_t>(p.WP & (~p.K)) << 32);
   uint64_t second = static_cast<uint64_t>(p.BP & (p.K)) |
                     (static_cast<uint64_t>(p.WP & (p.K)) << 32);
 
   auto comb_hash = hash_combine(hash(first), hash(second));
-  if (get_mover() == BLACK) {
+  if (p.color == BLACK) {
     comb_hash ^= BLACK_RANDOM;
   }
 
   return comb_hash;
 }
 
+uint64_t Board::get_current_key() const { return position_key(pStack[pCounter]); }
+
+uint64_t Board::get_key_after(Move move) const {
+  Position p = pStack[pCounter];
+  p.make_move(move);
+  return position_key(p);
+}
+
 bool Board::is_repetition() const {
-  const auto end = std::max(last_rev[pCounter] - 4, 0);
-  const auto current = pStack[pCounter];
-  for (int i = pCounter - 2; i >= end; i -= 2) {
+  // only positions since the last irreversible move can be equal, the first one 4 plies back
+  const int end = last_rev[pCounter];
+  const auto &current = pStack[pCounter];
+  for (int i = pCounter - 4; i >= end; i -= 2) {
     if (pStack[i] == current) {
       return true;
     }
