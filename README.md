@@ -10,7 +10,7 @@
 - **Policy Network** – Produces a probability distribution over possible moves, improving move-ordering during search.
 
 The neural networks are embedded directly in the binary, so there's no need to download any additional files. Occasionally, small updates may be released if improved networks become available.
-You can find the Checkerboard-Dll on the release-page https://github.com/CheckersGuy/DarkHorse/releases/tag/ReleaseV1.0
+You can find the Checkerboard-Dll on the release-page https://github.com/CheckersGuy/DarkHorse/releases/latest
 
 ## Network Architecture
 
